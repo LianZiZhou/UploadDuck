@@ -1,0 +1,263 @@
+import http from 'node:http'
+import type { Duplex } from 'node:stream'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type { SessionContext, TlsOptions } from '../contracts/context.ts'
+import { BackendError, httpStatusToCode, toBackendError } from '../errors.ts'
+import { retry as retryAsync } from '../util/async.ts'
+import { emptyStream, readAll } from '../util/streams.ts'
+import { parseXml } from './xml.ts'
+import type { XmlNode } from './xml.ts'
+
+export type HeaderMap = Record<string, string | string[] | number | undefined>
+/** Bodies given as a function can be replayed on retries, redirects and authentication challenges. */
+export type BodyInput = string | Uint8Array | URLSearchParams | Readable | (() => Readable)
+
+export interface HttpRequest {
+  method?: string
+  /** Absolute URL, or a path resolved against `baseUrl`. Must already be percent-encoded. */
+  url: string | URL
+  headers?: HeaderMap
+  /** Appended to the URL; undefined values are skipped. */
+  query?: Record<string, string | number | boolean | undefined>
+  body?: BodyInput
+  /** Shortcut for a JSON body with content type. */
+  json?: unknown
+  /** Required for streams with known size; otherwise chunked encoding is used. */
+  contentLength?: number
+  /** Send `Expect: 100-continue` and wait for the go-ahead before sending the body. */
+  expectContinue?: boolean
+  signal?: AbortSignal
+  /** Inactivity timeout in ms. */
+  timeout?: number
+  redirect?: 'follow' | 'manual'
+  /** Statuses returned to the caller instead of being thrown, or `true` for all. */
+  allow?: number[] | true
+  /** Automatic repeats of retriable failures; default 2 for replayable bodies, 0 for streams. */
+  retries?: number
+  /** Skip the `authorize` interceptor (token endpoints, pre-signed URLs). */
+  noAuth?: boolean
+}
+
+export interface OutgoingRequest { method: string; url: URL; headers: Record<string, string | string[]>; attempt: number; body?: BodyInput; contentLength?: number }
+
+export interface HttpClientOptions {
+  context: SessionContext
+  baseUrl?: string
+  headers?: HeaderMap
+  tls?: TlsOptions
+  /** Adds authentication or signs the final request. Called for every attempt. */
+  authorize?: (request: OutgoingRequest) => void | Promise<void>
+  /** Called on 401 (or `unauthorizedStatuses`). Return true to repeat the request once with new authorization. */
+  onUnauthorized?: (response: HttpResponse) => Promise<boolean>
+  unauthorizedStatuses?: number[]
+  /** Maps an error response to a BackendError. The default uses `httpStatusToCode` and the status text. */
+  mapError?: (response: HttpResponse, body: Buffer) => BackendError | undefined
+  maxSockets?: number
+}
+
+export class HttpResponse {
+  readonly status: number
+  readonly statusText: string
+  readonly headers: http.IncomingHttpHeaders
+  readonly rawHeaders: string[]
+  readonly url: URL
+  readonly body: Readable
+  constructor(message: http.IncomingMessage, url: URL) {
+    this.status = message.statusCode ?? 0
+    this.statusText = message.statusMessage ?? ''
+    this.headers = message.headers
+    this.rawHeaders = message.rawHeaders
+    this.url = url
+    this.body = message
+  }
+  get ok(): boolean { return this.status >= 200 && this.status < 300 }
+  header(name: string): string | undefined { const v = this.headers[name.toLowerCase()]; return Array.isArray(v) ? v.join(', ') : v }
+  buffer(limit?: number): Promise<Buffer> { return readAll(this.body, limit).catch(e => { throw toBackendError(e, { fallback: 'connection-lost' }) }) }
+  async text(): Promise<string> { return (await this.buffer()).toString('utf8') }
+  async json<T = any>(): Promise<T> {
+    const text = await this.text()
+    if (!text.trim()) return undefined as T
+    try { return JSON.parse(text) as T } catch (e) { throw new BackendError('interoperability', 'Invalid JSON in server response', { status: this.status, cause: e }) }
+  }
+  async xml(): Promise<XmlNode> { return parseXml(await this.buffer()) }
+  /** Reads the rest of the body so that the connection can be reused. */
+  async discard(): Promise<void> { this.body.resume(); if (!this.body.readableEnded) await new Promise<void>(r => { this.body.once('end', r); this.body.once('error', () => r()); this.body.once('close', r) }) }
+}
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308])
+const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|set-cookie|x-.*(token|secret|password|key|auth).*|api-key)$/i
+const SECRET_QUERY = /((?:sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|access_token|token|auth|password|code|client_secret|refresh_token|temp_url_sig)=)[^&\s]+/gi
+
+/** Pooled HTTP/1.1 client on top of the context's connector (proxy, trust prompts, transcript). */
+export class HttpClient {
+  readonly #options: HttpClientOptions
+  readonly #agents = new Map<string, http.Agent>()
+  #closed = false
+
+  constructor(options: HttpClientOptions) { this.#options = options }
+
+  get context(): SessionContext { return this.#options.context }
+
+  /** Resolves with a successful (or explicitly allowed) response. The caller must consume or discard the body. */
+  async request(request: HttpRequest): Promise<HttpResponse> {
+    const replayable = !(request.body instanceof Readable)
+    const retries = replayable ? request.retries ?? this.context.options.getNumber('connection.retry', 2) : 0
+    return retryAsync(() => this.#attempt(request, replayable), {
+      retries, delay: 1000, ...(request.signal && { signal: request.signal }),
+      onRetry: (e, n) => this.context.log.info('Repeat HTTP request', { attempt: n, reason: e.message }),
+    })
+  }
+
+  async json<T = any>(request: HttpRequest): Promise<T> { return (await this.request(request)).json<T>() }
+  async xml(request: HttpRequest): Promise<XmlNode> { return (await this.request(request)).xml() }
+  /** For requests whose response body does not matter. */
+  async send(request: HttpRequest): Promise<HttpResponse> { const r = await this.request(request); await r.discard(); return r }
+
+  close(): void {
+    this.#closed = true
+    for (const agent of this.#agents.values()) agent.destroy()
+    this.#agents.clear()
+  }
+
+  async #attempt(request: HttpRequest, replayable: boolean): Promise<HttpResponse> {
+    let url = this.#resolve(request)
+    let method = (request.method ?? 'GET').toUpperCase()
+    let body: BodyInput | undefined = request.json !== undefined ? JSON.stringify(request.json) : request.body
+    let reauthorized = false
+    for (let attempt = 0, hops = 0; ; attempt++) {
+      const response = await this.#send(request, method, url, body, attempt)
+      const { status } = response
+      if (REDIRECTS.has(status) && request.redirect !== 'manual' && response.headers.location) {
+        if (++hops > 10) { response.body.destroy(); throw new BackendError('interoperability', 'Too many redirects', { status }) }
+        await response.discard()
+        if (body instanceof Readable && status !== 303) throw new BackendError('interoperability', 'Server redirected an upload that cannot be repeated', { status })
+        url = new URL(response.headers.location, url)
+        if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) { method = 'GET'; body = undefined }
+        continue
+      }
+      const allowed = response.ok || request.allow === true || (Array.isArray(request.allow) && request.allow.includes(status))
+      if (allowed) return response
+      if ((this.#options.unauthorizedStatuses ?? [401]).includes(status) && !request.noAuth && this.#options.onUnauthorized && !reauthorized && replayable) {
+        reauthorized = true
+        if (await this.#options.onUnauthorized(response)) { await response.discard(); continue }
+      }
+      throw await this.#error(response, method)
+    }
+  }
+
+  async #error(response: HttpResponse, method: string): Promise<BackendError> {
+    const body = await response.buffer(1024 * 1024).catch(() => Buffer.alloc(0))
+    if (body.length) this.context.log.debug('HTTP error body', { status: response.status, body: redact(body.toString('utf8', 0, 4096)) })
+    const mapped = this.#options.mapError?.(response, body)
+    if (mapped) return mapped
+    const after = response.header('retry-after')
+    const seconds = after === undefined ? NaN : Number(after)
+    const retryAfter = Number.isFinite(seconds) ? seconds * 1000 : after ? Math.max(0, Date.parse(after) - Date.now()) : NaN
+    return new BackendError(httpStatusToCode(response.status), `${method} ${response.url.pathname}: ${response.status} ${response.statusText}`.trim(), {
+      status: response.status, ...(Number.isFinite(retryAfter) && { retryAfter: Math.min(retryAfter, 120_000) }),
+    })
+  }
+
+  #resolve(request: HttpRequest): URL {
+    const base = this.#options.baseUrl
+    const url = request.url instanceof URL ? new URL(request.url) : /^https?:\/\//i.test(request.url) || !base ? new URL(request.url)
+      : new URL(base.replace(/\/$/, '') + (request.url.startsWith('/') || request.url === '' ? '' : '/') + request.url)
+    if (request.query) {
+      const extra = Object.entries(request.query).filter(([, v]) => v !== undefined).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join('&')
+      if (extra) url.search = url.search ? url.search + '&' + extra : '?' + extra
+    }
+    return url
+  }
+
+  #agent(url: URL): http.Agent {
+    const key = url.protocol + '//' + url.host
+    let agent = this.#agents.get(key)
+    if (!agent) {
+      const secure = url.protocol === 'https:'
+      agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: this.#options.maxSockets ?? 16, maxFreeSockets: 4, timeout: 0 })
+      const { connector } = this.context
+      const tls = this.#options.tls
+      ;(agent as unknown as { createConnection: unknown }).createConnection = (o: { host: string; port: number }, cb: (e: Error | null, s?: Duplex) => void) => {
+        connector.connect({ host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port) || (secure ? 443 : 80), ...(secure && { tls: { ...tls } }) })
+          .then(s => cb(null, s), e => cb(e as Error))
+      }
+      this.#agents.set(key, agent)
+    }
+    return agent
+  }
+
+  async #send(request: HttpRequest, method: string, url: URL, body: BodyInput | undefined, attempt: number): Promise<HttpResponse> {
+    if (this.#closed) throw new BackendError('connection-lost', 'HTTP client is closed')
+    if (request.signal?.aborted) throw new BackendError('canceled')
+    const headers: Record<string, string | string[]> = { 'user-agent': this.context.userAgent, accept: '*/*' }
+    for (const source of [this.#options.headers, request.headers]) {
+      for (const [k, v] of Object.entries(source ?? {})) if (v !== undefined) headers[k.toLowerCase()] = typeof v === 'number' ? String(v) : v
+    }
+    if (request.json !== undefined && body !== undefined) headers['content-type'] ??= 'application/json; charset=utf-8'
+    let contentLength = request.contentLength
+    if (body instanceof URLSearchParams) { headers['content-type'] ??= 'application/x-www-form-urlencoded'; body = body.toString() }
+    if (typeof body === 'string') body = Buffer.from(body)
+    if (body instanceof Uint8Array) contentLength = body.byteLength
+    if (body === undefined && ['POST', 'PUT', 'PATCH'].includes(method)) contentLength = 0
+    if (contentLength !== undefined) headers['content-length'] = String(contentLength)
+    else if (body !== undefined) headers['transfer-encoding'] = 'chunked'
+    const expect = request.expectContinue === true && body !== undefined && contentLength !== 0
+    if (expect) headers.expect = '100-continue'
+    if (!request.noAuth) await this.#options.authorize?.({ method, url, headers, attempt, ...(body !== undefined && { body }), ...(contentLength !== undefined && { contentLength }) })
+
+    this.#transcribe('request', `${method} ${redact(url.pathname + url.search)} HTTP/1.1`, { host: url.host, ...headers })
+    const timeout = request.timeout ?? this.context.options.getNumber('connection.timeout.seconds', 30) * 1000
+    return new Promise<HttpResponse>((resolve, reject) => {
+      let settled = false
+      const fail = (e: unknown) => { if (settled) return; settled = true; req.destroy(); reject(request.signal?.aborted ? new BackendError('canceled') : toBackendError(e, { fallback: 'connection-lost' })) }
+      const req = http.request({
+        protocol: 'http:', agent: this.#agent(url), method, path: url.pathname + url.search, host: url.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80), headers: { host: url.host, ...headers }, ...(request.signal && { signal: request.signal }),
+      })
+      req.setTimeout(timeout, () => req.destroy(new BackendError('connection-timeout', 'Timeout waiting for the server')))
+      req.once('error', fail)
+      req.once('response', message => {
+        const response = new HttpResponse(message, url)
+        this.#transcribe('response', `HTTP/${message.httpVersion} ${response.status} ${response.statusText}`, message.headers)
+        message.on('error', () => { /* consumers see it through the stream */ })
+        if (!settled) { settled = true; resolve(response) } else message.resume()
+      })
+      const sendBody = () => {
+        if (body === undefined) return void req.end()
+        if (body instanceof Uint8Array) return void req.end(body)
+        const source = typeof body === 'function' ? body() : (body as Readable)
+        // The server may answer early (e.g. 403) and close; the response wins over the broken pipe.
+        pipeline(contentLength === 0 ? emptyStream() : source, req).catch(e => { if (!settled) setTimeout(() => fail(e), 50) })
+      }
+      if (expect) {
+        let started = false
+        const start = () => { if (!started && !settled) { started = true; clearTimeout(timer); sendBody() } }
+        const timer = setTimeout(start, 3000)
+        req.once('continue', start)
+        req.once('response', () => { clearTimeout(timer); if (!started) { started = true; req.destroy() } })
+        req.once('close', () => clearTimeout(timer))
+        req.flushHeaders()
+      } else sendBody()
+    })
+  }
+
+  #transcribe(kind: 'request' | 'response', first: string, headers: Record<string, string | string[] | undefined>): void {
+    const { transcript } = this.context
+    transcript(kind, first)
+    for (const [k, v] of Object.entries(headers)) if (v !== undefined) transcript(kind, `${k}: ${SECRET_HEADER.test(k) ? '********' : redact(String(v))}`)
+  }
+}
+
+/** Masks tokens and signatures in URLs and form bodies. */
+export function redact(text: string): string { return text.replace(SECRET_QUERY, '$1********') }
+
+export function basicAuth(username: string, password: string): string {
+  return 'Basic ' + Buffer.from(`${username}:${password}`, 'utf8').toString('base64')
+}
+
+/** Range header value for a `ReadOptions`-style range, or undefined for the full content. */
+export function rangeHeader(offset = 0, length?: number): string | undefined {
+  if (offset === 0 && length === undefined) return undefined
+  return `bytes=${offset}-${length === undefined ? '' : offset + length - 1}`
+}

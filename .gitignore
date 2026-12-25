@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release/
+.ref/
+.venv-test/
+test-results/
+playwright-report/
+*.log
+.DS_Store
+.tmp/
