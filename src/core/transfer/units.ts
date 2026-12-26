@@ -1,27 +1,39 @@
 import { mkdir, rm, stat, symlink } from 'node:fs/promises'
 import { dirname as localDirname, join, resolve } from 'node:path'
-import type { Session } from '../contracts/index.ts'
+import type { PathRef, SessionFeatures } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
-import { dirname, normalizePath, refOf } from '../util/paths.ts'
-import { resolveConflict, targetPath } from './conflicts.ts'
-import { download, fetch, partialPath, readsWhole } from './download.ts'
-import { localError } from './errors.ts'
+import { basename, dirname, joinPath, normalizePath, refOf } from '../util/paths.ts'
+import { compareTime, sameVersion } from './compare.ts'
+import { lookUp, resolveConflict } from './conflicts.ts'
+import { download, isUndisturbed, obtain, partialPath, readsWhole } from './download.ts'
+import { isMissing, localError } from './errors.ts'
 import { lstatLocal, renameLocal } from './files.ts'
 import type { Unit } from './model.ts'
-import { parentId } from './model.ts'
+import { begunKey, journalKey, parentId, sibling, targetPath } from './model.ts'
+import { PARTIAL, temporaryName } from './names.ts'
+import { originOf } from './origins.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { attempt, guard } from './run.ts'
-import type { Origin } from './store.ts'
-import { localSource, scratchName, store } from './store.ts'
-import { RemoteSource } from './streams.ts'
+import { scratchName, stableId, store } from './store.ts'
+import { localSource } from './streams.ts'
+import { LocalNames } from './walk.ts'
 
 const MESSAGES = { down: 'Downloading {0}', up: 'Uploading {0}', copy: 'Copying {0}' }
-
-/** A completed file is recognised by its place and by the version that was transferred. */
-export function journalKey(unit: Unit): string { return JSON.stringify([unit.id, unit.source.size, unit.source.modified]) }
+/** Milliseconds after which a listing no longer tells whether somebody's file would be replaced. */
+const STALE = 60_000
 
 export function displayName(unit: Unit): string { return unit.way === 'up' ? unit.local! : unit.remote.path }
+
+/** Same for everything that writes to one file, whichever transfer it belongs to. */
+function targetKey(run: Run, unit: Unit): string {
+  if (unit.way === 'down') return LocalNames.key(resolve(unit.local!))
+  const { host, descriptor } = run.target.pool
+  return JSON.stringify([host.protocol, host.hostname.toLowerCase(), host.port || descriptor.defaultPort, targetPath(unit).normalize('NFC').toLowerCase()])
+}
+
+/** Whether an earlier run has completed the file and it is still there. The user may have changed it since. */
+export async function isFinished(run: Run, unit: Unit): Promise<boolean> { return run.journal.has(journalKey(unit)) && await lookUp(run, unit) !== null }
 
 /** Transfers one file or link that was announced to the progress. */
 export async function transferUnit(run: Run, unit: Unit): Promise<void> {
@@ -30,17 +42,22 @@ export async function transferUnit(run: Run, unit: Unit): Promise<void> {
   run.message(MESSAGES[unit.way])
   let wanted = false
   try {
-    const done = await guard(run, path, async () => {
+    const done = await guard(run, path, () => run.targets.use(targetKey(run, unit), run.signal, async waited => {
       file.reset()
+      if (run.request.kind === 'sync') await confirm(run, unit)
+      else if (waited || isOutdated(run, unit)) { forgetTarget(unit); wanted = false }
+      if (await isFinished(run, unit)) { file.move(unit.source.size ?? 0); wanted = true; return }
+      if (unit.behind && unit.link === undefined) await readTarget(run, unit)
       wanted ||= await resolveConflict(run, unit)
       if (!wanted) return
       if (unit.link !== undefined && await createLink(run, unit)) return
       run.pending.set(unit.id, targetPath(unit))
-      if (unit.way === 'down') await download(run, unit, file)
-      else if (unit.way === 'up') await store(run, unit, file, localOrigin(run, unit))
+      await run.journal.begin(begunKey(unit, targetPath(unit)))
+      if (unit.way === 'down') wanted = await download(run, unit, file)
+      else if (unit.way === 'up') await store(run, unit, file, originOf(run, unit))
       else await copy(run, unit, file)
       run.pending.delete(unit.id)
-    })
+    }))
     if (!done) return file.failed()
     if (!wanted) return file.skipped()
     file.done()
@@ -48,10 +65,31 @@ export async function transferUnit(run: Run, unit: Unit): Promise<void> {
   } finally { file.release() }
 }
 
-function localOrigin(run: Run, unit: Unit): Origin {
-  const path = unit.local!
-  return { local: path, use: (signal, fn) => run.target.use(signal, session => fn(session, localSource(path, unit.source.size!))) }
+// ---- what has changed since the listing
+
+function forgetTarget(unit: Unit): void {
+  unit.existing = undefined
+  delete unit.decision
+  delete unit.seen
 }
+
+/** Replacing files needs no second look when the user has chosen that for all of them. */
+function isOutdated(run: Run, unit: Unit): boolean { return unit.seen !== undefined && unit.way !== 'down' && run.action !== 'overwrite' && Date.now() - unit.seen > STALE }
+
+/** The direction was chosen for the files as they were compared. Others may have changed them while the user decided. */
+async function confirm(run: Run, unit: Unit): Promise<void> {
+  if (unit.seen === undefined || run.pending.has(unit.id)) return
+  const planned = unit.existing ?? null
+  if (unit.way === 'down') { if (await isUndisturbed(unit)) return } else {
+    unit.existing = undefined
+    const now = await lookUp(run, unit)
+    if (planned && now ? sameVersion(planned, now) : planned === now) return
+    unit.existing = planned
+  }
+  throw changedSince(targetPath(unit))
+}
+
+function changedSince(path: string): BackendError { return new BackendError('conflict', 'The file has changed since it was compared', { path }) }
 
 // ---- links
 
@@ -83,16 +121,7 @@ async function createLink(run: Run, unit: Unit): Promise<boolean> {
   } else {
     const target = refOf(unit.target ?? unit.remote)
     if (unit.existing?.folder && target.type !== 'symlink') throw folderInTheWay(path)
-    const created = await attempt(run, () => run.target.use(run.signal, async ({ features }) => {
-      if (!features.symlink) return false
-      if (unit.existing) await features.delete?.run([target], { signal: run.signal })
-      unit.existing = null
-      try { await features.symlink(target, link, { signal: run.signal }); return true } catch (e) {
-        if (toBackendError(e).code !== 'unsupported') throw e
-        return false
-      }
-    }))
-    if (created) return true
+    if (await attempt(run, n => run.target.use(run.signal, s => linkOnServer(run, unit, s.features, target, n)))) return true
   }
   delete unit.link
   if (!unit.folder) {
@@ -104,15 +133,43 @@ async function createLink(run: Run, unit: Unit): Promise<boolean> {
   return true
 }
 
+/** Creates a link. What exists there stays until the link can take its place. */
+async function linkOnServer(run: Run, unit: Unit, features: SessionFeatures, target: PathRef, n: number): Promise<boolean> {
+  const o = { signal: run.signal }
+  const create = async (at: PathRef) => {
+    try { await features.symlink!(at, unit.link!, o); return true } catch (e) {
+      if (toBackendError(e).code !== 'unsupported') throw e
+      return false
+    }
+  }
+  const remove = (file: PathRef) => features.delete?.run([file], o).catch(e => { if (!isMissing(e)) throw e })
+  if (!features.symlink) return false
+  if (!unit.existing || target.type === 'symlink') {
+    // A link holds no data. After a lost answer the new one may be there already.
+    if (unit.existing || n) if (target.type === 'symlink' || (await features.stat(target, o).catch(() => undefined))?.type === 'symlink') await remove({ ...target, type: 'symlink' })
+    return create(target)
+  }
+  const temporary = sibling(target, joinPath(dirname(target.path), temporaryName(basename(target.path), '{0}-{1}' + PARTIAL, stableId(run, unit))), 'symlink')
+  if (!features.move?.supported(temporary, target)) return false
+  await remove(temporary)
+  if (!await create(temporary)) return false
+  try { await features.move.run(temporary, target, { ...o, overwrite: true }) } catch (e) { await remove(temporary)?.catch(() => undefined); throw e }
+  return true
+}
+
 /** The listing describes the link, not the file it leads to. */
 async function readTarget(run: Run, unit: Unit): Promise<void> {
-  const { attributes } = await attempt(run, () => run.source.use(run.signal, async ({ features }) => {
+  const { type, attributes, ...ref } = await attempt(run, () => run.source.use(run.signal, async ({ features }) => {
     const item = await features.stat(unit.remote, { signal: run.signal })
     if (item.type !== 'symlink' || !item.linkTarget) return item
     const path = item.linkTarget.startsWith('/') ? item.linkTarget : `${dirname(unit.remote.path)}/${item.linkTarget}`
     return features.stat({ path: normalizePath(path), type: 'file' }, { signal: run.signal })
   }))
-  unit.source = { ...unit.source, ...(attributes.size !== undefined && { size: attributes.size }), ...(attributes.modified !== undefined && { modified: attributes.modified }) }
+  const { size, modified, checksum, etag } = attributes
+  const { checksum: _, etag: __, ...link } = unit.source
+  unit.source = { ...link, ...(size !== undefined && { size }), ...(modified !== undefined && { modified }), ...(checksum && { checksum }), ...(etag !== undefined && { etag }) }
+  if (type === 'file' && ref.path !== unit.remote.path) unit.remote = refOf({ ...ref, type })
+  delete unit.behind
 }
 
 // ---- copies
@@ -121,47 +178,43 @@ async function readTarget(run: Run, unit: Unit): Promise<void> {
 async function copy(run: Run, unit: Unit, file: FileProgress): Promise<void> {
   if (run.source === run.target && await copyOnServer(run, unit)) { file.move(unit.source.size ?? 0); return }
   const { concurrent, whole } = await attempt(run, () => run.source.use(run.signal, async s => ({ concurrent: s.concurrent, whole: await readsWhole(run, s, unit) })))
-  if (!whole && (run.source !== run.target || concurrent)) return store(run, unit, file, relay(run, unit))
+  if (!whole && !maybeSame(run, unit) && (run.source !== run.target || concurrent)) return store(run, unit, file, originOf(run, unit))
   // One connection cannot read and write at the same time, and waiting for a second one could wait forever. Files that can
   // only be checked as a whole must not reach the target before.
   const local = join(run.deps.paths.temp, `uploadduck-copy-${run.id}-${scratchName(unit.id)}`)
   try {
-    await fetch(run, { ...unit, way: 'down', local }, file, local, false)
+    const part: Unit = { ...unit, way: 'down', local }
+    await obtain(run, part, file, local, { mode: 0o600 })
     const { size } = await stat(local).catch(e => { throw localError(e, local) })
-    unit.source = { ...unit.source, size }
+    unit.source = { ...part.source, size }
     file.reset()
     await store(run, unit, file, { local, use: (signal, fn) => run.target.use(signal, session => fn(session, localSource(local, size))) })
   } finally { for (const f of [local, local + '.json']) await rm(f, { force: true }).catch(() => undefined) }
 }
 
+/** Two host names can lead to the same server, where writing would destroy the file before it was read. */
+function maybeSame(run: Run, { remote, target, source, existing }: Unit): boolean {
+  return run.source !== run.target && !!existing && remote.path === target!.path && existing.size === source.size && !compareTime(existing.modified, source.modified)
+}
+
 /** Copies a file or, for `folder` units, a whole folder without transferring the contents. */
 export async function copyOnServer(run: Run, unit: Unit): Promise<boolean> {
   const source = refOf(unit.remote), target = refOf(unit.target!)
-  return attempt(run, () => run.source.use(run.signal, async session => {
+  return attempt(run, n => run.source.use(run.signal, async session => {
     const { copy: feature } = session.features
     if (!feature || (unit.folder && !feature.recursive) || !feature.supported(source, target)) return false
     const { versioning } = run.deps
     if (unit.existing && versioning.enabled(session, target)) { await versioning.save(session, target, run.signal); unit.existing = null }
-    try { await feature.run(source, target, { overwrite: !!unit.existing, signal: run.signal }); return true } catch (e) {
+    if (unit.folder) {
+      // After a lost answer nobody knows how much of the folder was copied.
+      if (unit.partial) { unit.existing = undefined; return false }
+      unit.partial = true
+      await run.journal.begin(begunKey(unit, targetPath(unit)))
+    }
+    try { await feature.run(source, target, { overwrite: !!unit.existing || n > 0, signal: run.signal }); return true } catch (e) {
       if (toBackendError(e).code !== 'unsupported') throw e
+      delete unit.partial
       return false
     }
   }))
-}
-
-/** Reads from one server while writing to another, or on one session that can do both. */
-function relay(run: Run, unit: Unit): Origin {
-  const { source, target } = run
-  const size = unit.source.size ?? Infinity
-  return {
-    use: (signal, fn) => {
-      const join = async (from: Session, to: Session) => {
-        const data = new RemoteSource(from, unit.remote, size, signal)
-        try { return await fn(to, data) } finally { await data.closed() }
-      }
-      if (source === target) return source.use(signal, s => join(s, s))
-      // Always taking the connections in the same order prevents two opposite copies from waiting for each other.
-      return source.key < target.key ? source.use(signal, from => target.use(signal, to => join(from, to))) : target.use(signal, to => source.use(signal, from => join(from, to)))
-    },
-  }
 }

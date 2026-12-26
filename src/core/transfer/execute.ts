@@ -1,10 +1,10 @@
 import { join } from 'node:path'
-import type { ExistsAction, PathRef, RemoteItem, SyncAction, TransferRequest, TransferSnapshot } from '../contracts/index.ts'
+import type { ExistsAction, PathRef, RemoteItem, SyncAction, TransferPromptItem, TransferRequest, TransferSnapshot } from '../contracts/index.ts'
 import { BackendError } from '../errors.ts'
 import { Mutex, mapLimit } from '../util/async.ts'
 import { basename, dirname, isFolder, normalizePath, refOf } from '../util/paths.ts'
 import { announced, bulkSides } from './bulk.ts'
-import { lookUp, redirect, refuseNested, resolveRootFolder, separateTargets, targetPath } from './conflicts.ts'
+import { lookUp, redirect, refuseNested, resolveRootFolder, separateTargets } from './conflicts.ts'
 import type { Connection, Connections } from './connections.ts'
 import { abandonable, serverKey } from './connections.ts'
 import { isMissing } from './errors.ts'
@@ -15,7 +15,7 @@ import type { Journal } from './journal.ts'
 import { DigestSet } from './journal.ts'
 import { DownloadMarks, originUrl } from './marks.ts'
 import type { Facts, TransferDeps, Unit } from './model.ts'
-import { covered, factsOf, inFolder, parentId } from './model.ts'
+import { covered, factsOf, inFolder, journalKey, parentId, targetPath } from './model.ts'
 import type { Progress } from './progress.ts'
 import { overview } from './prompts.ts'
 import type { Run } from './run.ts'
@@ -23,8 +23,9 @@ import { attempt, guard } from './run.ts'
 import { readSettings } from './settings.ts'
 import { Spool } from './spool.ts'
 import { SyncPlan, rootPair } from './sync.ts'
+import type { Targets } from './targets.ts'
 import type { Bandwidth } from './throttle.ts'
-import { copyOnServer, displayName, journalKey, transferUnit } from './units.ts'
+import { copyOnServer, displayName, transferUnit } from './units.ts'
 import { findRemote, walk } from './walk.ts'
 import { Workers } from './workers.ts'
 
@@ -48,6 +49,7 @@ export interface Execution {
   readonly journal: Journal
   readonly pending: Map<string, string>
   readonly uploads: Set<string>
+  readonly targets: Targets
   readonly decisions: Decisions
   /** Started with `reload`: nothing of earlier runs is used. */
   readonly reload: boolean
@@ -102,10 +104,16 @@ function createRun(x: Execution, source: Connection, target: Connection, finishe
       size, listers, signal: x.signal, fail: x.fail, listed: () => { x.progress.listed = true },
       list: folder => listFolder(run, folder, finished), transfer: unit => transferUnit(run, unit),
     }),
-    fresh: x.reload, action: 'overwrite', excluded: new Set(decisions.excluded), stamp: decisions.stamp, pending: x.pending, uploads: x.uploads, bulk: false,
+    fresh: x.reload, action: 'overwrite', excluded: new Set(decisions.excluded), stamp: decisions.stamp, pending: x.pending, uploads: x.uploads, bulk: false, direct: false, targets: x.targets,
     message: x.message, report: x.report, questions: new Mutex(), ask: (file, error) => abandonable(deps.prompter.failed(x.snapshot(), file, error), x.signal),
+    askExisting: items => askExisting(x, items, 'running'),
   }
   return run
+}
+
+async function askExisting(x: Execution, items: TransferPromptItem[], after: 'preparing' | 'running'): Promise<{ action: ExistsAction; excluded: string[] }> {
+  x.enter('prompt', 'Waiting for a decision about existing files')
+  try { return await abandonable(x.deps.prompter.exists(x.snapshot(), items), x.signal) } finally { if (!x.signal.aborted) x.enter(after, after === 'running' ? 'Transferring {0}' : 'Preparing {0}') }
 }
 
 // ---- downloads, uploads and copies
@@ -190,24 +198,20 @@ async function rootSource(run: Run, index: number): Promise<{ source: Facts; ref
 }
 
 async function chooseAction(run: Run, x: Execution, roots: Unit[]): Promise<void> {
-  const { request, deps } = run, { decisions } = x
+  const { request } = run, { decisions } = x
   if (!decisions.action) {
     const key = request.kind === 'copy' ? 'queue.copy.action' : `queue.${request.kind}.${x.reload ? 'reload.' : ''}action`
     let action = request.exists ?? run.options.getString(key, 'ask') as ExistsAction
     if (action === 'overwrite') run.fresh = true
     if (action === 'ask') {
-      const names = roots.map(unit => basename(unit.way === 'up' ? unit.remote.path : (unit.target ?? unit.remote).path))
-      const { items, conflicts } = await overview(run, roots, names)
-      // Without existing files all actions are the same.
-      action = 'overwrite'
-      if (conflicts) {
-        x.enter('prompt', 'Waiting for a decision about existing files')
-        const answer = await abandonable(deps.prompter.exists(x.snapshot(), items), run.signal)
-        action = answer.action
-        if (action === 'overwrite') run.fresh = true
-        decisions.excluded = answer.excluded
-        run.excluded = new Set(answer.excluded)
-      }
+      const { items, conflicts } = await overview(run, roots, roots.map(unit => unit.way === 'down' ? basename(unit.remote.path) : basename(targetPath(unit))))
+      // Files that appear at the target from now on are asked about one by one.
+      if (!conflicts) { run.action = 'ask'; return }
+      const answer = await askExisting(x, items, 'preparing')
+      action = answer.action
+      if (action === 'overwrite') run.fresh = true
+      decisions.excluded = answer.excluded
+      run.excluded = new Set(answer.excluded)
     }
     if (action === 'cancel' || action === 'ask') throw new BackendError('canceled')
     decisions.action = action
@@ -220,7 +224,7 @@ function add(run: Run, unit: Unit): void {
   const { progress, workers } = run
   if (run.excluded.has(unit.id)) { if (!unit.folder) progress.skipped(); return }
   if (unit.folder && unit.link === undefined) return workers.addFolder(unit)
-  if (run.journal.has(journalKey(unit))) return progress.done(unit.source.size)
+  if (unit.existing && run.journal.has(journalKey(unit))) return progress.done(unit.source.size)
   progress.found(unit.source.size)
   workers.addUnit(unit)
 }
@@ -242,7 +246,7 @@ async function listFolder(run: Run, folder: Unit, finished: Spool<FinishedFolder
 /** Copies a new folder with one request, if the server can and nothing in it is excluded. */
 async function copyFolder(run: Run, folder: Unit): Promise<boolean> {
   const key = journalKey(folder)
-  if (run.journal.has(key)) { run.progress.done(); return true }
+  if (run.journal.has(key) && await lookUp(run, folder)) { run.progress.done(); return true }
   if (run.source !== run.target || folder.existing || [...run.excluded].some(id => id.startsWith(folder.id + '/'))) return false
   if (!await copyOnServer(run, folder)) return false
   run.progress.done()
@@ -290,18 +294,19 @@ async function synchronize(run: Run, x: Execution, finished: Spool<FinishedFolde
   const folders: Unit[][] = []
   for (const unit of plan.units(action, run.excluded)) {
     if (unit.folder) (folders[unit.id.split('/').length] ??= []).push(unit)
-    else if (run.journal.has(journalKey(unit))) progress.done(unit.source.size)
     else { progress.found(unit.source.size); workers.addUnit(unit) }
   }
   progress.listed = true
   x.enter('running', 'Transferring {0}')
   // One level after the other: a folder needs its parent.
-  const broken = new Set<string>(), created = new Map<string, PathRef>()
+  const broken = new Set<string>(), created = new Map<string, { ref: PathRef; isNew: boolean }>()
   for (const level of folders) {
     await mapLimit(level ?? [], workers.size, async folder => {
-      folder.remote = inFolder(created.get(parentId(folder.id) ?? ''), folder.remote)
-      if (!covered(broken, folder.id) && await guard(run, displayName(folder), async () => { if (await enterFolder(run, folder)) finished.push(folder) })) {
-        if (folder.way === 'up') created.set(folder.id, folder.remote)
+      folder.remote = inFolder(created.get(parentId(folder.id) ?? '')?.ref, folder.remote)
+      let isNew = false
+      if (!covered(broken, folder.id) && await guard(run, displayName(folder), async () => { isNew = await enterFolder(run, folder) })) {
+        if (isNew) finished.push(folder)
+        if (folder.way === 'up') created.set(folder.id, { ref: folder.remote, isNew })
         return
       }
       broken.add(folder.id)
@@ -314,10 +319,15 @@ async function synchronize(run: Run, x: Execution, finished: Spool<FinishedFolde
 }
 
 /** Files learn the identifiers of their new folders; those whose folder could not be created have failed with it. */
-function settle({ workers, progress }: Run, broken: Set<string>, created: Map<string, PathRef>): void {
+function settle({ workers, progress }: Run, broken: Set<string>, created: Map<string, { ref: PathRef; isNew: boolean }>): void {
   for (let left = workers.units.length; left > 0; left--) {
     const unit = workers.units.shift()!
     if (covered(broken, unit.id)) progress.begin(unit.id, unit.source.size).failed()
-    else workers.addUnit({ ...unit, remote: unit.way === 'up' ? inFolder(created.get(parentId(unit.id) ?? ''), unit.remote) : unit.remote })
+    else {
+      const folder = unit.way === 'up' ? created.get(parentId(unit.id) ?? '') : undefined
+      if (folder) unit.remote = inFolder(folder.ref, unit.remote)
+      if (folder?.isNew) delete unit.seen
+      workers.addUnit(unit)
+    }
   }
 }

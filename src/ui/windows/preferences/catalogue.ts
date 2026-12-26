@@ -109,7 +109,7 @@ const DESCRIPTIONS: Record<string, string> = {
   'browser.delete.trash': 'Move files to the trash on servers that have one instead of deleting them.',
   'browser.delete.confirm': 'Ask before deleting files.',
   'browser.move.confirm': 'Ask before renaming or moving files.',
-  'browser.duplicate.format': 'Name of duplicated files: {0} is the name, {1} the time and {2} the extension.',
+  'browser.duplicate.format': 'Name of duplicated files: {0} is the name, {1} the date and time and {2} the extension.',
   'browser.font.size': 'Font size of the file list in pixels.',
   'browser.springload': 'Open folders when files are dragged over them.',
   'browser.appearance.scheme': 'Colours of the windows: 95 for Windows 95, 2000 for Windows 2000.',

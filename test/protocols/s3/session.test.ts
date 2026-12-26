@@ -148,6 +148,23 @@ describe('S3 hosts', () => {
     expect(parse('s3.eu-central-003.backblazeb2.com')).toMatchObject({ aws: false, region: 'eu-central-003' })
     expect(parse('0123.r2.cloudflarestorage.com')).toMatchObject({ aws: false, region: 'auto' })
   })
+  it('sends nothing to another host that is hidden in the host name', async () => {
+    const names = ['evil.example#.bucket.vpce-1.s3.us-east-1.vpce.amazonaws.com', 'evil.example?.s3.amazonaws.com', '2130706433#x.s3-accesspoint.us-east-1.amazonaws.com', 'evil.example/.s3.amazonaws.com', 'evil.example\\.s3.amazonaws.com',
+      'user@evil.example', 'evil.example:80#.s3.amazonaws.com', 'evil.example#.minio.example.com', '%65vil.example', 'evil.example\uff03.minio.example.com']
+    const server = await mock(() => ({ body: xml('<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>') }))
+    for (const hostname of names) {
+      const { session } = server.session({ host: { hostname } })
+      expect([hostname, session.endpoint.aws]).toEqual([hostname, false])
+      await expect(session.connect(), hostname).rejects.toMatchObject({ name: 'BackendError', code: 'invalid-argument' })
+      expect(() => session.publicUrl('bbb', 'a'), hostname).toThrow(/host name/)
+    }
+    expect(server.seen).toEqual([])
+    // Old buckets may have an underscore, stores in a local network any name, and addresses have colons.
+    expect(host('my_bucket.s3.amazonaws.com').endpoint).toMatchObject({ aws: true, bucket: 'my_bucket' })
+    expect(host('minio_server').publicUrl('bbb', 'a').href).toBe('https://minio_server/bbb/a')
+    expect(host('b\u00fccher.example').publicUrl('bbb', 'a').hostname).toBe('bbb.xn--bcher-kva.example')
+    expect(host('::1').publicUrl('bbb', 'a').href).toBe('https://[::1]/bbb/a')
+  })
   it('builds public URLs without network', () => {
     const url = (h: string, bucket = 'bbb', o: ConnectOptions = {}) => host(h, o).publicUrl(bucket, 'a b/ü').href
     expect(url('s3.amazonaws.com')).toBe('https://bbb.s3.amazonaws.com/a%20b/%C3%BC')
@@ -169,6 +186,16 @@ describe('S3 hosts', () => {
     expect(await s.features.home()).toEqual({ path: '/site', type: 'volume' })
     expect((await listAll(s, folder('/site'))).map(i => i.path)).toEqual(['/site/index.html'])
     expect(server.seen[0]).toMatchObject({ path: '/', host: expect.stringContaining('d111.cloudfront.example') })
+  })
+  it('does not let the name of a bucket in an answer change the host name', async () => {
+    // The name is as long as the first label, so that only the domain would be left.
+    const server = await mock(r => r.method !== 'GET' ? undefined : r.path === '/' && !r.query.has('list-type') ? { body: xml('<ListBucketResult><Name>abcde</Name></ListBucketResult>') } : { body: 'x' })
+    for (const pathStyle of ['false', 'true']) {
+      const s = await server.connect({ descriptor: { ...plain, defaultHostname: 'store.example.com' }, options: { 's3.bucket.virtualhost.disable': pathStyle } })
+      expect(await s.features.home()).toEqual({ path: '/abcde', type: 'volume' })
+      await readAll(await s.features.read(file('/other/a')))
+      expect(server.seen.at(-1)!.host.replace(/:\d+$/, '')).toMatch(/(^|\.)store\.example\.com$/)
+    }
   })
   it('knows documented limits of providers', async () => {
     const server = await mock(plainBuckets)

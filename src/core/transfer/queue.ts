@@ -10,15 +10,19 @@ import type { Decisions } from './execute.ts'
 import { execute } from './execute.ts'
 import { JsonFile } from './files.ts'
 import { Journal } from './journal.ts'
+import { removeLeftovers } from './leftovers.ts'
 import type { TransferDeps } from './model.ts'
 import { Progress } from './progress.ts'
 import { Slots } from './slots.ts'
+import { Targets } from './targets.ts'
 import { Bandwidth } from './throttle.ts'
 import { LocalNames } from './walk.ts'
 
 const TICK = 250
 /** Ticks between two saves of a running transfer. */
 const SAVE = 8
+/** Time to clean up on the server after a transfer was removed, in milliseconds. */
+const CLEANING = 60_000
 const DAY = 86_400_000
 
 /** Contents of `<transfers>/<id>.json`. */
@@ -49,6 +53,7 @@ interface Environment {
   deps: TransferDeps
   connections: Connections
   slots: Slots
+  targets: Targets
   changed(transfer: Transfer): void
 }
 
@@ -126,16 +131,11 @@ class Transfer {
     await this.#running
   }
 
-  /** Deletes everything about the transfer except the files of the user. */
+  get uploads(): ReadonlySet<string> { return this.#uploads }
+
+  /** Deletes the list entry and the journal, but no file of the user. */
   async discard(): Promise<void> {
     await this.#file.remove()
-    const { log, paths } = this.#environment.deps
-    for (const name of this.#uploads) {
-      const file = new JsonFile<{ upload?: unknown }>(join(paths.transfers, 'uploads', name), log)
-      // Uploads in parts can contain signed addresses and leave nothing at the target. Of others an incomplete file remains
-      // there, which a later transfer must not take for the beginning of a new version; `load` deletes old entries.
-      if ((await file.read())?.upload) await file.remove()
-    }
     await this.closeJournal()
   }
 
@@ -156,7 +156,7 @@ class Transfer {
   }
 
   async #run(keep: boolean, reload: boolean): Promise<TransferSnapshot> {
-    const { record } = this, { deps, connections, slots } = this.#environment
+    const { record } = this, { deps, connections, slots, targets } = this.#environment
     const controller = this.#controller, { signal } = controller, progress = this.#progress!
     // Nobody should wait for bandwidth to find out that the transfer was stopped.
     signal.addEventListener('abort', () => this.#bandwidth.close(), { once: true })
@@ -172,7 +172,7 @@ class Transfer {
         const journal = new Journal(this.#journal, deps.log)
         await journal.open(keep)
         await execute({
-          id: record.id, request: record.request, connections, signal, progress, throttle: this.#bandwidth, journal, pending: this.#pending, uploads: this.#uploads, decisions: record.decisions, reload,
+          id: record.id, request: record.request, connections, signal, progress, throttle: this.#bandwidth, journal, pending: this.#pending, uploads: this.#uploads, targets, decisions: record.decisions, reload,
           deps: { ...deps, prompter: {
             exists: (t, items) => deps.prompter.exists(t, items),
             sync: (t, describe) => deps.prompter.sync(t, describe),
@@ -223,6 +223,19 @@ function complete(request: TransferRequest, deps: TransferDeps): TransferRequest
   return copy
 }
 
+/** Fills in what another version of the program did not write. Undefined for a record that cannot be used. */
+function checked(record: TransferRecord | undefined): TransferRecord | undefined {
+  if (record?.version !== 1) return undefined
+  const { request, decisions, files } = record, strings = (value: unknown) => Array.isArray(value) ? value.filter(v => typeof v === 'string') : []
+  if (typeof request?.host?.hostname !== 'string' || !Array.isArray(request.roots) || !request.roots.length || !request.roots.every(r => typeof r?.remote?.path === 'string')) return undefined
+  return {
+    ...record, transferred: Number(record.transferred) || 0,
+    files: { done: files?.done || 0, failed: files?.failed || 0, skipped: files?.skipped || 0, total: files?.total || 0 },
+    decisions: { ...(typeof decisions === 'object' && decisions), excluded: strings(decisions?.excluded), stamp: Number(decisions?.stamp) || Date.now() },
+    pending: Array.isArray(record.pending) ? record.pending.filter(p => Array.isArray(p) && typeof p[0] === 'string' && typeof p[1] === 'string') : [], uploads: strings(record.uploads),
+  }
+}
+
 async function prune(folder: string, pattern: RegExp, age: number): Promise<void> {
   for (const name of await readdir(folder).catch(() => [])) {
     if (!pattern.test(name)) continue
@@ -239,7 +252,7 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
   const notify = (snapshot: TransferSnapshot | undefined, removed?: string) => {
     for (const listener of [...listeners]) try { listener(snapshot, removed) } catch (e) { log.error('Transfer listener failed', { error: String(e) }) }
   }
-  const environment: Environment = { deps, slots, connections: new Connections(deps), changed: transfer => { if (transfers.has(transfer.record.id)) notify(transfer.snapshot()) } }
+  const environment: Environment = { deps, slots, targets: new Targets(), connections: new Connections(deps), changed: transfer => { if (transfers.has(transfer.record.id)) notify(transfer.snapshot()) } }
   const find = (id: string) => {
     const transfer = transfers.get(id)
     if (!transfer) throw new BackendError('invalid-argument', 'No such transfer')
@@ -249,6 +262,7 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
     if (key === 'queue.maxtransfers') slots.limit = Math.max(1, preferences.getNumber(key, 5))
     if (key.endsWith('.bandwidth.bytes')) for (const transfer of transfers.values()) transfer.limit()
   })
+  const closing = new AbortController(), cleaning = new Set<Promise<void>>()
   const remove = async (ids: string[]) => {
     for (const id of ids) {
       const transfer = transfers.get(id)
@@ -256,6 +270,12 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
       await transfer.stop()
       transfers.delete(id)
       await transfer.discard()
+      // Another transfer of the same file may go on with the upload.
+      const names = [...transfer.uploads].filter(name => ![...transfers.values()].some(t => t.uploads.has(name)))
+      if (names.length) {
+        const cleaned = removeLeftovers(deps, environment.connections, transfer.snapshot(), names, AbortSignal.any([closing.signal, AbortSignal.timeout(CLEANING)])).finally(() => cleaning.delete(cleaned))
+        cleaning.add(cleaned)
+      }
       notify(undefined, id)
     }
   }
@@ -309,12 +329,14 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
       for (const name of await readdir(paths.transfers).catch(() => [])) {
         const id = /^([\w-]+)\.json$/.exec(name)?.[1]
         if (!id || transfers.has(id)) continue
-        const record = await new JsonFile<TransferRecord>(join(paths.transfers, name), log).read()
-        if (record?.version !== 1 || record.id !== id || !Array.isArray(record.request?.roots)) { log.warn('Ignored an unreadable transfer', { file: name }); continue }
+        const record = checked(await new JsonFile<TransferRecord>(join(paths.transfers, name), log).read())
+        if (record?.id !== id) { log.warn('Ignored an unreadable transfer', { file: name }); continue }
         // The program ended while the transfer was running.
         if (!isFinal(record.state)) Object.assign(record, { state: 'stopped', message: 'Transfer incomplete' })
         const transfer = new Transfer(record, environment)
         transfers.set(id, transfer)
+        // Copies of files, perhaps from a vault, that a crash has left behind.
+        await prune(paths.temp, new RegExp(`^uploadduck-copy-${id}-`), -1)
         notify(transfer.snapshot())
       }
       await prune(join(paths.transfers, 'uploads'), /\.json(\.tmp)?$/, 30 * DAY)
@@ -322,7 +344,8 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
     },
     async close() {
       unsubscribe()
-      await Promise.all([...transfers.values()].map(t => t.stop()))
+      closing.abort()
+      await Promise.all([...[...transfers.values()].map(t => t.stop()), ...cleaning])
       if (deps.persistent === false) await Promise.all([...transfers.values()].map(t => t.closeJournal()))
       listeners.clear()
     },

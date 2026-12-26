@@ -146,7 +146,7 @@ export class SwiftSession extends BaseSession {
     if (!this.descriptor.secure) return found
     const secured = found.map(e => ({ ...e, storageUrl: this.#upgrade(e.storageUrl), ...(e.cdnUrl && { cdnUrl: this.#upgrade(e.cdnUrl) }) }))
     const plain = secured.flatMap(e => [e.storageUrl, e.cdnUrl ?? '']).find(url => url.startsWith('http:'))
-    if (plain && !await this.context.login.confirm('Unsecured connection', `The identity service is secure, but files are transferred without encryption to ${new URL(plain).host}.`, { ok: 'Continue', suppressKey: `connection.unsecure.${this.host.hostname}` })) throw new BackendError('login-canceled')
+    if (plain && !await this.context.login.confirm('Unsecured connection', `The identity service is secure, but files are transferred without encryption to ${new URL(plain).host}.`, { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${this.host.hostname}` })) throw new BackendError('login-canceled')
     return secured
   }
 

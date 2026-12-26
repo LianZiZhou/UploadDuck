@@ -39,7 +39,8 @@ describe.each(TAGS)('%s', tag => {
       if (!uses.includes('engine') || !catalogue[text] || !/\{\d\}/.test(text) || words < 2) continue
       const values = ['report.txt', 'ftp.example.net', '42', 'x']
       const fill = (s: string) => s.replace(/\{(\d)\}/g, (_, i: string) => values[Number(i)]!)
-      if (t(fill(text)) !== fill(catalogue[text])) wrong.push(`${text}: ${t(fill(text))}`)
+      // Hebrew puts invisible isolates around values, see fill() in i18n.ts.
+      if (t(fill(text)).replace(/[\u2068\u2069]/g, '') !== fill(catalogue[text])) wrong.push(`${text}: ${t(fill(text))}`)
     }
     expect(wrong).toEqual([])
   })

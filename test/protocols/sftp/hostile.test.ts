@@ -1,5 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
+import { join, resolve } from 'node:path'
 import { duplexPair } from 'node:stream'
 import ssh2 from 'ssh2'
 import type { AuthContext, Connection, KeyboardAuthContext, PasswordAuthContext } from 'ssh2'
@@ -116,6 +118,61 @@ describe('login at misbehaving servers', () => {
       expect(first.context.prompts.length).toBeLessThanOrEqual(1)
       expect(await login(port)).toMatchObject({ error: undefined, context: { prompts: [] } })
     }
+  })
+  it('asks for the code whatever the server has refused before', async () => {
+    // The account needs password and code. The password method is refused, however correct the password is.
+    let attempts: string[] = []
+    const port = await listen(context => {
+      const refuse = () => context.reject(['password', 'keyboard-interactive'])
+      if (context.method === 'password') { attempts.push(`password ${password(context)}`); return refuse() }
+      if (context.method !== 'keyboard-interactive') return refuse()
+      const keyboard = context as KeyboardAuthContext
+      keyboard.prompt([{ prompt: 'Password: ', echo: false }], first => {
+        attempts.push(`interactive ${first[0]}`)
+        if (first[0] !== 'stored' || context.username !== 'user') return refuse()
+        keyboard.prompt([{ prompt: 'Authentication code: ', echo: false }], second => { if (second[0] === '4711') context.accept(); else refuse() })
+      })
+    })
+    const code = { answers: [{ password: '4711' }] }
+    expect(await login(port, code)).toMatchObject({ error: undefined })
+    // Another user of the same server with a wrong password.
+    expect(await login(port, { credentials: { username: 'other', password: 'wrong' } })).toMatchObject({ error: { code: 'login-canceled' } })
+    attempts = []
+    const after = await login(port, code)
+    expect([after.error, after.context.prompts.map(p => p.fields.password?.label), attempts]).toEqual([undefined, ['Authentication code'], ['interactive stored']])
+    // The same user after a typing mistake.
+    attempts = []
+    const typo = await login(port, { credentials: { username: 'user', password: 'typo' }, answers: [{ password: 'stored' }, { password: '4711' }] })
+    expect([typo.error, attempts]).toEqual([undefined, ['interactive typo', 'interactive stored']])
+    attempts = []
+    expect(await login(port, code)).toMatchObject({ error: undefined })
+    expect(attempts).toEqual(['interactive stored'])
+  })
+  it('does not blame the password for a wrong code', async () => {
+    const received: string[] = []
+    const port = await listen(context => {
+      if (context.method === 'password') received.push(password(context))
+      if (context.method !== 'keyboard-interactive') return context.reject(['password', 'keyboard-interactive'])
+      ;(context as KeyboardAuthContext).prompt([{ prompt: 'Password: ', echo: false }, { prompt: 'Code: ', echo: false }], answers => { if (answers.join() === 'stored,4711') context.accept(); else context.reject(['password', 'keyboard-interactive']) })
+    })
+    const context = sftpContext({ credentials: { username: 'user', password: 'stored' }, answers: [{ password: '1' }, { password: '2' }, { password: '3' }, { password: 'stored' }, { password: '4711' }] })
+    let rejected = 0
+    context.login.rejected = async () => { rejected++ }
+    await (await connectSsh(testHost(descriptors[0]!, { port }), descriptors[0]!, context)).close()
+    // The password method could only have failed, too.
+    expect([rejected, received]).toEqual([0, []])
+  })
+  it('asks for the code when the user prefers the password method', async () => {
+    const port = await listen(context => {
+      if (context.method !== 'keyboard-interactive') return context.reject(['password', 'keyboard-interactive'])
+      ;(context as KeyboardAuthContext).prompt([{ prompt: 'Password: ', echo: false }, { prompt: 'Code: ', echo: false }], answers => { if (answers.join() === 'stored,4711') context.accept(); else context.reject(['password', 'keyboard-interactive']) })
+    })
+    mkdirSync('.tmp/sftp', { recursive: true })
+    const folder = mkdtempSync(resolve('.tmp/sftp/preferred-'))
+    writeFileSync(join(folder, 'config'), 'PreferredAuthentications password,keyboard-interactive')
+    const { context, error } = await login(port, { options: { 'ssh.config.file': join(folder, 'config') }, answers: [{ password: '4711' }] })
+    rmSync(folder, { recursive: true })
+    expect([error, context.prompts.map(p => p.fields.password?.label)]).toEqual([undefined, ['Code']])
   })
   it('does not answer questions for a new password with the old one', async () => {
     const received: string[][] = []

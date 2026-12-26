@@ -81,7 +81,8 @@ describe.skipIf(!python)('vaults that are moved and copied', () => {
     // The name is for the bucket, but each password still goes to its own server.
     const both = (...args: string[]) => home.run(['--profile', profile, '--username', 'AKIDEXAMPLE', ...args], { env: { ...env, UDUCK_TARGET_PASSWORD: 'secret-key' } })
     const inS3 = (...args: string[]) => home.run(['--profile', profile, '--username', 'AKIDEXAMPLE', ...args], { env: { ...env, UDUCK_PASSWORD: 'secret-key' } })
-    expect((await inS3('--mkdir', 'moto:/vaults/')).code).toBe(0)
+    const created = await inS3('--mkdir', 'moto:/vaults/')
+    expect(created.code, created.stderr).toBe(0)
     const copied = await both('--copy', url('/v/'), 'moto:/vaults/one/', '--vault', '/v/')
     expect(copied.code, copied.stderr).toBe(0)
     expect(await storedInS3('one')).toEqual(original)

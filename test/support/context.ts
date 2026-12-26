@@ -15,7 +15,7 @@ export interface TestContextOptions {
   credentials?: Credentials
   /** Answers to successive login prompts; when exhausted the prompt is cancelled. */
   answers?: Credentials[]
-  confirm?: boolean
+  confirm?: boolean | ((message: string) => boolean)
   options?: Record<string, string>
   /** Accept invalid certificates (default true; test servers are self-signed). */
   trust?: boolean
@@ -44,7 +44,7 @@ export function createTestContext(o: TestContextOptions = {}): TestContext {
       stored: async () => ({ ...o.credentials }),
       prompt: async (_h, _d, p) => { prompts.push(p); const a = answers.shift(); if (!a) throw new BackendError('login-canceled'); return a },
       succeeded: async (_h, _d, c) => { saved.push(c) },
-      confirm: async (_t, message) => { confirms.push(message); return o.confirm ?? true },
+      confirm: async (_t, message) => { confirms.push(message); return typeof o.confirm === 'function' ? o.confirm(message) : o.confirm ?? true },
     },
     oauth: { authorize: async () => tokens, refresh: async () => tokens, ...o.oauth },
     log: { debug() {}, info() {}, warn() {}, error() {} },

@@ -6,11 +6,12 @@ import type {
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
-import { basename, dirname, isFolder, isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
+import { dirname, isFolder, isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
 import { bufferStream } from '../../core/util/streams.ts'
+import { childOf, remove, removeTree, rename, replaceContents, replaceWith } from './changes.ts'
 import {
-  abandon, childOf, closeFile, copyContents, createEntry, flushFile, getFreeSpace, getStatus, hasTimes, intactSize, listSnapshots, lockFile, openContents, openDirectory, openFile, readDirectory, remove, removeTree, rename,
-  replaceContents, replaceWith, setLock, setTimes, setTimestamps, settle, truncate, visit, writeContents, writeSmall,
+  abandon, closeFile, copyContents, createEntry, flushFile, getFreeSpace, getStatus, hasTimes, intactSize, listSnapshots, lockFile, openContents,
+  openDirectory, openFile, readDirectory, setLock, setTimes, setTimestamps, settle, truncate, visit, writeContents, writeSmall,
 } from './files.ts'
 import type { Details, OpenFile, Parameters, Times } from './files.ts'
 import { Access, Attribute, Disposition, Options } from './messages.ts'
@@ -333,10 +334,7 @@ export class SmbSession extends BaseSession {
   }
 
   async #collect(source: Readable, size: number, path: string, signal?: AbortSignal): Promise<Buffer> {
-    const onAbort = () => source.destroy(new BackendError('canceled'))
-    signal?.addEventListener('abort', onAbort, { once: true })
-    try {
-      throwIfAborted(signal)
+    const read = async () => {
       const parts: Buffer[] = []
       let length = 0
       for await (const chunk of source as AsyncIterable<Buffer>) {
@@ -346,9 +344,8 @@ export class SmbSession extends BaseSession {
       }
       if (length !== size) throw sizeError(size, length, path)
       return Buffer.concat(parts)
-    } finally {
-      signal?.removeEventListener('abort', onAbort)
     }
+    return interruptible(read(), signal)
   }
 
   /** Writes the contents and closes the file. */

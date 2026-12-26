@@ -14,12 +14,26 @@ const MINUTE = 60_000
 
 /**
  * Sign of `a - b`; 0 when the dates agree within the precision of the coarser one. FAT stores two seconds, FTP listings
- * show minutes.
+ * show the minute in which the file was changed.
  */
 export function compareTime(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined || b === undefined) return undefined
-  const unit = a % MINUTE === 0 || b % MINUTE === 0 ? MINUTE : 2000
-  return Math.abs(a - b) < unit ? 0 : Math.sign(a - b)
+  const difference = a - b
+  if (Math.abs(difference) < 2000 || (difference < 0 ? a % MINUTE === 0 && -difference < MINUTE : b % MINUTE === 0 && difference < MINUTE)) return 0
+  return Math.sign(difference)
+}
+
+/**
+ * Whether two looks at the same file found the same version. Where the server has no ETag the date decides, but not when it
+ * is off by a time zone: listings of FTP servers show local time.
+ */
+export function sameVersion(a: Facts, b: Facts): boolean {
+  if (a.folder !== b.folder || (a.size !== undefined && b.size !== undefined && a.size !== b.size)) return false
+  if (a.etag !== undefined && b.etag !== undefined) return a.etag === b.etag
+  if (a.modified === undefined || b.modified === undefined) return true
+  const difference = Math.abs(a.modified - b.modified), zone = 15 * MINUTE
+  const rest = difference < 26 * 60 * MINUTE ? Math.min(difference % zone, zone - difference % zone) : difference
+  return rest < (a.modified % MINUTE === 0 || b.modified % MINUTE === 0 ? MINUTE : 2000)
 }
 
 /** True or false when the contents are known to be the same or different, undefined when there is no common checksum. */

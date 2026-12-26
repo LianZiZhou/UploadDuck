@@ -23,6 +23,8 @@ export interface PreferenceStore extends OptionReader {
   /** Explicitly set values only. */
   all(): Record<string, string>
   set(key: string, value: string | undefined): Promise<void>
+  /** Resolves when all changes are stored. Rejects when one of them cannot be. */
+  flush(): Promise<void>
   /** Reader with bookmark `custom` and descriptor `properties` layered on top. */
   forHost(host: Host, descriptor: ProtocolDescriptor): OptionReader
   onChange(listener: (key: string, value: string | undefined) => void): () => void

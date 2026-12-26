@@ -96,7 +96,7 @@ export function createCloudFrontCdn({ host, context, s3 }: { host: Host; context
     async purge(volume, method, files, options) {
       const bucket = bucketOf(volume)
       const signal = until(options)
-      if (method === 'website') throw new BackendError('unsupported', 'The website endpoint has no cache that could be purged.')
+      if (method === 'website') throw new BackendError('unsupported', 'The website endpoint has no cache that could be cleared.')
       const targets = files.map(f => ({ path: '/' + keyOf(f.path), folder: isFolder(f) }))
       // The website endpoint answers requests for every folder with its index document.
       const index = method === 'website-cdn' ? (await readWebsite(s3, bucket, signal)).indexDocument : undefined

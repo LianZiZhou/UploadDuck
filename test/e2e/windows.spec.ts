@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, shot, test } from './support/app.ts'
-import { button, closeWith, connected, connectSftp, dialog, field, menu, names, openConnection, press, row, select, SFTP, state, status, tab, transfer } from './support/ui.ts'
+import { bookmark, button, closeWith, connected, connectSftp, dialog, field, menu, names, openConnection, press, row, select, SFTP, state, status, tab, transfer } from './support/ui.ts'
 
 const MB = 1024 * 1024
 
@@ -76,6 +76,33 @@ test('quit with a running transfer: stay, then exit and continue after the resta
   await state(item, 'complete')
   expect(readFileSync(join(duck.profile.downloads, 'big.bin')).equals(content)).toBe(true)
   expect((await server.traffic()).read - before).toBeLessThan(22 * MB)
+})
+
+test('quit while text is being typed: settings and bookmark are kept', async ({ duck }) => {
+  let page = await duck.start()
+  await press(page, 'Control+Shift+b')
+  let editor = await duck.window(/^Bookmark/)
+  await field(editor, 'Server').fill('127.0.0.1')
+  await expect(bookmark(page, '127.0.0.1')).toBeVisible()
+  await press(page, 'Control+,')
+  let preferences = await duck.window(/^Preferences$/)
+  await preferences.locator('.pref-pages .k-row', { hasText: /^FTP$/ }).click()
+  // The focus stays in both boxes, and the bookmark window saves only after a pause.
+  await field(preferences, 'Anonymous password').fill('duck@pond.example')
+  await field(editor, 'Nickname').fill('Typed at last')
+  await duck.quit()
+
+  page = await duck.start()
+  await expect(page.locator('.ub-bookmarks .k-row')).toHaveCount(1)
+  await expect(bookmark(page, 'Typed at last')).toBeVisible()
+  await bookmark(page, 'Typed at last').click()
+  await page.keyboard.press('Control+e')
+  editor = await duck.window(/^Bookmark - Typed at last$/)
+  await expect(field(editor, 'Server')).toHaveValue('127.0.0.1')
+  await press(page, 'Control+,')
+  preferences = await duck.window(/^Preferences$/)
+  await preferences.locator('.pref-pages .k-row', { hasText: /^FTP$/ }).click()
+  await expect(field(preferences, 'Anonymous password')).toHaveValue('duck@pond.example')
 })
 
 test('the engine process crashes: message, new process, connect again', async ({ duck, servers }) => {

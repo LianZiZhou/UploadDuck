@@ -86,7 +86,7 @@ describe('SharePoint', () => {
   })
   it('explains who has to approve the permission for groups, and that the login has to be repeated', async () => {
     const options = { 'sharepoint.groups.enable': 'true' }
-    const explained = { message: expect.stringMatching(/GroupMember\.Read\.All.*administrator.*log in again.*sharepoint\.groups\.enable/i) as string }
+    const explained = { message: expect.stringMatching(/GroupMember\.Read\.All.*administrator.*log in again.*sharepoint\.groups\.enable/is) as string }
     // The provider refuses the login that asks for the permission.
     const refused = { authorize: async () => { throw new BackendError('login-failure', 'Access was denied', { status: 'access_denied' }) } }
     await expect(connect(mock, 'sharepoint', { oauth: refused, options })).rejects.toMatchObject({ code: 'login-failure', ...explained })

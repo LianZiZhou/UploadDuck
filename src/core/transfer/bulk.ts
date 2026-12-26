@@ -5,7 +5,7 @@ import type { Connection } from './connections.ts'
 import type { Unit } from './model.ts'
 import type { Run } from './run.ts'
 import { guard } from './run.ts'
-import { displayName } from './units.ts'
+import { displayName, isFinished } from './units.ts'
 
 type Kind = 'download' | 'upload'
 
@@ -65,11 +65,11 @@ async function decided(run: Run): Promise<Unit[]> {
   const units: Unit[] = []
   for (let unit; (unit = run.workers.units.shift()) !== undefined;) {
     const next = unit
-    let wanted = false
-    const done = await guard(run, displayName(next), async () => { wanted = await resolveConflict(run, next) })
+    let wanted = false, finished = false
+    const done = await guard(run, displayName(next), async () => { finished = await isFinished(run, next); wanted = !finished && await resolveConflict(run, next) })
     if (done && wanted) { units.push(next); continue }
     const file = run.progress.begin(displayName(next), next.source.size)
-    if (done) file.skipped(); else file.failed()
+    if (finished) { file.move(next.source.size ?? 0); file.done() } else if (done) file.skipped(); else file.failed()
   }
   return units
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest'
-import { setCatalogue, t, tn } from '../../src/shared/i18n.ts'
+import { formatLocale, setCatalogue, t, tn } from '../../src/shared/i18n.ts'
 
 afterEach(() => setCatalogue('en', {}))
 
@@ -26,4 +26,18 @@ it('uses the plural forms of the language', () => {
   expect([tn(1, '1 file', '{0} files'), tn(2500, '1 file', '{0} files')]).toEqual(['1 file', '2,500 files'])
   setCatalogue('ru', { '1 file': '1 файл', '{0} files': '{0} файлов', '{0} files|one': '{0} файл', '{0} files|few': '{0} файла' })
   expect([1, 3, 5, 21].map(n => tn(n, '1 file', '{0} files'))).toEqual(['1 файл', '3 файла', '5 файлов', '21 файл'])
+})
+it('keeps the direction of values to themselves in Hebrew only, and never in texts without values', () => {
+  setCatalogue('he', { '{0}, {1} of {2}': '{0}, {1} מתוך {2}', '{0} link': 'קישור אל {0}', 'Deleting {0}': 'מוחק את {0}' })
+  expect(t('{0}, {1} of {2}', 'a.txt', 6, 24)).toBe('\u2068a.txt\u2069, \u20686\u2069 מתוך \u206824\u2069')
+  expect(t('Deleting a.txt')).toBe('מוחק את \u2068a.txt\u2069')
+  // This one becomes a file name.
+  expect(t('{0} link').replace('{0}', () => 'a.txt')).toBe('קישור אל a.txt')
+  setCatalogue('de', { 'Deleting {0}': '{0} wird gelöscht' })
+  expect(t('Deleting a.txt')).toBe('a.txt wird gelöscht')
+})
+it('formats numbers in Galician, which Electron does not know, like in Spanish', () => {
+  setCatalogue('gl', { '{0} files': '{0} ficheiros' })
+  expect(formatLocale()).toBe('es')
+  expect(tn(12500, '1 file', '{0} files')).toBe('12.500 ficheiros')
 })

@@ -81,7 +81,7 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
   /** The access key id of CloudFront is remembered in the bookmark. */
   async function saveCustom(browser: Browser): Promise<void> {
     const { uuid, custom } = browser.connection.host
-    if (custom) await browsers.updateBookmark(uuid, b => ({ ...b, custom: { ...b.custom, ...custom } }))
+    if (custom) await context.bookmarks.update(uuid, b => ({ ...b, custom: { ...b.custom, ...custom } }))
   }
 
   type Reader = (browser: Browser, remote: Remote, items: RemoteItem[]) => Promise<Omit<InfoData, 'items'>>

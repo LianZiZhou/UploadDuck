@@ -95,7 +95,7 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
     const { name } = descriptor
     const id = await prompts.ask({
       kind: 'text', title: `${name} Client ID`, save: true,
-      message: `UploadDuck does not include a client ID for ${name}. Enter the client ID of an application that is registered at ${URL.parse(config.authorizationUrl)?.hostname || host.hostname}. `
+      message: `UploadDuck does not include a client ID for ${name}. Enter the client ID of an application that is registered at ${URL.parse(config.authorizationUrl)?.hostname || host.hostname}.\n`
         + `Its redirect URI must be ${config.redirectUri.replace(/:0(?=[/?#]|$)/, '')}${/:0([/?#]|$)/.test(config.redirectUri) ? ' (with any port)' : ''}. On a private or company server, ask the administrator to register it.`,
     }, signal)
     if (!id?.value.trim()) throw new BackendError('login-canceled')

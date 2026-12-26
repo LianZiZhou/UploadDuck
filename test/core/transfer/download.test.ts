@@ -360,7 +360,7 @@ describe('large files', () => {
 
     // Stopped half-way, the beginning stays where it was, and the next start continues with all that has arrived.
     const beginning = data.subarray(0, 2 * MiB), offsets: (number | undefined)[] = []
-    const g = start({ preferences: existing, trash: true, features: f => ({ ...f, read: (p, o) => { offsets.push(o?.offset); return f.read(p, o) } }) })
+    const g = start({ preferences: existing, trash: true, features: f => ({ ...f, read: (p, o) => { if (o?.length === undefined) offsets.push(o?.offset); return f.read(p, o) } }) })
     g.server.put('/big.bin', data, { checksum })
     g.server.latency = 4
     put(g.local('big.bin'), beginning)
@@ -432,17 +432,17 @@ describe('large files', () => {
   })
 
   it('starts again when the file is replaced during the download', async () => {
-    for (const times of [1, Infinity]) {
-      const h = start()
+    for (const times of [2, Infinity]) {
       let version = 0, current = data
+      const h = start({ features: f => ({ ...f, read: async (p, o) => {
+        const stream = await f.read(p, o)
+        // Between the first and the last segment, and while the whole file is read.
+        if (++version <= times && version !== 1) h.server.put('/big.bin', current = randomBytes(data.length), { modified: Date.UTC(2025, 0, 1) + version * 1_234_567 })
+        return stream
+      } }) })
       h.server.put('/big.bin', data)
-      h.server.before = op => {
-        if (op !== 'read' || version >= times * 2) return
-        // Between the first and the last segment.
-        if (++version % 2 === 0) h.server.put('/big.bin', current = randomBytes(data.length), { modified: Date.UTC(2025, 0, 1) + version * 3_600_000 })
-      }
       const t = await h.run(single(h))
-      if (times === 1) { expect(t.state).toBe('complete'); same(h.local('big.bin'), current) } else {
+      if (times === 2) { expect(t.state).toBe('complete'); same(h.local('big.bin'), current) } else {
         expect(t).toMatchObject({ state: 'failed', error: { message: 'The file was changed on the server while it was downloaded' } })
         expect(readdirSync(h.local())).toEqual([])
       }

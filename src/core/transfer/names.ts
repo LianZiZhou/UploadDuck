@@ -1,6 +1,8 @@
 import { extname } from '../util/paths.ts'
 
 const LIMIT = 255
+/** End of the names of unfinished files. */
+export const PARTIAL = '.duckpart'
 
 /** A name that the local file system accepts and that stays inside its folder. The extension survives. */
 export function sanitizeLocalName(name: string, platform: NodeJS.Platform = process.platform): string {
@@ -39,20 +41,29 @@ export function renamed(name: string, format: string, stamp: number, attempt = 1
   const d = new Date(stamp)
   const two = (n: number) => String(n).padStart(2, '0')
   const time = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`
-  return fill(format.includes('{1}') ? format : '{0} ({1}){2}', [base, attempt > 1 ? `${time} ${attempt}` : time, suffix])
+  return fill(format.includes('{1}') ? format : '{0} ({1}){2}', base, attempt > 1 ? `${time} ${attempt}` : time, suffix)
 }
 
 /** `photo.jpg` -> `photo (2).jpg` */
 export function numbered(name: string, attempt: number): string {
   const [base, suffix] = split(name)
-  return `${base} (${attempt})${suffix}`
+  return fill('{0} ({1}){2}', base, String(attempt), suffix)
 }
 
 export function temporaryName(name: string, format: string, id: string): string {
-  return fill(format.includes('{1}') ? format : '{0}-{1}', [name, id]).replaceAll('/', '_')
+  return fill(format.includes('{1}') ? format : '{0}-{1}', name, id).replaceAll('/', '_')
 }
 
-function fill(format: string, values: string[]): string {
+/** Shortens the first value, so that a name that is almost too long gets no longer than file systems allow. */
+function fill(format: string, ...[first, ...rest]: [string, ...string[]]): string {
   // Java's MessageFormat, which the original option uses, quotes literal text with apostrophes.
-  return format.replace(/^'(.*)'$/, '$1').replace(/\{(\d)\}/g, (m, i: string) => values[Number(i)] ?? m)
+  const insert = (value: string) => format.replace(/^'(.*)'$/, '$1').replace(/\{(\d)\}/g, (m, i: string) => [value, ...rest][Number(i)] ?? m)
+  const room = LIMIT - Buffer.byteLength(insert(''))
+  if (Buffer.byteLength(first) <= room) return insert(first)
+  let short = '', used = 0
+  for (const character of first) {
+    if ((used += Buffer.byteLength(character)) > room) break
+    short += character
+  }
+  return insert(short)
 }

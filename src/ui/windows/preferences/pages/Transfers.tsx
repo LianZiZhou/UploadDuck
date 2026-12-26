@@ -78,7 +78,7 @@ function PermissionsTab() {
     <>
       <PermissionGroup direction="download" label={t('Downloads')} same={t('Same as on the server')} />
       <PermissionGroup direction="upload" label={t('Uploads')} same={t('Same as the local file or folder')} />
-      <Hint>{t('Permissions apply to servers with UNIX permissions; on S3 and Azure the access control list is changed. Changing them slows down uploads of many files with FTP.')}</Hint>
+      <Hint>{t('Permissions apply to servers with UNIX permissions. They never make files on S3, Google Cloud Storage or Azure public: that is decided by the default ACL of the protocol or by sharing a file. Changing permissions slows down uploads of many files with FTP.')}</Hint>
     </>
   )
 }

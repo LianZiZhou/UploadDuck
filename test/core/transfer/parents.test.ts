@@ -25,7 +25,8 @@ describe('folders with identifiers', () => {
 
   it('names the parent of everything that is created', async () => {
     for (const kind of ['upload', 'sync'] as const) {
-      const created: Record<string, string | undefined> = {}, h = harness({ features: identified(created) })
+      // Servers with identifiers store files in one step.
+      const created: Record<string, string | undefined> = {}, h = harness({ features: identified(created), resume: false })
       open.push(h)
       local(h); h.server.dir('/data')
       expect((await h.run({ kind, sync: 'upload', exists: 'overwrite', roots: [{ remote: directory('/data'), local: h.local('data') }] })).state).toBe('complete')

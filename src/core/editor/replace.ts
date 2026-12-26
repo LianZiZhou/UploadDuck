@@ -47,6 +47,8 @@ export async function replaceFile(session: Session, file: PathRef, current: Remo
   if (!features.write) throw new BackendError('unsupported', 'The connection is read-only', { path: file.path })
   const write = async (target: PathRef, exists: boolean, attributes: Partial<WriteOptions>): Promise<PathRef> => {
     const content = createReadStream(source.path)
+    // Whoever reads learns about a failure. Without a listener, one that comes after the end of the upload would end the program.
+    content.on('error', () => undefined)
     try { return (await features.write!(target, content, { ...attributes, size: source.size, exists })).ref } finally { content.destroy() }
   }
   const known = current?.attributes

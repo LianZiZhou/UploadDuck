@@ -137,7 +137,7 @@ export class NextcloudSession extends WebDavSession {
       if (schemes.length && schemes.every(s => s === 'bearer')) {
         return new BackendError('unsupported', 'The server only accepts logins with OpenID Connect. Choose the ownCloud Infinite Scale or OpenCloud connection profile.', { status: 401 })
       }
-      if (error?.code === 'login-failure' && this.credentials.username) return new BackendError('login-failure', `${error.message} Accounts with two-factor authentication need an app password.`, { status: 401 })
+      if (error?.code === 'login-failure' && this.credentials.username) return new BackendError('login-failure', `${error.message}\nAccounts with two-factor authentication need an app password.`, { status: 401 })
     }
     if (error && response.status === 400 && /checksum.*does not match/i.test(error.message)) return new BackendError('checksum-mismatch', error.message, { status: 400, ...(error.path && { path: error.path }) })
     return error

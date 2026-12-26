@@ -84,6 +84,20 @@ describe.concurrent('info window', () => {
     }, params('general'))
     expect(result).toEqual(['Info - robots.txt'])
   }, 30_000)
+  it('translates names of regions and addresses that come from the engine', async () => {
+    const result = await onPage('info', 'translated', async () => {
+      ui.translate({ 'EU (Frankfurt)': 'EU (Francoforte)', 'Signed for {0}': 'Unterschrieben für {0}' })
+      const read = (location: string) => async (_b: string, refs: object[]) => ({ items: refs.map(r => ({ ...r, name: 'a', attributes: {} })), location, urls: [{ kind: 'signed', url: 'https://x/', label: 'Signed for 1 day' }] })
+      const show = async (location: string, name: string) => { ui.handlers['info.read'] = read(location) as never; ui.emitShell('window.params', { browserId: 'mock', items: [{ path: '/home/' + name, type: 'file' }] }); await ui.wait(200); return ui.text() }
+      const known = await show('eu-central-1', 'a')
+      const tip = document.querySelector('[role=tabpanel] a')!.getAttribute('data-tip')
+      return { known, tip, unknown: await show('mars-1', 'b') }
+    }, params('s3'))
+    expect(result.known).toContain('EU (Francoforte)')
+    expect(result.tip).toBe('Unterschrieben für 1 day\nhttps://x/')
+    // An identifier is no text.
+    expect(result.unknown).toContain('mars-1')
+  }, 30_000)
   it('does not claim several values for one file', async () => {
     const result = await onPage('info', 'storage-none', async () => {
       const options = [{ algorithm: 'none', label: 'None' }, { algorithm: 'AES256', label: 'SSE-S3 (AES-256)' }]
@@ -254,6 +268,21 @@ describe.concurrent('info window', () => {
       return { question, declined, left }
     }, { ...params('s3'), size: '480x680' })
     expect(result).toEqual({ question: [true, 'Cancel'], declined: [[], false], left: [] })
+  }, 30_000)
+  it('sends the last change of a closing window although an earlier one is on its way', async () => {
+    const sent = await onPage('info', 'closing', async () => {
+      ui.handlers['info.setLifecycle'] = () => new Promise(() => {})
+      await ui.wait(200)
+      const days = () => document.querySelectorAll<HTMLInputElement>('[role=spinbutton]')[0]!
+      const type = async (text: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(days(), text); days().dispatchEvent(new Event('input', { bubbles: true })); await ui.wait(30) }
+      await type('40')
+      await ui.wait(900)
+      await type('50')
+      window.dispatchEvent(new Event('beforeunload'))
+      await Promise.resolve()
+      return ui.called('info.setLifecycle').map(c => (c[2] as { transitionDays?: number }).transitionDays)
+    }, { ...params('s3'), size: '480x680' })
+    expect(sent).toEqual([40, 50])
   }, 30_000)
   it('keeps what is typed while an earlier change is still being saved', async () => {
     const result = await onPage('info', 'metadata-typing', async () => {

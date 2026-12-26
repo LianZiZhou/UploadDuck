@@ -2,7 +2,7 @@ import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { BookmarkImporter } from '../../src/core/contracts/index.ts'
+import type { BookmarkImporter, Host, SessionContext } from '../../src/core/contracts/index.ts'
 import { writeDuckFile } from '../../src/core/bookmarks/index.ts'
 import { BackendError } from '../../src/core/errors.ts'
 import { Workspace } from '../../src/engine/workspace.ts'
@@ -197,6 +197,133 @@ describe('the workspace', () => {
     await expect(workspace.save([testHost({ nickname: 'New' }), broken])).rejects.toThrow('disk full')
     expect(await readdir(h.paths.sessions)).toEqual(before)
   })
+})
+
+describe('bookmarks that are still being saved', () => {
+  let old: Host
+  beforeEach(async () => {
+    h = await startEngine()
+    old = await h.bookmarks.save(testHost({ nickname: 'Old', username: 'old' }))
+    // A slow disk: the windows do not wait for the answer before they send the next change.
+    const { save } = h.bookmarks
+    h.bookmarks.save = async host => { await new Promise(r => setTimeout(r, 40)); return save(host) }
+  })
+  const accounts = () => [...h.credentials.passwords.keys()]
+
+  it('get the password for their new user name', async () => {
+    const w = h.window()
+    const changed = w.call('bookmarks.save', { ...old, username: 'new' }), stored = w.call('bookmarks.setPassword', old.uuid, 'secret'), known = w.call('bookmarks.hasPassword', old.uuid)
+    await Promise.all([changed, stored, known])
+    expect(accounts()).toEqual(['one new'])
+    expect(await w.call('bookmarks.hasPassword', old.uuid)).toBe(true)
+  })
+
+  it('leave no password behind when they are deleted right after a change', async () => {
+    const w = h.window()
+    await Promise.all([w.call('bookmarks.save', { ...old, username: 'new' }), w.call('bookmarks.setPassword', old.uuid, 'secret')])
+    await Promise.all([w.call('bookmarks.save', { ...old, username: 'newer' }), w.call('bookmarks.setPassword', old.uuid, 'secret'), w.call('bookmarks.remove', 'bookmarks', [old.uuid])])
+    expect(accounts()).toEqual(['one new'])
+    expect(h.bookmarks.list()).toEqual([])
+  })
+
+  it('keep the change when a login writes to them at the same time', async () => {
+    const w = h.window()
+    h.server().adapt = (f, s) => ({ ...f, home: async () => { s.host.custom = { ...s.host.custom, role: 'admin' }; return folder('/') } })
+    const changes = ['A', 'B', 'C'].map(async (nickname, i) => { await new Promise(r => setTimeout(r, i * 15)); await w.call('bookmarks.save', { ...old, nickname, username: 'new' }) })
+    await Promise.all([w.call('browser.connect', w.id, old), ...changes])
+    await until(() => expect(h.bookmarks.get(old.uuid)).toMatchObject({ nickname: 'C', username: 'new' }))
+    await h.stop()
+    expect(h.bookmarks.get(old.uuid)).toMatchObject({ nickname: 'C', username: 'new' })
+  })
+
+  it('keep what the login has found out, too', async () => {
+    const w = h.window()
+    h.server().adapt = (f, s) => ({ ...f, home: async () => { s.host.custom = { ...s.host.custom, role: 'admin' }; return folder('/') } })
+    const changed = w.call('bookmarks.save', { ...old, nickname: 'New' })
+    await w.call('browser.connect', w.id, old)
+    await changed
+    expect(h.bookmarks.get(old.uuid)).toMatchObject({ nickname: 'New', custom: { role: 'admin' }, lastAccessed: expect.any(Number) })
+  })
+
+  it('are sorted by their new names', async () => {
+    const w = h.window(), other = await w.call('bookmarks.save', testHost({ nickname: 'Middle' }))
+    await Promise.all([w.call('bookmarks.save', { ...old, nickname: 'Alpha' }), w.call('bookmarks.sort', 'nickname')])
+    expect((await w.call('bookmarks.list', 'bookmarks')).map(b => b.nickname)).toEqual(['Alpha', 'Middle'])
+    await Promise.all([w.call('bookmarks.save', { ...other, nickname: 'Aaa' }), w.call('bookmarks.sort', 'nickname')])
+    expect((await w.call('bookmarks.list', 'bookmarks')).map(b => b.nickname)).toEqual(['Aaa', 'Alpha'])
+  })
+})
+
+describe('windows that are closed by the end of the application', () => {
+  it('get everything stored that they save at the last moment', async () => {
+    h = await startEngine()
+    const w = h.window(), old = await w.call('bookmarks.save', testHost({ nickname: 'Old' })), gone = await w.call('bookmarks.save', testHost({ nickname: 'Gone' }))
+    const early = [w.call('prefs.set', 'browser.font.size', '12'), w.call('bookmarks.save', { ...old, nickname: 'Renamed' }), w.call('bookmarks.save', testHost({ nickname: 'New' }))]
+    const stopped = h.stop()
+    // These arrive when the engine is stopping already.
+    const late = [w.call('prefs.set', 'browser.columns', 'name'), w.call('bookmarks.remove', 'bookmarks', [gone.uuid])]
+    await stopped
+    const { readFile } = await import('node:fs/promises')
+    const names = (await readdir(h.paths.bookmarks)).filter(n => n.endsWith('.duck'))
+    const stored = (await Promise.all(names.map(n => readFile(join(h.paths.bookmarks, n), 'utf8')))).join('')
+    expect(['Renamed', 'New', 'Old', 'Gone'].map(n => stored.includes(`<string>${n}</string>`))).toEqual([true, true, false, false])
+    expect(JSON.parse(await readFile(join(h.support, 'preferences.json'), 'utf8'))).toMatchObject({ 'browser.font.size': '12', 'browser.columns': 'name' })
+    await Promise.allSettled([...early, ...late])
+  })
+
+  /** Things that are stored slowly, by the part of the engine that nobody waits for. */
+  const slowly = async <T>(work: () => Promise<T>): Promise<T> => { await new Promise(r => setTimeout(r, 60)); return work() }
+
+  it('do not lose a password or the tokens of the last login', async () => {
+    h = await startEngine()
+    const { credentials } = h, save = credentials.save.bind(credentials)
+    credentials.save = (...a) => slowly(() => save(...a))
+    h.server().password = 'secret'
+    const w = h.window()
+    w.answer(() => ({ username: 'alice', password: 'secret', save: true }))
+    const connecting = w.call('browser.connect', w.id, testHost()).catch(() => undefined)
+    await until(() => expect(h.server().logins).toHaveLength(1))
+    expect(credentials.passwords.size).toBe(0)
+    await h.stop()
+    expect(credentials.passwords.get('one alice')?.password).toBe('secret')
+    await connecting
+  })
+
+  it('do not lose a host key or certificate that was accepted just now', async () => {
+    const { readFile } = await import('node:fs/promises'), { rootCertificates } = await import('node:tls'), { X509Certificate } = await import('node:crypto')
+    h = await startEngine()
+    const blob = Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('ssh-ed25519'), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 7)]), { raw } = new X509Certificate(rootCertificates[0]!)
+    h.server().adapt = (f, s) => ({ ...f, command: async c => {
+      const { context } = s as unknown as { context: SessionContext }
+      if (c === 'key') await context.hostKeys.verify({ hostname: 'one', port: 22 }, { type: 'ssh-ed25519', blob }); else await context.trust.verify('one', [raw], 'SELF_SIGNED_CERT_IN_CHAIN')
+    } })
+    const w = await h.connect(), run = (command: string) => w.call('browser.command', w.id, command, folder('/')).catch(() => undefined)
+    const running = [run('key'), run('certificate')]
+    await until(() => expect(w.prompts).toHaveLength(2))
+    for (const { id } of w.prompts) void w.call('prompt.respond', id, { accept: true, always: true })
+    // The answers are on their way when the application is told to quit.
+    await new Promise(r => setImmediate(r))
+    await h.stop()
+    expect(await readFile(join(h.support, 'known_hosts'), 'utf8')).toContain('ssh-ed25519')
+    expect(await readFile(join(h.support, 'certificates.json'), 'utf8')).toContain('"host": "one"')
+    await Promise.all(running)
+  })
+
+  it('do not keep the application from ending, and what was not saved is in the log', async () => {
+    h = await startEngine()
+    const { credentials, bookmarks } = h, w = h.window(), saved = await w.call('bookmarks.save', testHost())
+    credentials.save = () => new Promise(() => {})
+    const save = bookmarks.save
+    bookmarks.save = async () => slowly(async () => { throw new BackendError('local-io', 'The disk is full') })
+    void w.call('bookmarks.setPassword', saved.uuid, 'p').catch(() => undefined)
+    void w.call('bookmarks.save', { ...saved, nickname: 'x' }).catch(() => undefined)
+    const started = Date.now()
+    await h.stop()
+    bookmarks.save = save
+    // The main process waits for 10 seconds.
+    expect(Date.now() - started).toBeLessThan(9500)
+    expect(h.lines.filter(l => l.startsWith('error'))).toEqual([expect.stringContaining('The disk is full'), expect.stringContaining('Not everything was saved')])
+  }, 15_000)
 })
 
 describe('external editors', () => {

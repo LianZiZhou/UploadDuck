@@ -31,7 +31,7 @@ const DRIVE_SELECT = 'id,name,driveType,webUrl,createdDateTime,lastModifiedDateT
 
 /** Needs the consent of an administrator, which would keep the users of many organizations from logging in. */
 export const GROUPS_SCOPE = 'GroupMember.Read.All'
-export const GROUPS_HINT = `The Groups folder needs the permission ${GROUPS_SCOPE}, which an administrator of the organization has to approve. `
+export const GROUPS_HINT = `The Groups folder needs the permission ${GROUPS_SCOPE}, which an administrator of the organization has to approve.\n`
   + 'After that, log in again, because the present login does not include it. To connect without groups, switch off the option sharepoint.groups.enable'
 /** Casting the collection to groups is an advanced query, which needs the header and the count. */
 const MEMBERSHIPS = { url: '/me/memberOf/microsoft.graph.group', query: { $count: true, $select: 'id,displayName,groupTypes' }, headers: { ConsistencyLevel: 'eventual' } }

@@ -1,6 +1,9 @@
 /** Check box tree of the overwrite and synchronisation prompts. A folder without its parent in the list is a root. */
 import type { TransferPromptItem } from '../../../core/contracts/index.ts'
 
+/** Warning on the first item when there are more files than the engine sends. It is about the list, not about that item. */
+export const INCOMPLETE = 'Not all files are shown. The action applies to the others as well.'
+
 export interface PromptTree {
   items: Map<string, TransferPromptItem>
   children: Map<string | undefined, TransferPromptItem[]>

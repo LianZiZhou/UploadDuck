@@ -12,6 +12,7 @@ import { InfoWindow } from '../../../src/ui/windows/info/index.tsx'
 import { usePrompts } from '../../../src/ui/windows/shared/prompts.tsx'
 import { ShareDialog } from '../../../src/ui/windows/browser/dialogs/ShareDialog.tsx'
 import { makeItem } from '../../../src/core/util/paths.ts'
+import { setCatalogue } from '../../../src/shared/i18n.ts'
 
 const bridge = createMockBridge()
 const calls: unknown[][] = []
@@ -44,7 +45,11 @@ function Share({ search }: { search: boolean }) {
   const item = makeItem('/docs/report.pdf', 'file')
   return (
     <WindowFrame caption="Share">
-      <ShareDialog item={item} direction="download" password search={search} recipients={query => engine.call('files.shareRecipients', 'mock', item, query)}
+      <ShareDialog item={item} direction="download" password search={search} recipients={async query => {
+        // This is asked at once, before a test had the chance to prepare its answer.
+        while (query === undefined && !ui.handlers['files.shareRecipients']) await wait(20)
+        return engine.call('files.shareRecipients', 'mock', item, query)
+      }}
         create={options => engine.call('files.share', 'mock', item, { direction: 'download', ...options })} copy={url => void shell.call('clipboard.writeText', url)} open={url => void shell.call('shell.openExternal', url)} onClose={() => { calls.push(['closed']) }} />
       <DialogHost />
     </WindowFrame>
@@ -63,6 +68,8 @@ function control(label: string): HTMLElement {
 }
 const ui = {
   calls, wait,
+  /** Translations for what is rendered from now on. */
+  translate: (messages: Record<string, string>) => { setCatalogue('de', messages) },
   /** Replacements for handlers of the mock bridge. */
   handlers: {} as Record<string, (...args: any[]) => unknown>,
   called: (method: string) => calls.filter(c => c[0] === method).map(c => c.slice(1)),

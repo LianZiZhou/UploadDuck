@@ -9,9 +9,10 @@ describe.concurrent('share dialog', () => {
     const result = await onPage('share', 'share-link', async () => {
       ui.handlers['files.shareRecipients'] = async () => [{ id: 'u1', label: 'alice@example.net' }, { id: 'u2', label: 'bob@example.net' }]
       ui.handlers['files.share'] = async (_b, _i, o: { expires: number }) => ({ kind: 'share', url: 'https://example.net/s/1', label: 'Share link', expires: o.expires })
-      await ui.wait(100)
-      const combo = document.querySelector<HTMLElement>('[role=combobox]')
-      if (combo) { combo.focus(); await ui.key('End', combo) }
+      await ui.wait(300)
+      const combo = document.querySelector<HTMLElement>('[role=combobox]')!
+      combo.focus()
+      await ui.key('End', combo)
       await ui.check('Password:')
       const incomplete = ui.enabled('Create Link')
       const password = document.querySelector<HTMLInputElement>('input[type=password]')!
@@ -24,9 +25,21 @@ describe.concurrent('share dialog', () => {
       await ui.press('Copy and Close')
       return { incomplete, text, secretLeft, options: ui.called('files.share')[0]![2] as { expires: number }, now: Date.now(), copied: ui.called('clipboard.writeText'), closed: ui.called('closed').length }
     })
-    expect(result).toMatchObject({ incomplete: false, secretLeft: false, options: { direction: 'download', password: 's3cret' }, copied: [['https://example.net/s/1']], closed: 1 })
+    expect(result).toMatchObject({ incomplete: false, secretLeft: false, options: { direction: 'download', password: 's3cret', recipient: 'u2' }, copied: [['https://example.net/s/1']], closed: 1 })
     expect(Math.round((result.options.expires - result.now) / 86_400_000)).toBe(7)
     expect(result.text).toContain('The link expires on')
+  })
+  it('translates the fixed choices of a provider', async () => {
+    const text = await onPage('share', 'share-translated', async () => {
+      ui.translate({ 'Team members with the link': 'Teammitglieder mit dem Link' })
+      ui.handlers['files.shareRecipients'] = async () => [{ id: 'team', label: 'Team members with the link' }]
+      await ui.wait(300)
+      const combo = document.querySelector<HTMLElement>('[role=combobox]')!
+      combo.focus()
+      await ui.key('End', combo)
+      return combo.textContent
+    })
+    expect(text).toContain('Teammitglieder mit dem Link')
   })
   it('keeps the settings when the server refuses', async () => {
     const result = await onPage('share', 'share-refused', async () => {

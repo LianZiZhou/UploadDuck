@@ -304,7 +304,7 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
     const stored = (await s.features.stat(file, { signal })).attributes.size
     if (stored === counter.bytes) return
     const problem = stored === undefined ? `The server does not tell the size of the copy of ${source.name}` : `The copy of ${source.name} has ${stored} instead of ${counter.bytes} bytes`
-    throw new BackendError('interoperability', `${problem}. The original was kept`, { path: source.path })
+    throw new BackendError('interoperability', `${problem}\nThe original was kept`, { path: source.path })
   }
   const direct = await change(remote, async (s, repeated) => {
     if (!s.features.write) throw new BackendError('unsupported', 'The connection is read-only')

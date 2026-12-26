@@ -205,6 +205,16 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
     expect(readFileSync(remote(`${top}/b.txt`), 'utf8')).toBe('b')
   })
 
+  /** Resuming compares the beginning and the end of what is there. A mark between them shows whether it is transferred again. */
+  const MARK = 500_000
+  const mark = (path: string) => { const data = readFileSync(path); data[MARK] = 0x21; writeFileSync(path, data) }
+  function expectMarked(path: string, content: Buffer) {
+    const data = readFileSync(path), expected = Buffer.from(content)
+    expected[MARK] = 0x21
+    expect(data.length).toBe(content.length)
+    expect(data.equals(expected)).toBe(true)
+  }
+
   it('continues an interrupted download', async () => {
     const content = Buffer.alloc(6 * 1024 * 1024, 'x')
     store(`${top}/big.bin`, content)
@@ -215,13 +225,9 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
     child.kill('SIGKILL')
     await result
     expect(existsSync(home.file('big.bin'))).toBe(false)
-    // A mark in the data that is there already shows that it is not transferred again.
-    const partial = readFileSync(part); partial[0] = 0x21; writeFileSync(part, partial)
+    mark(part)
     expect((await run(args)).code).toBe(0)
-    const downloaded = readFileSync(home.file('big.bin'))
-    expect(downloaded.length).toBe(content.length)
-    expect(downloaded[0]).toBe(0x21)
-    expect(downloaded.subarray(1).equals(content.subarray(1))).toBe(true)
+    expectMarked(home.file('big.bin'), content)
   })
 
   it('continues an interrupted upload', async () => {
@@ -232,14 +238,10 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
     await expect.poll(() => existsSync(target) && readFileSync(target).length, { timeout: 15_000 }).toBeGreaterThan(1024 * 1024)
     child.kill('SIGKILL')
     await result
-    const partial = readFileSync(target)
-    expect(partial.length).toBeLessThan(content.length)
-    partial[0] = 0x21; writeFileSync(target, partial)
+    expect(readFileSync(target).length).toBeLessThan(content.length)
+    mark(target)
     expect((await run([...args, '--existing', 'resume'])).code).toBe(0)
-    const uploaded = readFileSync(target)
-    expect(uploaded.length).toBe(content.length)
-    expect(uploaded[0]).toBe(0x21)
-    expect(uploaded.subarray(1).equals(content.subarray(1))).toBe(true)
+    expectMarked(target, content)
   })
 
   it('reports missing files with their own exit code', async () => {

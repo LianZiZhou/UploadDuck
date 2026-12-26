@@ -4,7 +4,7 @@
 
 A file transfer client for Windows, macOS and Linux that looks like a program from the 1990s. It connects to FTP, SFTP, WebDAV and SMB servers, to cloud storage such as Amazon S3, Google Cloud Storage and Azure, and to services such as Google Drive, OneDrive, Dropbox and Box.
 
-> **Early version.** There is no published release yet. The cloud services were tested with stand-ins and not with real accounts; [Protocols](docs/protocols.md) says for each protocol what was tested and how. Keep copies of important files.
+> **Early version.** There is no published release yet. The cloud services were tested with stand-ins and not with real accounts; [Protocols](docs/protocols.md) says for each protocol what was tested and how. Keep copies of important files. **[Known limits](docs/known-limits.md) lists what can cost data, what is missing, and what was never tried. Read it first.**
 
 ## Features
 
@@ -25,6 +25,7 @@ A file transfer client for Windows, macOS and Linux that looks like a program fr
 | [First connection](docs/getting-started.md) | Connecting, bookmarks, transfers, vaults |
 | [Your own OAuth clients](docs/oauth.md) | Needed for Google Drive, OneDrive, Dropbox, Box and other services with a login in the browser |
 | [Protocols](docs/protocols.md) | Features of each protocol, and how they were tested |
+| [Known limits](docs/known-limits.md) | What can cost data, what is missing, what was never tried |
 | [Command line](docs/cli.md) | Commands and options of `uduck` |
 | [Building from source](docs/building.md) | Building, testing, making releases |
 | [Architecture](docs/architecture.md) | For contributors |

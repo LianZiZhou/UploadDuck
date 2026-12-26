@@ -38,10 +38,7 @@ export interface PlatformOptions {
   /** After a click on a notification, for one of a transfer or of a window. */
   show(transfer: boolean): void
 }
-export interface Platform extends PlatformMethods, Required<Pick<PlatformServices, 'trash'>> {
-  /** Transfers that are running now. */
-  readonly active: number
-}
+export type Platform = PlatformMethods & Required<Pick<PlatformServices, 'trash'>>
 
 /** Services that need Electron, called by the engine. */
 export function createPlatform(options: PlatformOptions): Platform {
@@ -76,7 +73,6 @@ export function createPlatform(options: PlatformOptions): Platform {
   }
 
   return {
-    get active() { return active },
     async openExternal(url) {
       const parsed = parseUrl(url)
       if (parsed.protocol === 'file:') { await openPath(fileURLToPath(parsed)); return }

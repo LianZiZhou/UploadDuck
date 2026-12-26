@@ -4,7 +4,7 @@
 
 What each protocol can do, and how far that has been tested. The tables follow the source code and the tests of December 2026.
 
-> **No protocol has been tested with a real cloud account.** Services such as Dropbox, Amazon S3 or Google Drive were replaced in the tests by other programs, as the last column of each table says. Try out important work with copies of your files first.
+> **No protocol has been tested with a real cloud account.** Services such as Dropbox, Amazon S3 or Google Drive were replaced in the tests by other programs, as the last column of each table says. Try out important work with copies of your files first. [Known limits](known-limits.md) describes what can cost data.
 
 ## How to read the last column
 
@@ -17,7 +17,7 @@ What each protocol can do, and how far that has been tested. The tables follow t
 
 Every protocol also runs a common test of the basics: listing, reading, writing, renaming and deleting files and folders, with unusual names, empty files, missing files and cancellation.
 
-The tests in `test/interop` connect to real server programs. They are started separately, and their results are not included here yet.
+The tests in `test/interop` connect to real server programs. They are started separately. So far only their results for SMB are included here.
 
 ## Overview
 
@@ -27,7 +27,7 @@ The tests in `test/interop` connect to real server programs. They are started se
 | [FTP-SSL](#ftp-and-ftp-ssl) | `ftps` | `ftps://` | password, client certificate, anonymous | server |
 | [SFTP](#sftp) | `sftp` | `sftp://` | password, key, certificate, agent, one-time codes, Kerberos | server |
 | [WebDAV](#webdav) | `dav`, `davs` | `dav://`, `davs://` | password (Basic, Digest, NTLM), Kerberos, client certificate, anonymous | server |
-| [SMB](#smb) | `smb` | `smb://` | password (NTLM), guest, anonymous | server (SMB 2.0.2), stand-in (SMB 3) |
+| [SMB](#smb) | `smb` | `smb://` | password (NTLM), guest, anonymous | server (SMB 2.0.2, 2.1, 3.0), stand-in (SMB 3.1.1) |
 | [iRODS](#irods) | `irods` | `irods://` | password, PAM, anonymous | stand-in |
 | [Nextcloud](#nextcloud-owncloud-and-opencloud) | `nextcloud` | `nextcloud://` | app password | stand-in in front of a server |
 | [ownCloud, OpenCloud](#nextcloud-owncloud-and-opencloud) | `owncloud` | `owncloud://` | app password, browser | stand-in in front of a server |
@@ -107,10 +107,10 @@ Not tested: Apache, nginx, IIS and SharePoint themselves. The included profiles 
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Versions | SMB 2.0.2 to 3.1.1; signing; encryption with AES-CCM and AES-GCM. No SMB 1 | SMB 2.0.2: server (impacket). Newer: stand-in, which the clients of smbprotocol and impacket accept; recordings published by Microsoft |
+| Versions | SMB 2.0.2 to 3.1.1; signing; encryption with AES-CCM and AES-GCM. No SMB 1 | SMB 2.0.2: server (impacket). SMB 2.1 and 3.0 with signing: server (SMBLibrary). SMB 3.1.1 and encryption: stand-in, which the clients of smbprotocol and impacket accept; recordings published by Microsoft |
 | Login | NTLMv2, guest, anonymous. No Kerberos | Server: impacket; published examples |
-| Files | List of shares, resuming, copying on the server, renaming, locks, dates, DOS attributes, symbolic links, free space | Server: impacket; stand-in |
-| Other | DFS, previous versions from snapshots | Stand-in |
+| Files | List of shares, resuming, copying on the server, renaming, locks, dates, DOS attributes, symbolic links, free space | Servers: impacket, SMBLibrary; stand-in |
+| Other | DFS; previous versions from snapshots, also in listings; replaced files keep their permissions | Stand-in |
 
 Not tested: Windows servers, Samba and network storage devices.
 

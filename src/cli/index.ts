@@ -45,6 +45,9 @@ process.on('uncaughtException', e => {
   setTimeout(() => process.exit(1), 2000).unref()
 })
 
+// Node.js also ends when nothing is left to wait for. That must not look like success.
+process.exitCode = 1
+
 async function start(): Promise<void> {
   const result = await main(process.argv.slice(2), { env, terminal, signal: controller.signal })
   await terminal.flush()

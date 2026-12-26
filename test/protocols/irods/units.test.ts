@@ -88,7 +88,7 @@ describe('errors', () => {
     expect(irodsError(-818000, undefined, '/a')).toMatchObject({ code: 'access-denied', status: -818000, path: '/a' })
     expect(irodsError(-510013)).toMatchObject({ code: 'access-denied' })
     expect(irodsError(-513028)).toMatchObject({ code: 'quota-exceeded' })
-    expect(irodsError(-999999, 'detail')).toMatchObject({ code: 'unknown', message: 'detail (iRODS error -999999)' })
+    expect(irodsError(-999999, 'detail')).toMatchObject({ code: 'unknown', message: 'detail\n(iRODS error -999999)' })
   })
 })
 

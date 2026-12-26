@@ -211,7 +211,7 @@ describe('queue', () => {
     expect(readdirSync(h.paths.temp)).toEqual([])
     expect(existsSync(h.local('big.duckpart'))).toBe(true)
     const offsets: number[] = []
-    const again = start({ root: h.root, servers: h.servers, deps: { persistent: false }, preferences: { 'queue.download.segments': 'false' }, features: f => ({ ...f, read: (p, o) => { offsets.push(o?.offset ?? 0); return f.read(p, o) } }) })
+    const again = start({ root: h.root, servers: h.servers, deps: { persistent: false }, preferences: { 'queue.download.segments': 'false' }, features: f => ({ ...f, read: (p, o) => { if (o?.length === undefined) offsets.push(o?.offset ?? 0); return f.read(p, o) } }) })
     expect((await again.run(file(again, 'big'))).state).toBe('complete')
     expect(offsets).toHaveLength(1)
     expect(offsets[0]).toBeGreaterThan(MiB)

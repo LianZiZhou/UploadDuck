@@ -73,7 +73,7 @@ export function createBookmarks({ duck: { engine, shell }, prefs, ui, session, o
       await openEditor(await add(base))
     },
     edit: (host: Host) => openEditor(host),
-    async duplicate(hosts: Host[]) { for (const h of hosts) await add({ ...bookmarkOf(h), nickname: t('{0} copy', title(h)) }) },
+    async duplicate(hosts: Host[]) { for (const h of hosts) await add({ ...bookmarkOf(h), nickname: t('{0} copy').replace('{0}', () => title(h)) }) },
     async remove(source: BookmarkSource, hosts: Host[]) {
       const history = source === 'history'
       const { ok } = await ui.confirm({

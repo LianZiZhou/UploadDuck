@@ -144,7 +144,7 @@ describe('credential cache', () => {
     ['file that all can read', true, 1000, 0o100644, 1, 1000, 'is accessible to other users'], ['file that the group can read', true, 1000, 0o100640, 1, 1000, 'is accessible to other users'], ['file that others can write', true, 1000, 0o100602, 1, 1000, 'is accessible to other users'],
     ['file with a second name', true, 1000, 0o100600, 2, 1000, 'has several names'], ['pipe or folder', false, 1000, 0o010600, 1, 1000, 'is not a file'],
     ['selected file of anybody', true, 1001, 0o100644, 2, undefined, undefined], ['selected pipe', false, 1000, 0o010600, 1, undefined, 'is not a file'],
-  ])('judges a %s', (_, regular, uid, mode, nlink, owner, expected) => { expect(objection({ isFile: () => regular, uid, mode, nlink }, owner)).toBe(expected) })
+  ])('judges a %s', (_, regular, uid, mode, nlink, owner, expected) => { expect(objection({ isFile: () => regular, uid, mode, nlink }, owner)).toBe(expected && `The Kerberos credential cache {0} ${expected}`) })
   it('refuses what is not a file', async () => {
     mkdirSync(file('folder'), { recursive: true })
     expect((await status(file('folder'))).reason).toMatch(/is not a file|cannot be read/)

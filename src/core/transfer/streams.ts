@@ -1,8 +1,10 @@
-import { PassThrough, Transform } from 'node:stream'
-import type { Readable, TransformCallback } from 'node:stream'
+import { open } from 'node:fs/promises'
+import { PassThrough, Readable, Transform } from 'node:stream'
+import type { TransformCallback } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { PathRef, Session, UploadSource } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
+import { localError } from './errors.ts'
 import type { FileProgress } from './progress.ts'
 import type { Throttle } from './throttle.ts'
 
@@ -16,6 +18,23 @@ export function closed(stream: Readable, limit = 500): Promise<void> {
     const timer = setTimeout(resolve, limit)
     stream.once('close', () => { clearTimeout(timer); resolve() })
   })
+}
+
+/** The first `size` bytes of a local file. */
+export function localSource(path: string, size: number): UploadSource {
+  async function* read(offset: number, length: number) {
+    const file = await open(path, 'r').catch(e => { throw localError(e, path) })
+    try {
+      for (let position = offset, left = length; left > 0;) {
+        const buffer = Buffer.allocUnsafe(Math.min(CHUNK, left))
+        const { bytesRead } = await file.read(buffer, 0, buffer.length, position)
+        if (!bytesRead) throw new BackendError('local-io', 'The file became shorter while it was uploaded', { path })
+        position += bytesRead; left -= bytesRead
+        yield buffer.subarray(0, bytesRead)
+      }
+    } catch (e) { throw localError(e, path) } finally { await file.close() }
+  }
+  return { size, open: (offset, length) => Readable.from(read(offset, length), { objectMode: false, highWaterMark: CHUNK }) }
 }
 
 /** Passes `length` bytes and fails when the stream ends before. */

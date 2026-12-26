@@ -143,6 +143,23 @@ describe('text formats', () => {
     expect(key?.keys.size).toBeGreaterThan(0)
     expect(await queryRegistry('HKEY_CURRENT_USER\\Software\\UploadDuck Missing Key')).toBeUndefined()
   })
+  it.runIf(process.platform === 'win32')('leaves no copy of the registry on the disk', async () => {
+    // Settings of other programs hold passwords, and nobody would remove a file after a crash.
+    const { root } = await fakeMachine()
+    const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP }
+    Object.assign(process.env, { TEMP: join(root, 'missing'), TMP: join(root, 'missing') })
+    try {
+      const path = 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones'
+      const results = await Promise.all([queryRegistry(path), queryRegistry(path), queryRegistry('HKEY_CURRENT_USER\\Software\\UploadDuck Missing Key')])
+      expect(results.map(key => key?.keys.has('utc'))).toEqual([true, true, undefined])
+      // Read to the end: every zone has a name.
+      expect([...results[0]!.keys.values()].filter(zone => typeof zone.values.get('std') !== 'string').map(zone => zone.name)).toEqual([])
+    } finally { Object.assign(process.env, saved) }
+  })
+  it.runIf(process.platform === 'win32')('reports a registry that cannot be read', async () => {
+    // Exists, but only the system may read it.
+    await expect(queryRegistry('HKEY_LOCAL_MACHINE\\SAM\\SAM')).rejects.toMatchObject({ name: 'BackendError' })
+  })
   it.runIf(process.platform === 'win32')('does not start a program of the current folder', async () => {
     const { root } = await fakeMachine()
     copyFileSync(join(process.env.SystemRoot!, 'System32/whoami.exe'), join(root, 'reg.exe'))

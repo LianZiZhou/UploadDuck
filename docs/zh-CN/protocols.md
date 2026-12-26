@@ -4,7 +4,7 @@
 
 本页说明每个协议能做什么，以及测试到什么程度。各表依据 2026 年 12 月的源代码和测试编写。
 
-> **没有任何协议用真实的云帐户测试过。** 在测试中，Dropbox、Amazon S3、Google Drive 等服务由其他程序代替，具体见各表的最后一列。用于重要工作之前，请先用文件的副本试用。
+> **没有任何协议用真实的云帐户测试过。** 在测试中，Dropbox、Amazon S3、Google Drive 等服务由其他程序代替，具体见各表的最后一列。用于重要工作之前，请先用文件的副本试用。[已知限制](known-limits.md)说明了哪些情况可能造成数据丢失。
 
 ## 最后一列的含义
 
@@ -17,7 +17,7 @@
 
 每个协议还要通过一组公共的基础测试：列出、读取、写入、重命名和删除文件与文件夹，其中包括特殊名称、空文件、不存在的文件和取消操作。
 
-`test/interop` 中的测试会连接真实的服务器程序。它们需要单独启动，结果尚未计入本页。
+`test/interop` 中的测试会连接真实的服务器程序。它们需要单独启动。目前本页只计入了 SMB 的结果。
 
 ## 总览
 
@@ -27,7 +27,7 @@
 | [FTP-SSL](#ftp-与-ftp-ssl) | `ftps` | `ftps://` | 密码、客户端证书、匿名 | 服务器 |
 | [SFTP](#sftp) | `sftp` | `sftp://` | 密码、密钥、证书、代理程序（agent）、一次性验证码、Kerberos | 服务器 |
 | [WebDAV](#webdav) | `dav`、`davs` | `dav://`、`davs://` | 密码（Basic、Digest、NTLM）、Kerberos、客户端证书、匿名 | 服务器 |
-| [SMB](#smb) | `smb` | `smb://` | 密码（NTLM）、来宾、匿名 | 服务器（SMB 2.0.2）、替代服务器（SMB 3） |
+| [SMB](#smb) | `smb` | `smb://` | 密码（NTLM）、来宾、匿名 | 服务器（SMB 2.0.2、2.1、3.0）、替代服务器（SMB 3.1.1） |
 | [iRODS](#irods) | `irods` | `irods://` | 密码、PAM、匿名 | 替代服务器 |
 | [Nextcloud](#nextcloudowncloud-与-opencloud) | `nextcloud` | `nextcloud://` | 应用密码 | 服务器前的替代层 |
 | [ownCloud、OpenCloud](#nextcloudowncloud-与-opencloud) | `owncloud` | `owncloud://` | 应用密码、浏览器 | 服务器前的替代层 |
@@ -107,10 +107,10 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 版本 | SMB 2.0.2 至 3.1.1；签名；AES-CCM 和 AES-GCM 加密。不支持 SMB 1 | SMB 2.0.2：服务器（impacket）。更高版本：替代服务器，smbprotocol 和 impacket 的客户端可以与之通信；Microsoft 发布的通信记录 |
+| 版本 | SMB 2.0.2 至 3.1.1；签名；AES-CCM 和 AES-GCM 加密。不支持 SMB 1 | SMB 2.0.2：服务器（impacket）。带签名的 SMB 2.1 和 3.0：服务器（SMBLibrary）。SMB 3.1.1 和加密：替代服务器，smbprotocol 和 impacket 的客户端可以与之通信；Microsoft 发布的通信记录 |
 | 登录 | NTLMv2、来宾、匿名。不支持 Kerberos | 服务器：impacket；公开发布的示例 |
-| 文件 | 共享列表、续传、在服务器上复制、重命名、锁定、日期、DOS 属性、符号链接、可用空间 | 服务器：impacket；替代服务器 |
-| 其他 | DFS、来自快照的以前版本 | 替代服务器 |
+| 文件 | 共享列表、续传、在服务器上复制、重命名、锁定、日期、DOS 属性、符号链接、可用空间 | 服务器：impacket、SMBLibrary；替代服务器 |
+| 其他 | DFS；来自快照的以前版本，在列表中也可显示；被替换的文件保留其权限 | 替代服务器 |
 
 未测试：Windows 服务器、Samba 和网络存储设备。
 

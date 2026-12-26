@@ -1,6 +1,7 @@
 import { isIP } from 'node:net'
 import type { Host, ProtocolDescriptor } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
+import { isServerName } from '../../core/net/connector.ts'
 import { encodePath, encodeRfc3986 } from '../../core/util/paths.ts'
 import { partition } from './choices.ts'
 
@@ -43,14 +44,16 @@ export function parseEndpoint(host: Host, descriptor: ProtocolDescriptor): S3End
   const hostname = (host.hostname || descriptor.defaultHostname || 's3.amazonaws.com').toLowerCase().replace(/\.$/, '')
   const context = descriptor.context ? '/' + descriptor.context.split('/').filter(Boolean).join('/') : ''
   const base = { hostname, port: host.port || descriptor.defaultPort, secure: descriptor.secure, context: context === '/' ? '' : context, service: 's3' }
-  let m = PUBLIC.exec(hostname)
+  // Anything else could end the host name in a URL, so that the keys for Amazon go to another server.
+  const plain = /^[a-z0-9._-]+$/.test(hostname) ? hostname : ''
+  let m = PUBLIC.exec(plain)
   if (m) return { ...base, aws: true, derivable: true, fips: !!m[2], dnsSuffix: m[4]!, ...(m[1] && { bucket: m[1] }), ...(m[3] && { region: m[3] }) }
-  m = ACCESS_POINT.exec(hostname)
+  m = ACCESS_POINT.exec(plain)
   if (m) {
     const arn = m[3] === 'object-lambda' ? undefined : arnOf(m[1]!, m[5]!, m[2])
     return { ...base, aws: true, derivable: false, fips: !!m[4], dnsSuffix: m[6]!, bucket: m[1]!, region: m[5]!, service: m[3] === 'accesspoint' ? 's3' : `s3-${m[3]}`, ...(arn && { arn }) }
   }
-  m = VPC.exec(hostname)
+  m = VPC.exec(plain)
   if (m) {
     const arn = m[2] === 'accesspoint' && m[1] ? arnOf(m[1], m[3]!) : undefined
     return { ...base, aws: true, derivable: false, fips: false, dnsSuffix: m[4]!, region: m[3]!, ...(m[1] && { bucket: m[1] }), ...(arn && { arn }) }
@@ -83,6 +86,7 @@ export interface Location { url: URL; bucketInHost: boolean }
 
 function origin(e: S3Endpoint, hostname: string): string {
   const standard = e.secure ? 443 : 80
+  if (!isServerName(hostname)) throw new BackendError('invalid-argument', 'The host name of the server is not valid')
   return `${e.secure ? 'https' : 'http'}://${isIP(hostname) === 6 ? `[${hostname}]` : hostname}${e.port === standard ? '' : ':' + e.port}`
 }
 
@@ -106,7 +110,9 @@ export function locate(e: S3Endpoint, bucket: string | undefined, key: string | 
   if (virtual && a.accelerate && e.derivable) {
     return { url: build(origin(e, `${bucket}.s3-accelerate${a.dualstack ? '.dualstack' : ''}.${e.dnsSuffix}`), path || '/'), bucketInHost: true }
   }
-  const hostname = e.derivable ? regionalHost(e, a.region, a.dualstack) : e.bucket ? e.hostname.slice(e.bucket.length + 1) : e.hostname
+  // A bucket whose name the server has told need not be part of the host name.
+  const named = e.bucket !== undefined && e.hostname.startsWith(e.bucket + '.')
+  const hostname = e.derivable ? regionalHost(e, a.region, a.dualstack) : named ? e.hostname.slice(e.bucket!.length + 1) : e.hostname
   if (virtual) return { url: build(origin(e, `${bucket}.${hostname}`), e.context + (path || '/')), bucketInHost: true }
   return { url: build(origin(e, hostname), `${e.context}/${encodeRfc3986(bucket)}${path}`), bucketInHost: false }
 }

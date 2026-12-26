@@ -1,0 +1,100 @@
+# Known limits
+
+[简体中文](zh-CN/known-limits.md)
+
+What UploadDuck cannot do, does differently than you may expect, or what nobody has tried. State of the source code of 26 December 2026.
+
+## What can cost data
+
+Keep a copy of files that you cannot replace. UploadDuck is new, and most services were only imitated in the tests, see [below](#never-tried).
+
+### Links on Samba servers
+
+A symbolic link on a Samba server looks like an ordinary folder to every SMB program, because the server follows the link itself. **If you delete the folder that contains the link, the files that the link points to are deleted as well.** With its default settings Samba only follows links whose target is inside the same share.
+
+- Before you delete folders on a Samba server that has such links, remove the links on the server itself, or use SFTP: there UploadDuck sees the link and deletes only the link.
+- This follows from how the protocol works. It has not been tried with a real Samba server yet.
+
+Links that the server reports as links, such as those of Windows servers, are not affected: UploadDuck deletes the link and not its target.
+
+### Files with strange names after a lost connection
+
+Many servers cannot replace a file or folder in one step. UploadDuck then gives the old one another name, puts the new one in its place, and deletes the old one at the end. If this fails halfway, it gives the old one its name back. If the connection is lost in between, the old one can stay under the other name, **and the original name may be missing**.
+
+| Protocol | Name, for `report.txt` | What it is |
+| --- | --- | --- |
+| SMB, folder | `.uduck-` and a long identifier | The previous version of a folder that was being replaced. It can be incomplete if it was already being deleted. |
+| SMB, file | `.uduck-` and a long identifier | An unfinished copy made on the server. It can be deleted. |
+| SFTP | `report.txt.1a2b3c4d.tmp` | The previous version, or an unfinished copy or archive |
+| FTP | `report.txt.mb2k7x1q~` | The previous version |
+| iRODS | `report.txt.1a2b3c4d` | The previous version, or the item that was being moved |
+| OneDrive, SharePoint | `report.txt.1a2b3c4d` | The previous version |
+| Dropbox | `report.txt.1a2b3c4d` | The previous version, or the item whose name was being changed between upper and lower case |
+| pCloud, folders only | `folder.` and a long identifier | The previous version |
+| Azure | `.` and a long identifier | A complete upload that could not take its place yet, or, with a hierarchical namespace, the previous version of a folder |
+| WebDAV | `~1a2b3c4d-report.txt` | The item whose name was being changed between upper and lower case |
+| WebDAV | `~1a2b3c4d-uploadduck.tmp` | A test file of four bytes. It can be deleted. |
+| Local disk | `report.txt.`, a long identifier and `.duckpart` | The previous version of a folder, or an unfinished file |
+
+What to do:
+
+1. Choose **View > Show Hidden Files**. Names that begin with a dot are hidden otherwise.
+2. Look whether the original name exists and has the right contents.
+3. If it is missing or wrong, rename the entry with the strange name back.
+4. Delete the entry only when you are sure that you do not need it.
+
+If UploadDuck could still tell, the error message or the log names the entry.
+
+### Spectra BlackPearl with one version per file
+
+If the data policy of a bucket keeps only one version of a file, the gateway refuses to replace a file. UploadDuck therefore deletes the old file **before** it uploads the new one. If the upload then fails, the old file is gone and the new one is not there; the error message says so. Keep the local file until the transfer is complete, or use a data policy that keeps several versions.
+
+### Encrypted vaults
+
+- **Some changes made by the server are not noticed.** The server, or somebody who controls it, can put an older complete version of an encrypted file back, or exchange two complete files. UploadDuck shows them without a warning, because each of them is a valid file. This is a property of all vault formats. In the formats 6, 7 and 8 a file that was cut off exactly at the border of a 32 KiB block is not noticed either. Other damage to the contents is noticed.
+- **Two programs create the same folder at the same moment.** On object stores such as Amazon S3, a file that one of them has just uploaded can become invisible in very rare cases, although the upload was reported as successful. Nothing is deleted: the encrypted file is still on the server, but no folder leads to it. Upload the file again. If the vault has format 8 and you have a copy of it on your disk, the health check of Cryptomator can find the file; its repair puts it into the folder `LOST+FOUND`. This was seen in a simulation, never on a real server, and the repair was tried with the library of Cryptomator, not with the application.
+- **There is no way to recover a forgotten passphrase.**
+
+## Missing or different
+
+### Login
+
+| Topic | State |
+| --- | --- |
+| Smartcards (PKCS#11) | Not supported. For SFTP, a card may work through an SSH agent that offers its keys; this was not tried with a real card. There is no way for client certificates on a card. |
+| Certificates of the operating system | Client certificates in the Windows certificate store or the macOS Keychain cannot be chosen. Export the certificate with its key to a PKCS#12 file (`.p12`, `.pfx`). Certificate authorities that the system trusts are accepted. |
+| FIDO2 security keys | Only through an SSH agent that holds the key (`ssh-add`). |
+| Login with the Windows session | Not supported for proxies, WebDAV and SMB. Enter user name and password. |
+| Kerberos | For SFTP, WebDAV and proxies, and only with [ticket files](protocols.md#kerberos). Tickets of a Windows domain login and those that macOS manages are not used. |
+| SMB with Kerberos | Not supported. Servers that do not allow NTLM cannot be used. |
+| CTERA Portal | No single sign-on. |
+| Cloud services | Many need [a client ID of your own](oauth.md). Cyberduck brings its own along. |
+
+### Services
+
+- **GMX, WEB.DE and mail.com:** files only. Shares, trash and versions of these services are not available.
+- **CTERA Portal:** the permissions of files are not shown.
+- **CloudFront:** access logs cannot be set up in China and in the AWS European Sovereign Cloud, because UploadDuck uses the wrong name for the bucket there.
+- **SharePoint:** the folder *Groups* appears only after you have switched on the option `sharepoint.groups.enable`.
+- **Connection profiles:** there is no online list, only the included profiles and files that you install. You can enter the address of a list in the option `profiles.registry.url`. Icons in profiles are ignored.
+- **Vaults:** a vault that you rename or move stays encrypted. Cyberduck stores its files decrypted.
+
+### Windows and macOS
+
+- **Dragging files to other programs** needs the `Alt` key. The files are downloaded first.
+- **Import from PuTTY and WinSCP** reads the registry with Windows PowerShell. Where PowerShell is blocked, only `WinSCP.ini` can be imported.
+- **Windows PowerShell 5.1** changes quotation marks in the arguments of `uduck`; see [Command line](cli.md#addresses).
+- **Terminal on Windows:** `ssh.exe` or PuTTY, not the Windows Subsystem for Linux.
+- **macOS:** no tabs in windows, no entry in the menu *Services*, no icon in the title bar for dragging, and no search with Spotlight.
+
+### Installation
+
+There are no automatic updates, because no update server is configured. There is no MSI package and no package for Homebrew, Chocolatey, apt or yum, no Docker image and no GitHub Action.
+
+## Never tried
+
+- **Real accounts.** Nobody has connected to one of these services with UploadDuck: Amazon S3 and all other S3 providers, CloudFront, KeyCDN, Google Drive, Google Cloud Storage, OneDrive, SharePoint, Azure, Dropbox, Box, Backblaze B2, Rackspace, Files.com, DRACOON, pCloud, Storegate, DeepBox, CTERA Portal, GMX, WEB.DE, mail.com and freenet. The same goes for a Spectra BlackPearl. [Protocols](protocols.md) says what they were replaced with.
+- **macOS and Linux.** All development and all tests took place on Windows 11 with an x64 processor.
+- **Installers.** On Windows the packed application was started from its folder. No installer or package was ever installed, on any system.
+- **GitHub workflows.** None of them has run; see [Building](building.md#releases-with-github-actions).
+- **Signing.** No package was signed with a certificate or notarised by Apple.

@@ -185,7 +185,7 @@ describe('client registration', () => {
     const texts = prompts.asked.filter((q): q is PromptQuestion<'text'> => q.kind === 'text')
     expect(texts).toHaveLength(4)
     expect(texts[0]).toMatchObject({ title: 'Cloud Client ID', save: true })
-    expect(texts[0]!.message).toContain('registered at 127.0.0.1. Its redirect URI must be http://127.0.0.1/callback (with any port).')
+    expect(texts[0]!.message).toContain('registered at 127.0.0.1.\nIts redirect URI must be http://127.0.0.1/callback (with any port).')
     expect(texts[1]).toMatchObject({ secret: true, optional: true })
     expect(preferences.all()).toEqual({ 'cloud.oauth.clientid': 'my-client', 'cloud.oauth.clientsecret': 's&cret' })
   })
@@ -193,7 +193,7 @@ describe('client registration', () => {
     const { service, config, prompts } = await setup({ preferences: {} })
     prompts.on.text = () => null
     await expect(service.authorize({ ...host, hostname: 'cloud.test' }, descriptor, { ...config, authorizationUrl: '', redirectUri: 'http://localhost:1234/cb' })).rejects.toMatchObject({ code: 'login-canceled' })
-    expect(prompts.asked[0]).toMatchObject({ message: expect.stringContaining('registered at cloud.test. Its redirect URI must be http://localhost:1234/cb.') })
+    expect(prompts.asked[0]).toMatchObject({ message: expect.stringContaining('registered at cloud.test.\nIts redirect URI must be http://localhost:1234/cb.') })
   })
   it('prefers the id of a profile, then the user, then the built-in one', async () => {
     const { service, config } = await setup({ preferences: { 'cloud.oauth.clientid': 'my-client' } })

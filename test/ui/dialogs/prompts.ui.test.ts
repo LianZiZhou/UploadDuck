@@ -205,6 +205,38 @@ describe.concurrent('prompts', () => {
     expect(result.keyboard).toEqual([false, false, false])
     expect(result.answers).toEqual([['e', { action: 'overwrite', excluded: ['a'] }], ['e2', { action: 'cancel', excluded: [] }]])
   })
+  it('says plainly that the action also applies to files that are not shown', async () => {
+    const result = await onPage('prompts', 'exists-incomplete', async () => {
+      const file = (id: string, warning?: string) => ({ id, name: id + '.txt', folder: false, create: false, local: { size: 1 }, remote: { size: 1 }, ...(warning && { warning }) })
+      await ui.prompt({ id: 'i', kind: 'exists', transfer: { id: 't1', kind: 'download', name: 'photos' }, items: [file('a', 'Not all files are shown. The action applies to the others as well.'), file('b', 'The file is empty')] })
+      const dialog = document.querySelector<HTMLElement>('[role=dialog]')!
+      return { text: dialog.innerText.replace(/\s+/g, ' '), warnings: [...dialog.querySelectorAll('[role=row] img[alt]')].map(i => i.getAttribute('alt')).filter(Boolean) }
+    }, { size: '800x560' })
+    expect(result.text).toContain('Not all files are shown. The action applies to the others as well.')
+    expect(result.text).toContain('2 of 2 shown files selected')
+    // The note is about the list, not about its first file.
+    expect(result.warnings).toEqual(['The file is empty'])
+  })
+  it('remembers the action when the same transfer asks again', async () => {
+    const result = await onPage('prompts', 'exists-again', async () => {
+      const ask = (id: string, transfer: string) => ui.prompt({ id, kind: 'exists', transfer: { id: transfer, kind: 'download', name: 'photos' }, items: [{ id: 'a', name: 'a.txt', folder: false, create: false }] })
+      const action = () => [...document.querySelectorAll('[role=dialog] [role=combobox]')].at(-1)!
+      await ask('1', 't1')
+      const first = action().textContent
+      ;(action() as HTMLElement).focus()
+      for (let i = 0; i < 4; i++) await ui.key('ArrowDown', action() as HTMLElement)
+      await ui.press('Continue')
+      await ask('2', 't1')
+      const second = action().textContent
+      await ui.press('Cancel')
+      await ask('3', 't1')
+      const third = action().textContent
+      await ui.press('Cancel')
+      await ask('4', 't2')
+      return { first, second, third, other: action().textContent, answers: ui.called('prompt.respond').map(a => (a[1] as { action: string }).action) }
+    }, { size: '800x560' })
+    expect(result).toEqual({ first: 'Overwrite existing files', second: 'Skip files that already exist', third: 'Skip files that already exist', other: 'Overwrite existing files', answers: ['skip', 'cancel', 'cancel'] })
+  })
   it('switches the synchronisation direction', async () => {
     const result = await onPage('prompts', 'sync', async () => {
       const item = (direction: string) => [{ id: 'a', name: 'a.txt', folder: false, create: false, direction, local: { size: 10 }, remote: { size: 2000 } }]

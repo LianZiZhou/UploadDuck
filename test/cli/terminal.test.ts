@@ -85,9 +85,10 @@ describe.skipIf(!python)('uduck in a terminal', () => {
     expect(existsSync(home.file('big.bin'))).toBe(false)
     const part = home.file('big.bin.duckpart'), data = readFileSync(part)
     expect(data.length).toBeGreaterThan(1024 * 1024)
-    data[0] = 0x21; writeFileSync(part, data)
+    // Neither the beginning nor the end, which are compared with the file on the server.
+    data[500_000] = 0x21; writeFileSync(part, data)
     expect((await home.run(args, { env })).code).toBe(0)
-    expect(readFileSync(home.file('big.bin')).subarray(0, 2).toString()).toBe('!x')
+    expect(readFileSync(home.file('big.bin')).subarray(499_999, 500_002).toString()).toBe('x!x')
   })
 
   it('does not let file names control the terminal', async () => {

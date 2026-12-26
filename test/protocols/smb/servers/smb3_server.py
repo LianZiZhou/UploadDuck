@@ -102,7 +102,7 @@ class Request:
         self.charge, self.credits, self.next, self.body = value('credit_charge'), value('credit_request'), value('next_command'), value('data')
         if value('structure_size') != 64 or value('channel_sequence') or value('reserved'):
             raise Violation('invalid header')
-        self.async_id = None
+        self.async_id = self.begun = None
 
     def parse(self, kind):
         m = kind()
@@ -204,6 +204,9 @@ class Connection(socketserver.BaseRequestHandler):
             name.unpack(requests[0].body)
             name = name['buffer_path'].get_value()
         if requests[0].command == 9 and struct.unpack('<Q', requests[0].body[8:16])[0] == config['slow_write']:
+            # Closing the file does not stop what the server has begun.
+            r = requests[0]
+            r.begun = self.sessions[r.sid].opens[r.body[16:32]][0]
             threading.Timer(0.5, self.process, args=(requests,)).start()
         elif any(word.encode('utf-16-le') in name for word in ('slow', 'oplock')):
             threading.Thread(target=self.process, args=(requests,), daemon=True).start()
@@ -805,7 +808,7 @@ class Connection(socketserver.BaseRequestHandler):
         if size != 49 or at != 112 or len(data) != length or any(r.body[32:48]):
             raise Violation('invalid WRITE')
         self.check_payload(r, length)
-        _, opened = self.file(r, session, related, r.body[16:32])
+        opened = r.begun or self.file(r, session, related, r.body[16:32])[1]
         fails = lambda at: at is not None and offset <= at < offset + length
         if isinstance(opened, SrvsvcPipe):
             opened.write(data)

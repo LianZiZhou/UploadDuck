@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { MouseEvent } from 'react'
-import { t } from '../../../shared/i18n.ts'
+import { formatLocale, t } from '../../../shared/i18n.ts'
 import { showContextMenu } from '../../kit/index.ts'
 import { useController } from './context.ts'
 
@@ -23,7 +23,7 @@ export function LogDrawer() {
         const row = document.createElement('div')
         row.className = `ub-log-${line.kind}`
         row.textContent = line.text
-        row.dataset.time = new Date(line.time).toLocaleTimeString()
+        row.dataset.time = new Date(line.time).toLocaleTimeString(formatLocale())
         added.append(row)
         last = line.id
       }

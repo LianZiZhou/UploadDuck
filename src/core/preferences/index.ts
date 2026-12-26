@@ -86,6 +86,12 @@ export function createPreferences(paths: AppPaths, options: PreferencesOptions =
       if (changed) notify(key)
       await written
     },
+    async flush() {
+      // Changes made while one write is running go into the next one.
+      for (let waited: Promise<void> | undefined; last !== waited;) { waited = last; await waited?.catch(() => undefined) }
+      // What could not be stored is tried once more, and this time the failure is reported.
+      if (pending.size) await persist()
+    },
     forHost: (host, descriptor) => layeredOptions(host.role ? { role_arn: host.role } : undefined, without(host.custom, NOT_IN_BOOKMARKS), without(descriptor.properties, NOT_IN_PROFILES), reader.get),
     onChange(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
   }

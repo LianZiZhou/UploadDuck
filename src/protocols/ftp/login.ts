@@ -79,25 +79,30 @@ async function useCertificate(c: FtpConnection, path: string, passphrase?: strin
 async function protectLogin(c: FtpConnection): Promise<void> {
   const { login, options } = c.context
   const { hostname } = c.host
-  if (c.capabilities.tls) {
+  const { tls } = c.capabilities
+  if (tls) {
     const secure = await askOnce(c.memory, 'switch', () => login.confirm('Unsecured FTP connection',
       `The server ${hostname} supports encrypted connections. Do you want to switch to FTP-SSL?`,
-      { ok: 'Change', cancel: 'Continue', suppressKey: `connection.unsecure.switch.${hostname}` }))
-    if (!secure) return
-    try {
-      await startTls(c)
-    } catch (e) {
-      c.memory.answers.delete('switch')
-      throw e
+      { ok: 'Switch to FTP-SSL', cancel: 'Do Not Switch', suppressKey: `connection.unsecure.switch.${hostname}` }))
+    if (secure) {
+      try {
+        return await startTls(c)
+      } catch (e) {
+        c.memory.answers.delete('switch')
+        throw e
+      }
     }
-  } else if (options.getBoolean('connection.unsecure.warning', true)) {
-    const agreed = await askOnce(c.memory, 'unsecure', () => login.confirm('Unsecured FTP connection',
-      `The server ${hostname} does not support encrypted connections. Your password will be sent in plaintext. Please contact your web hosting service provider for assistance.`,
-      { ok: 'Continue', cancel: 'Disconnect', suppressKey: `connection.unsecure.${hostname}` }))
-    if (agreed) return
-    c.memory.answers.delete('unsecure')
-    throw new BackendError('login-canceled')
   }
+  if (!options.getBoolean('connection.unsecure.warning', true)) return
+  // Asked after the offer as well: closing that window must not send the password.
+  const agreed = await askOnce(c.memory, 'unsecure', () => login.confirm('Unsecured FTP connection', tls
+    ? `Your password will be sent in plaintext to ${hostname}, although the server supports encrypted connections.`
+    : `The server ${hostname} does not support encrypted connections. Your password will be sent in plaintext. Please contact your web hosting service provider for assistance.`,
+  { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${hostname}` }))
+  if (agreed) return
+  c.memory.answers.delete('unsecure')
+  c.memory.answers.delete('switch')
+  throw new BackendError('login-canceled')
 }
 
 export function isAnonymous(c: FtpConnection, credentials: Credentials): boolean {

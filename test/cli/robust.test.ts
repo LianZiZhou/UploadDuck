@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server, Socket } from 'node:net'
 import { join } from 'node:path'
@@ -40,6 +40,13 @@ describe.skipIf(!python)('uduck under difficult conditions', () => {
     expect(stderr.length).toBeLessThan(2000)
   })
 
+  it('does not report success when it ends without a result', async () => {
+    // Input that never comes and that nothing waits for: Node.js ends because there is nothing left to do.
+    const hook = home.file('hook.cjs', "const { Readable } = require('node:stream')\nObject.defineProperty(process, 'stdin', { value: new Readable({ read() {} }) })\n")
+    const { code } = await home.run(['--list', url('/'), '-y', '--password-stdin'], { env: { NODE_OPTIONS: `--require "${hook.replaceAll('\\', '/')}"` } })
+    expect(code).toBe(1)
+  })
+
   it('fails when the results cannot be written', async () => {
     writeFileSync(join(sftp.root, 'a.txt'), '')
     // A file that is only open for reading refuses everything, like a full disk.
@@ -55,16 +62,16 @@ describe.skipIf(!python)('uduck under difficult conditions', () => {
     } finally { closeSync(file) }
   })
 
-  describe('when it is interrupted', () => {
-    /** Starts uduck with a function that acts like Ctrl+C. Windows has no signals for other processes, so that the way of the launcher is used. */
-    async function interruptible(args: string[]) {
-      if (process.platform !== 'win32') { const started = home.start(args, { env }); return { ...started, interrupt: () => { started.child.kill('SIGINT') }, close: () => undefined } }
-      const name = `\\\\.\\pipe\\uduck-test-${process.pid}-${Date.now()}`, sockets: Socket[] = []
-      const server = createServer(socket => { socket.on('error', () => undefined); sockets.push(socket) })
-      await listen(server, name)
-      return { ...home.start(args, { env: { ...env, UDUCK_CONTROL: name } }), interrupt: () => { for (const s of sockets) s.write('\x03') }, close: () => { for (const s of sockets) s.destroy(); server.close() } }
-    }
+  /** Starts uduck with a function that acts like Ctrl+C. Windows has no signals for other processes, so that the way of the launcher is used. */
+  async function interruptible(args: string[]) {
+    if (process.platform !== 'win32') { const started = home.start(args, { env }); return { ...started, interrupt: () => { started.child.kill('SIGINT') }, close: () => undefined } }
+    const name = `\\\\.\\pipe\\uduck-test-${process.pid}-${Date.now()}`, sockets: Socket[] = []
+    const server = createServer(socket => { socket.on('error', () => undefined); sockets.push(socket) })
+    await listen(server, name)
+    return { ...home.start(args, { env: { ...env, UDUCK_CONTROL: name } }), interrupt: () => { for (const s of sockets) s.write('\x03') }, close: () => { for (const s of sockets) s.destroy(); server.close() } }
+  }
 
+  describe('when it is interrupted', () => {
     it('ends although the server does not answer', async () => {
       const sockets: Socket[] = [], silent = createServer(s => { s.on('error', () => undefined); sockets.push(s) })
       await listen(silent, 0)
@@ -76,6 +83,50 @@ describe.skipIf(!python)('uduck under difficult conditions', () => {
         expect((await run.result).code).toBe(130)
         expect(Date.now() - started).toBeLessThan(3000)
       } finally { run.close(); for (const s of sockets) s.destroy(); silent.close() }
+    })
+  })
+
+  describe('when it is interrupted while it saves the key of a server', () => {
+    const knownHosts = () => join(home.path, '.ssh', 'known_hosts')
+    /** Interrupts uduck while another program, here the test, keeps it from writing. */
+    async function interrupted(releaseAfter?: number) {
+      const lock = knownHosts() + '.lock'
+      writeFileSync(lock, '')
+      const run = await interruptible(['--list', url('/'), '-y'])
+      try {
+        let errors = ''
+        run.child.stderr!.on('data', d => { errors += d })
+        await expect.poll(() => errors, { timeout: 10_000 }).toContain('SHA256:')
+        await new Promise(done => setTimeout(done, 300))
+        const started = Date.now()
+        run.interrupt()
+        if (releaseAfter !== undefined) setTimeout(() => rmSync(lock, { force: true }), releaseAfter)
+        return { ...await run.result, time: Date.now() - started }
+      } finally { run.close() }
+    }
+
+    it('keeps the key and leaves nothing behind', async () => {
+      const { code } = await interrupted(500)
+      expect(code).toBe(130)
+      expect(readFileSync(knownHosts(), 'utf8')).toContain(`[127.0.0.1]:${sftp.port} ssh-ed25519 `)
+      expect(readdirSync(join(home.path, '.ssh')).sort()).toEqual(['config', 'known_hosts'])
+    })
+
+    it('is not held up by what a killed run has left behind', async () => {
+      const lock = knownHosts() + '.lock', old = new Date(Date.now() - 11_000)
+      writeFileSync(lock, '')
+      utimesSync(lock, old, old)
+      const started = Date.now()
+      expect((await home.run(['--list', url('/'), '-y'], { env })).code).toBe(0)
+      expect(Date.now() - started).toBeLessThan(5000)
+      expect(readdirSync(join(home.path, '.ssh')).sort()).toEqual(['config', 'known_hosts'])
+    })
+
+    it('does not wait forever, and says what is missing', async () => {
+      const { code, stderr, time } = await interrupted()
+      expect(code).toBe(130)
+      expect(time).toBeLessThan(6000)
+      expect(stderr).toContain('Not everything could be saved')
     })
   })
 

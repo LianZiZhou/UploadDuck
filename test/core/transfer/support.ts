@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
-import type { Readable } from 'node:stream'
+import { Readable } from 'node:stream'
 import { expect } from 'vitest'
 import type {
   AppPaths, CustomVersioning, Host, PreferenceStore, ProtocolDescriptor, ProtocolModule, Session, SessionFeatures, SessionPool, TransferPrompter, TransferPromptItem, TransferQueue,
@@ -24,7 +24,7 @@ export function memoryPreferences(values: Record<string, string> = {}): Preferen
     ...reader, all: () => ({ ...own }),
     set: async (key, value) => { if (value === undefined) delete own[key]; else own[key] = value; for (const l of listeners) l(key, value) },
     forHost: (host, descriptor) => layeredOptions(host.custom, descriptor.properties, reader.get),
-    onChange: l => { listeners.add(l); return () => { listeners.delete(l) } },
+    flush: async () => {}, onChange: l => { listeners.add(l); return () => { listeners.delete(l) } },
   }
 }
 
@@ -206,10 +206,22 @@ export function remoteTree(server: MemoryServer, directory = '/'): Record<string
 }
 
 /**
- * Writes like FTP and SFTP servers do: the target is emptied first, every chunk goes to its position at once, and what has
- * arrived stays there after a failure.
+ * Works like FTP and SFTP servers do: the target is emptied first, every chunk goes to its position at once, and what has
+ * arrived stays there after a failure. Files are read as they are at the moment.
  */
-export const gradual = (h: () => Pick<Harness, 'servers'>) => (f: SessionFeatures, session: Session): SessionFeatures => ({ ...f, write: async (p, source, o) => {
+export const gradual = (h: () => Pick<Harness, 'servers'>) => (f: SessionFeatures, session: Session): SessionFeatures => ({ ...f, read: async (p, o) => {
+  const server = h().servers[session.host.hostname]!, from = o?.offset ?? 0
+  await server.before?.('read', p.path)
+  if (server.nodes.get(p.path)?.type !== 'file') throw new BackendError('not-found', undefined, { path: p.path })
+  return Readable.from((async function* () {
+    for (let at = from; ; at += 65536) {
+      const chunk = server.nodes.get(p.path)?.data.subarray(at, Math.min(at + 65536, from + (o?.length ?? Infinity)))
+      if (!chunk?.length) return
+      yield Buffer.from(chunk)
+      await new Promise(r => setTimeout(r, 1))
+    }
+  })(), { objectMode: false })
+}, write: async (p, source, o) => {
   const server = h().servers[session.host.hostname]!
   await server.before?.('write', p.path)
   let position = o.append ? o.offset ?? 0 : 0

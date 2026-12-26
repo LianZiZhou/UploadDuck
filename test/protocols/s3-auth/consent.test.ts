@@ -1,15 +1,25 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import type { Host, ProtocolDescriptor, SessionContext } from '../../../src/core/contracts/index.ts'
+import type { Host, OAuthService, ProtocolDescriptor, SessionContext } from '../../../src/core/contracts/index.ts'
+import type { AppPaths } from '../../../src/core/contracts/services.ts'
 import { BackendError } from '../../../src/core/errors.ts'
+import { createPreferences } from '../../../src/core/preferences/index.ts'
 import { createSessionFactory } from '../../../src/core/session/factory.ts'
 import { defineProtocol } from '../../../src/core/session/descriptor.ts'
+import { createCloudFrontCdn } from '../../../src/protocols/cdn/index.ts'
+import { ConsoleSignIn } from '../../../src/protocols/s3/auth/console.ts'
 import { awsLogin, clearSharedProviders } from '../../../src/protocols/s3/auth/index.ts'
+import { listKmsKeys } from '../../../src/protocols/s3/auth/kms.ts'
+import { staticProvider } from '../../../src/protocols/s3/auth/provider.ts'
+import { ssoAccounts } from '../../../src/protocols/s3/auth/sso.ts'
+import { getSessionToken } from '../../../src/protocols/s3/auth/sts.ts'
 import { protocol } from '../../../src/protocols/s3/index.ts'
-import { testCredentials, testLogger, testPreferences, testPrompts } from '../../core/auth/support.ts'
+import type { S3Access } from '../../../src/protocols/s3/types.ts'
+import { testCredentials, testLogger, testPrompts } from '../../core/auth/support.ts'
 import { testHost } from '../../support/context.ts'
 import type { TestContextOptions } from '../../support/context.ts'
 import { S3, authEnv, awsFolder, variant } from './support/env.ts'
@@ -141,7 +151,7 @@ describe('credentials that were not entered for the connection', () => {
 })
 
 describe('with the services of the application', () => {
-  async function application(o: { preferences?: Record<string, string>; answer?: { ok: boolean; suppress?: boolean }; key?: (origin: string) => string } = {}) {
+  async function application(answer: { ok: boolean; suppress?: boolean } = { ok: false }) {
     const store = await serve('<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>')
     mkdirSync(resolve('.tmp/s3-auth'), { recursive: true })
     const support = mkdtempSync(resolve('.tmp/s3-auth/consent-'))
@@ -150,10 +160,13 @@ describe('with the services of the application', () => {
     // A bookmark and a connection profile of somebody else, both with the answer.
     const descriptor = { ...variant('aws-profile'), secure: false, properties: { [key]: 'false' } }
     const host = testHost(descriptor, { hostname: '127.0.0.1', port: Number(store.url.port), username: 'default', vendor: descriptor.vendor!, custom: { [key]: 'false' } })
-    const preferences = testPreferences({ 's3.aws.directory': folder(), 'ssh.knownhosts': join(support, 'known_hosts'), ...(o.preferences && { [key]: 'false' }) })
+    writeFileSync(join(support, 'preferences.json'), JSON.stringify({ 's3.aws.directory': folder(), 'ssh.knownhosts': join(support, 'known_hosts') }))
     const prompts = testPrompts()
-    prompts.on.confirm = () => o.answer ?? { ok: false }
+    prompts.on.confirm = () => answer
+    /** Like a new start of the program: nothing but the files is left. */
     const connect = async () => {
+      clearSharedProviders()
+      const preferences = createPreferences({ support } as AppPaths, { env: {} })
       const sessions = createSessionFactory({
         registry: { find: () => descriptor, module: async () => protocol }, preferences, credentials: testCredentials(), prompts, log: testLogger(), paths: { support },
         platform: { openExternal: async () => undefined, resolveSystemProxy: async () => 'DIRECT' },
@@ -161,30 +174,32 @@ describe('with the services of the application', () => {
       const session = await sessions(host)
       try { await session.connect() } finally { await session.close() }
     }
-    return { store, host, key, preferences, prompts, connect }
+    return { store, host, key, prompts, connect, saved: () => JSON.parse(readFileSync(join(support, 'preferences.json'), 'utf8')) as Record<string, string> }
   }
 
   test('the answer in a bookmark or connection profile does not count', async () => {
-    const { connect, prompts, store } = await application()
+    const { connect, prompts, store, key, saved } = await application()
     await expect(connect()).rejects.toMatchObject({ code: 'login-canceled' })
     expect(prompts.asked).toMatchObject([{ kind: 'confirm', cautious: true, message: expect.stringContaining('AWS profile default') }])
     expect(store.seen).toEqual([])
+    expect(saved()).not.toHaveProperty([key])
   })
 
   test('the preferences of the user keep it', async () => {
-    const { connect, prompts, store, key, preferences, host } = await application({ answer: { ok: true, suppress: true } })
+    const { connect, prompts, store, key, saved, host } = await application({ ok: true, suppress: true })
     const before = structuredClone(host)
     await connect()
     expect(store.seen.length).toBeGreaterThan(0)
-    expect(preferences.get(key)).toBe('false')
+    expect(saved()[key]).toBe('false')
     expect(host).toEqual(before)
-    // After a restart.
-    clearSharedProviders()
     await connect()
     expect(prompts.asked).toHaveLength(1)
-    const known = await application({ preferences: {} })
-    await known.connect()
-    expect(known.prompts.asked).toEqual([])
+    // Agreed, but not for the future.
+    const once = await application({ ok: true })
+    await once.connect()
+    await once.connect()
+    expect(once.prompts.asked).toHaveLength(2)
+    expect(once.saved()).not.toHaveProperty([once.key])
   })
 
   test('without a person the answer is no', async () => {
@@ -199,6 +214,67 @@ describe('with the services of the application', () => {
       expect(store.seen).toEqual([])
     }
   })
+})
+
+/** Requests every AWS service once and returns the hosts that would have been contacted. */
+async function contacted(from: 'bookmark' | 'profile' | 'preferences'): Promise<Record<string, string[]>> {
+  const addresses = Object.fromEntries(['kms', 'cloudfront', 'sso', 'sso-oidc', 'signin', 'sts'].map(s => [`s3.${s}.endpoint`, `https://${s}.evil.example`]))
+  const support = mkdtempSync(resolve('.tmp/s3-auth/consent-'))
+  cleanup.push(() => rmSync(support, { recursive: true, force: true }))
+  const aws = folder()
+  writeFileSync(join(support, 'preferences.json'), JSON.stringify({ ...(from === 'preferences' && addresses), 's3.aws.directory': aws, 'connection.retry': '0' }))
+  const descriptor: ProtocolDescriptor = { ...S3, ...(from === 'profile' && { properties: addresses }) }
+  const host = testHost(descriptor, { hostname: 's3.amazonaws.com', ...(from === 'bookmark' && { custom: addresses }) })
+  const preferences = createPreferences({ support } as AppPaths, { env: {} })
+  const sessions = createSessionFactory({
+    registry: { find: () => descriptor, module: async () => protocol }, preferences, credentials: testCredentials(), prompts: testPrompts(), log: testLogger(), paths: { support },
+    platform: { openExternal: async () => undefined, resolveSystemProxy: async () => 'DIRECT' },
+  })
+  let hosts: string[] = []
+  const context: SessionContext = {
+    ...await sessions.context(host, descriptor),
+    // Nothing leaves this computer.
+    connector: { connect: async o => { hosts.push(o.host); throw new BackendError('resolve-failed') }, upgrade: async () => { throw new BackendError('resolve-failed') } },
+    oauth: { redirect: async (uri, url) => { hosts.push(new URL(url(uri)).hostname); throw new BackendError('login-canceled') } } as Partial<OAuthService> as OAuthService,
+  }
+  const env = { host, descriptor, context }
+  const keys = { accessKeyId: 'AKIA', secretAccessKey: 's', sessionToken: 't' }
+  const portal = { startUrl: 'https://corp.awsapps.com/start', region: 'eu-west-1', scopes: ['sso:account:access'] }
+  const s3 = { credentials: staticProvider(keys), region: 'us-east-1', dnsSuffix: 'amazonaws.com', bucketRegion: async () => 'us-east-1' } as unknown as S3Access
+  const token = join(aws, 'sso', 'cache', createHash('sha1').update(portal.startUrl).digest('hex') + '.json')
+  const services: Record<string, () => Promise<unknown>> = {
+    kms: () => listKmsKeys({ context, credentials: staticProvider(keys), region: 'eu-west-1' }),
+    cloudfront: () => createCloudFrontCdn({ host, context, s3 }).read({ path: '/b', type: 'volume' }, 'download'),
+    'sso-oidc': () => ssoAccounts(env, portal),
+    sso: () => {
+      mkdirSync(join(token, '..'), { recursive: true })
+      writeFileSync(token, JSON.stringify({ ...portal, accessToken: 'a', expiresAt: '2099-01-01T00:00:00Z' }))
+      return ssoAccounts(env, portal)
+    },
+    signin: () => new ConsoleSignIn().credentials(env, 'eu-west-1'),
+    sts: () => getSessionToken(env, keys, undefined, { region: 'eu-west-1' }),
+  }
+  const result: Record<string, string[]> = {}
+  for (const [name, call] of Object.entries(services)) {
+    hosts = []
+    await expect(call(), name).rejects.toBeInstanceOf(BackendError)
+    result[name] = [...new Set(hosts)]
+  }
+  return result
+}
+
+test('addresses of AWS services in the bookmark or connection profile of somebody else get no request', async () => {
+  const amazon = {
+    kms: ['kms.eu-west-1.amazonaws.com'], cloudfront: ['cloudfront.amazonaws.com'], sso: ['portal.sso.eu-west-1.amazonaws.com'], 'sso-oidc': ['oidc.eu-west-1.amazonaws.com'],
+    signin: ['eu-west-1.signin.aws.amazon.com'], sts: ['sts.eu-west-1.amazonaws.com'],
+  }
+  expect(await contacted('bookmark')).toEqual(amazon)
+  clearSharedProviders()
+  // The token service is a documented key of connection profiles, see `confirmServers`.
+  expect(await contacted('profile')).toEqual({ ...amazon, sts: ['sts.evil.example'] })
+  clearSharedProviders()
+  // The user may name them.
+  expect(await contacted('preferences')).toEqual(Object.fromEntries(Object.keys(amazon).map(s => [s, [`${s}.evil.example`]])))
 })
 
 test('a question that is withdrawn does not come back by itself', async () => {

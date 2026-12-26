@@ -19,7 +19,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:electron": "node scripts/test-electron.mjs",
-    "test:e2e": "node scripts/build.mjs && playwright test -c test/e2e/playwright.config.ts",
+    "test:e2e": "playwright test -c test/e2e/playwright.config.ts",
     "cli": "node dist/cli.cjs",
     "pack": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder",

@@ -3,28 +3,39 @@ export interface Saver<T> {
   schedule(value: T): void
   /** Saves now and resolves when everything is stored. */
   flush(): Promise<void>
+  /** The window is closing: sends what is left at once, since nothing that waits for an answer would be sent anymore. */
+  leave(): void
   readonly busy: boolean
 }
 
-/** Writes the latest value after a pause in typing; writes never overlap. */
+/** Writes the latest value after a pause in typing; writes only overlap when the window closes. */
 export function createSaver<T>(save: (value: T) => Promise<unknown>, onError: (error: unknown) => void, delay = 400): Saver<T> {
-  let pending: { value: T; timer: ReturnType<typeof setTimeout> } | undefined
+  /** Not sent yet. */
+  let pending: { value: T } | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   let chain = Promise.resolve()
   let running = 0
-  const start = () => {
-    if (!pending) return
-    const { value, timer } = pending
+  function send(): Promise<void> {
     clearTimeout(timer)
+    if (!pending) return Promise.resolve()
+    const { value } = pending
     pending = undefined
     running++
-    chain = chain.then(() => save(value)).then(() => {}, onError).finally(() => { running-- })
+    return save(value).then(() => {}, onError).finally(() => { running-- })
+  }
+  function flush(): Promise<void> {
+    clearTimeout(timer)
+    if (pending) chain = running ? chain.then(send) : send()
+    return chain
   }
   return {
     schedule(value) {
-      if (pending) clearTimeout(pending.timer)
-      pending = { value, timer: setTimeout(start, delay) }
+      clearTimeout(timer)
+      pending = { value }
+      timer = setTimeout(() => { void flush() }, delay)
     },
-    flush() { start(); return chain },
+    flush,
+    leave() { void send() },
     get busy() { return pending !== undefined || running > 0 },
   }
 }

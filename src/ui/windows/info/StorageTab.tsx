@@ -36,6 +36,7 @@ async function confirmFolders(): Promise<boolean> {
 /** Settings of the storage provider for the selected files, and of the bucket they are in. */
 export function StorageTab({ browser, items: refs, data, info }: TabProps) {
   const { engine } = window.duck
+  const region = browser.capabilities.regions.find(r => r.id === data.location)
   const { epoch, run } = info
   const later = useDelayed()
   const [storageClass, setStorageClass] = useEdited(data.storageClass?.value ?? '', epoch)
@@ -73,13 +74,13 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
     // The rule also applies to files that exist already.
     const deletesMore = next.expirationDays !== undefined && next.expirationDays < (before.expirationDays ?? Infinity)
     later(closing => {
-      if (!deletesMore) void run(() => engine.call('info.setLifecycle', browser.id, volume, next))
+      if (!deletesMore) void run(() => engine.call('info.setLifecycle', browser.id, volume, next), closing)
       else if (!closing) void confirmExpiration(volume.path.slice(1) || browser.host.hostname, next.expirationDays!).then(ok => { if (ok) void run(() => engine.call('info.setLifecycle', browser.id, volume, next)); else setLifecycle(before) })
     })
   }
   return (
     <div className="ud-stack">
-      {data.location && <Field label={t('Location:')} labelWidth={LABEL}><span className="ud-text">{browser.capabilities.regions.find(r => r.id === data.location)?.label ?? data.location}</span></Field>}
+      {data.location && <Field label={t('Location:')} labelWidth={LABEL}><span className="ud-text">{region ? t(region.label) : data.location}</span></Field>}
       {signed && (
         <Field label={t('Pre-Signed URL:')} labelWidth={LABEL}>
           <div className="ud-stack">{addresses.length > 1 && <ComboBox width="100%" value={signed.label} items={addresses.map(u => ({ value: u.label, label: t(u.label) }))} onChange={setChosen} />}<UrlRow entry={signed} />{signed.expires !== undefined && <span>{t('Expires {0}', formatDateLong(signed.expires))}</span>}</div>

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import type { ExistsAction, OptionReader, TransferRequest } from '../contracts/index.ts'
+import type { ExistsAction, OptionReader, TransferPromptItem, TransferRequest } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { Mutex, sleep, throwIfAborted } from '../util/async.ts'
 import type { Connection } from './connections.ts'
@@ -10,6 +10,7 @@ import type { DownloadMarks } from './marks.ts'
 import type { TransferDeps, Unit } from './model.ts'
 import type { Progress } from './progress.ts'
 import type { Settings } from './settings.ts'
+import type { Targets } from './targets.ts'
 import type { Bandwidth } from './throttle.ts'
 import type { Workers } from './workers.ts'
 
@@ -36,6 +37,7 @@ export interface Run {
   readonly workers: Workers<Unit>
   /** Ignore partial files and unfinished uploads. */
   fresh: boolean
+  /** `ask` while there has been nothing to ask about. */
   action: ExistsAction
   excluded: ReadonlySet<string>
   /** Date in the names of renamed files. */
@@ -46,11 +48,16 @@ export interface Run {
   readonly uploads: Set<string>
   /** The server schedules files by their final path, which rules out temporary names. */
   bulk: boolean
+  /** The server does not let the user rename files. */
+  direct: boolean
+  readonly targets: Targets
   message(text: string): void
   /** Remembers why files are missing in the result although nobody was asked. */
   report(error: BackendError): void
   /** Asks how to go on after a failure. */
   ask(file: string, error: BackendError): Promise<'continue' | 'retry' | 'cancel'>
+  /** Asks what to do with files that already exist. */
+  askExisting(items: TransferPromptItem[]): Promise<{ action: ExistsAction; excluded: string[] }>
   readonly questions: Mutex
 }
 

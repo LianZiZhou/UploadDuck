@@ -13,7 +13,7 @@ export function testPreferences(values: Record<string, string> = {}): Preference
     all: () => ({ ...own }),
     set: async (key, value) => { if (value === undefined) delete own[key]; else own[key] = value },
     forHost: (host, descriptor) => layeredOptions(host.custom, descriptor.properties, layer, DEFAULTS),
-    onChange: () => () => undefined,
+    flush: async () => {}, onChange: () => () => undefined,
   }
 }
 

@@ -1,6 +1,6 @@
 import type { RemoteItem } from '../../../core/contracts/index.ts'
 import { extname, isFolder } from '../../../core/util/paths.ts'
-import { language } from '../../../shared/i18n.ts'
+import { formatLocale } from '../../../shared/i18n.ts'
 import { formatDate, formatKind, formatSize, UNKNOWN } from '../shared/format.ts'
 import { formatPermissions } from '../shared/permissions.ts'
 import { displayName } from './items.ts'
@@ -63,7 +63,7 @@ export interface Sort { column: string; ascending: boolean }
 
 let collator: { language: string; compare: (a: string, b: string) => number } | undefined
 export function compareText(a: string, b: string): number {
-  if (collator?.language !== language()) collator = { language: language(), compare: new Intl.Collator(language(), { numeric: true, sensitivity: 'base' }).compare }
+  if (collator?.language !== formatLocale()) collator = { language: formatLocale(), compare: new Intl.Collator(formatLocale(), { numeric: true, sensitivity: 'base' }).compare }
   return collator.compare(a, b)
 }
 

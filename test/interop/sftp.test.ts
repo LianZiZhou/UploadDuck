@@ -122,20 +122,33 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
       const { session } = await create(target, { credentials: { username, password } })
       await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
     })
-    it('asks for the code of the second factor', async () => {
+    describe('second factor', () => {
       const user = { username: 'totp', password: 'invented quack' }
-      // SFTPGo asks for the code only in keyboard-interactive logins, so the plain password login is forbidden.
-      const disk = await server.addUser({ ...user, more: { filters: { denied_login_methods: ['password-over-SSH', 'publickey'] } } })
-      const { secret } = await server.asUser(user, 'POST', 'user/totp/generate', { config_name: 'Default' })
-      await server.asUser(user, 'POST', 'user/totp/save', { enabled: true, config_name: 'Default', secret: { status: 'Plain', payload: secret }, protocols: ['SSH'] })
-      const target = server.target('sftp', user, disk)
-      await using(target, async (session, { context }) => {
+      let server: Sftpgo, target: Target, secret: string
+      beforeAll(async () => {
+        // The client remembers per server which login method works, so other tests must not use this one.
+        server = await startSftpgo()
+        // SFTPGo asks for the code only in keyboard-interactive logins, so the plain password login is forbidden.
+        target = server.target('sftp', user, await server.addUser({ ...user, more: { filters: { denied_login_methods: ['password-over-SSH', 'publickey'] } } }))
+        ;({ secret } = await server.asUser(user, 'POST', 'user/totp/generate', { config_name: 'Default' }))
+        await server.asUser(user, 'POST', 'user/totp/save', { enabled: true, config_name: 'Default', secret: { status: 'Plain', payload: secret }, protocols: ['SSH'] })
+      })
+      afterAll(async () => { await server?.close() })
+      // The codes of the previous and the next period are accepted as well, and a code can be used again.
+      const login = () => using(target, async (session, { context }) => {
         expect(await listAll(session, root)).toEqual([])
         expect(context.prompts).toHaveLength(1)
         expect(context.prompts[0]!.fields.password!.label).toMatch(/code/i)
-        // The code is valid once and must not replace the stored password.
+        // The code must not replace the stored password.
         expect(context.saved[0]!.password).toBe(user.password)
       }, { answers: [{ username: user.username, password: oneTimeCode(secret) }] })
+
+      it('asks for the code', login)
+      it('asks for the code after the server has refused another user', async () => {
+        const { session } = await create(target, { credentials: { username: 'somebody', password: 'wrong' } })
+        await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+        await login()
+      })
     })
     it('refuses a changed host key', async () => {
       const user = { username: 'hostkey', password: 'invented quack' }

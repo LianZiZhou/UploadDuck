@@ -9,6 +9,7 @@ import { createOAuthService, createOAuthState } from '../auth/oauth.ts'
 import type { Prompts } from '../auth/prompts.ts'
 import { createCertificateCallback, createCertificateExceptions, trustSystemAuthorities } from '../auth/trust.ts'
 import { BackendError } from '../errors.ts'
+import { isServerName } from '../net/connector.ts'
 import { accountKey } from '../auth/tokens.ts'
 import { createProxyConnector, createProxyState } from '../proxy/index.ts'
 import { createLoginGate } from './gate.ts'
@@ -25,6 +26,8 @@ export interface SessionFactoryOptions {
   transcript?: TranscriptListener
   /** Proxy variables (`https_proxy`, `all_proxy`, `no_proxy` ...) take effect when given. For the command line client. */
   environment?: Record<string, string | undefined>
+  /** Told about decisions of the user that are being saved, so that the end of the program can wait for them. */
+  store?: <T>(work: Promise<T>) => Promise<T>
   /** Called after every successful login, e.g. to keep the user name, the chosen files or `host.custom` in the bookmark. */
   onLogin?: (host: Host, login: Pick<Credentials, 'username' | 'identityFile' | 'clientCertificate'>) => void
 }
@@ -53,7 +56,7 @@ export interface SessionServices extends ScopedSessionFactory {
 }
 
 export function createSessionFactory(o: SessionFactoryOptions): SessionServices {
-  const { preferences, credentials, platform, log } = o
+  const { preferences, credentials, platform, log, store = work => work } = o
   const oauthState = createOAuthState({ credentials, preferences, log })
   const proxyState = createProxyState()
   const knownHosts = createKnownHosts({ preferences, log })
@@ -69,8 +72,10 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
       ...(initial && { initial: initialDescriptor ? { ...initial, host: atItsServer(initial.host, initialDescriptor) } : initial }),
     })
     const gate = createLoginGate()
+    const hostKeys = createHostKeyCallback(knownHosts, prompts), trust = createCertificateCallback(exceptions, prompts)
     const services = {
-      hostKeys: createHostKeyCallback(knownHosts, prompts), trust: createCertificateCallback(exceptions, prompts),
+      hostKeys: { ...hostKeys, verify: (...args) => store(hostKeys.verify(...args)) } satisfies SessionContext['hostKeys'],
+      trust: { verify: (...args) => store(trust.verify(...args)) } satisfies SessionContext['trust'],
       transcript: scope.transcript ?? o.transcript ?? (() => undefined), log, userAgent: userAgent(),
     }
     const context = async (given: Host, descriptor: ProtocolDescriptor, overrides: Partial<SessionContext> = {}): Promise<SessionContext> => {
@@ -113,11 +118,13 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
 
 /**
  * Protocols of a single provider have a fixed server. A bookmark file with another one would send the user's tokens there.
+ * Rejects names that are none before any protocol builds an address from them.
  * Returns the same object when nothing has to be corrected: sessions add what they find out to it.
  */
 function atItsServer(host: Host, d: ProtocolDescriptor): Host {
   const hostname = !d.hostnameConfigurable && d.defaultHostname && host.hostname.toLowerCase() !== d.defaultHostname.toLowerCase() ? d.defaultHostname : host.hostname
   const port = d.portConfigurable ? host.port : d.defaultPort
+  if (!isServerName(hostname)) throw new BackendError('invalid-argument', 'The server name is not valid')
   return hostname === host.hostname && port === host.port ? host : { ...host, hostname, port }
 }
 

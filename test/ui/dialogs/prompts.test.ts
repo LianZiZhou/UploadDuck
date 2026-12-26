@@ -1,10 +1,11 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import type { TransferPromptItem } from '../../../src/core/contracts/index.ts'
 import type { PromptRequest } from '../../../src/shared/api.ts'
 import { colonHex, shortName, validity } from '../../../src/ui/windows/shared/certificates.ts'
 import { loginAnswer } from '../../../src/ui/windows/shared/loginAnswer.ts'
 import { createPromptQueue, type PromptAnswer } from '../../../src/ui/windows/shared/promptQueue.ts'
-import { buildTree, partialFolders, setIncluded, visibleRows } from '../../../src/ui/windows/shared/promptTree.ts'
+import { buildTree, INCOMPLETE, partialFolders, setIncluded, visibleRows } from '../../../src/ui/windows/shared/promptTree.ts'
 
 const confirm = (id: string): PromptRequest => ({ id, kind: 'confirm', title: id, message: '', ok: 'OK', cancel: 'Cancel' })
 const oauth = (id: string): PromptRequest => ({ id, kind: 'oauth', provider: 'Dropbox', url: 'https://example.net' })
@@ -49,6 +50,13 @@ describe('prompt queue', () => {
     await settle()
     expect(shown.size).toBe(0)
     expect(answers).not.toHaveBeenCalled()
+  })
+})
+
+describe('overwrite prompt', () => {
+  it('knows the note of the engine about files that are not shown', () => {
+    // The text is all that tells it apart from a warning about the file.
+    expect(readFileSync('src/core/transfer/prompts.ts', 'utf8')).toContain(INCOMPLETE)
   })
 })
 

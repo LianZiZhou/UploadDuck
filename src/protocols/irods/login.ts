@@ -33,7 +33,7 @@ async function requireConsent({ context, host, port }: Entrance): Promise<void> 
   if (!consent) {
     consents.set(key, consent = context.login.confirm('Unsecured iRODS connection',
       `The connection to ${host} is not encrypted. Others on the network can read the transferred files and try to guess your password.`,
-      { ok: 'Continue', cancel: 'Disconnect', suppressKey: `connection.unsecure.${host}` }))
+      { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${host}` }))
   }
   const agreed = await consent.catch(e => { consents.delete(key); throw e })
   if (agreed) return

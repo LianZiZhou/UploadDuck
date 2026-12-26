@@ -102,7 +102,7 @@ export function irodsError(status: number, detail?: string, path?: string): Back
   const errno = ERRNO[-(status % 1000)]
   const category = known?.category ?? errno?.[0] ?? 'unknown'
   const parts = [known?.message ?? errno?.[1], detail].filter(Boolean)
-  const message = `${parts.length ? parts.join(' ') + ' ' : ''}(iRODS error ${status}${known ? ` ${known.name}` : ''})`
+  const message = `${parts.length ? parts.join('\n') + '\n' : ''}(iRODS error ${status}${known ? ` ${known.name}` : ''})`
   return new BackendError(category, message, { status, ...(path !== undefined && { path }) })
 }
 

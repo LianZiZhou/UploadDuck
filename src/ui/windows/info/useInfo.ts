@@ -14,8 +14,11 @@ export interface Info {
   /** Grows after a failed change: edited values have to be replaced by those of the server. */
   epoch: number
   reload(): void
-  /** Runs changes one after the other, reports failures and reads the data again after the last one. */
-  run(change: () => Promise<unknown>): Promise<boolean>
+  /**
+   * Runs changes one after the other, reports failures and reads the data again after the last one. In a `closing` window the
+   * change is sent at once: the answers it would have to wait for do not arrive anymore.
+   */
+  run(change: () => Promise<unknown>, closing?: boolean): Promise<boolean>
 }
 
 export function selectionKey(items: PathRef[]): string { return items.map(i => `${i.path}\n${i.fileId ?? ''}\n${i.versionId ?? ''}`).join('\n\n') }
@@ -52,12 +55,12 @@ export function useInfo(browserId: string | undefined, items: PathRef[], tab: In
   const fresh = result?.key === key ? result : undefined
   return {
     data: fresh?.data, error: fresh?.error, loading, busy: running > 0, epoch, reload: load,
-    run(change) {
+    run(change, closing = false) {
       const state = work.current
       state.pending++
       state.request++ // Answers that were read before this change are outdated.
       setRunning(state.pending)
-      return state.chain = state.chain.then(change).then(() => true, error => {
+      return state.chain = (closing ? change() : state.chain.then(change)).then(() => true, error => {
         void showError(error)
         setEpoch(n => n + 1)
         return false

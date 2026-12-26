@@ -111,6 +111,31 @@ describe('createPreferences', () => {
     await prefs.set('c.d', '2')
     expect(stored()).toEqual({ 'a.b': '1', 'c.d': '2' })
   })
+  it('waits for changes that nobody has waited for', async () => {
+    const prefs = createPreferences(paths(), { env: {} })
+    await prefs.flush()
+    expect(readdirSync(dir)).toEqual([])
+    void prefs.set('a.b', '1')
+    void prefs.set('a.c', '2')
+    await prefs.flush()
+    expect(stored()).toEqual({ 'a.b': '1', 'a.c': '2' })
+    // One is being written, the other one goes into the next write.
+    void prefs.set('a.b', '3')
+    await new Promise(done => setTimeout(done, 1))
+    void prefs.set('a.c', undefined)
+    await prefs.flush()
+    expect(stored()).toEqual({ 'a.b': '3' })
+  })
+  it('reports what cannot be stored at the end, or stores it after all', async () => {
+    mkdirSync(file())
+    const prefs = createPreferences(paths(), { env: {} })
+    const change = expect(prefs.set('a.b', '1')).rejects.toMatchObject({ name: 'BackendError' })
+    await expect(prefs.flush()).rejects.toMatchObject({ name: 'BackendError' })
+    await change
+    rmSync(file(), { recursive: true })
+    await prefs.flush()
+    expect(stored()).toEqual({ 'a.b': '1' })
+  })
   it('keeps values it does not understand', async () => {
     writeFileSync(file(), JSON.stringify({ 'future.key': { a: [1] }, 'x.y': '1', 'none.key': null }))
     const prefs = createPreferences(paths(), { env: {} })

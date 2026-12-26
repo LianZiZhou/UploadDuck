@@ -25,7 +25,7 @@ export function BrowserPage() {
         <Check k="browser.springload" label={t('Use &spring-loaded folders when dragging files')} />
         <Amount k="browser.springload.delay.seconds" label={t('Delay:')} min={0} max={10} unit={t('seconds')} disabled={!spring} />
         <Text k="browser.duplicate.format" label={t('Name of duplicates:')} width={180} />
-        <Hint>{t('{0} is replaced by the name, {1} by the time and {2} by the extension.')}</Hint>
+        <Hint>{t('{0} is replaced by the name, {1} by the date and time and {2} by the extension.')}</Hint>
       </Group>
       <Group label={t('Confirmation')}>
         <Check k="browser.delete.confirm" label={t('Ask before &deleting files')} />

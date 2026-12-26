@@ -188,6 +188,28 @@ describe.concurrent('bookmark window', () => {
     expect(result.after).toEqual(['', '\u2022'.repeat(8), true])
     expect(result.forgotten).toEqual(['Not saved', false])
   }, 30_000)
+  it('sends everything before a closing window is gone, the bookmark before its password', async () => {
+    const result = await onPage('bookmark', 'closing', async () => {
+      await ui.wait(200)
+      const leave = () => {
+        const from = ui.calls.length
+        window.dispatchEvent(new Event('beforeunload'))
+        // Nothing that is sent later would reach the engine.
+        return ui.calls.slice(from).map(([method, a, b]) => method === 'bookmarks.save' ? 'save ' + (a as { username?: string }).username : method + ' ' + String(b))
+      }
+      ui.handlers['bookmarks.save'] = () => new Promise(() => {})
+      await ui.type('Username:', 'first', { commit: false })
+      await ui.wait(500)
+      await ui.type('Username:', 'second', { commit: false })
+      await ui.type('Password:', 'secret', { commit: false })
+      const typed = leave()
+      await ui.type('Username:', 'third', { commit: false })
+      // Left the box: the password waits for the bookmark to be saved.
+      await ui.type('Password:', 'other')
+      return { typed, left: leave() }
+    }, { params: { bookmarkUuid: UUID } })
+    expect(result).toEqual({ typed: ['save second', 'bookmarks.setPassword secret'], left: ['save third', 'bookmarks.setPassword other'] })
+  }, 30_000)
   it('writes a user name once, not with every letter', async () => {
     const saved = await onPage('bookmark', 'one-save', async () => {
       await ui.wait(200)

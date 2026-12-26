@@ -58,14 +58,14 @@ describe('uploads', () => {
     }
   })
 
-  it('changes the access control list for chosen permissions, but never for those of the local file', async () => {
-    const chosen = { 'queue.upload.permissions.default': 'true' }
-    for (const [preferences, expected] of [[chosen, ['public-read']], [{ ...chosen, 'queue.upload.permissions.file.default': '600' }, ['private']], [{ ...chosen, 'memory.default.acl': 'bucket-owner-read' }, []], [{}, []]] as [Record<string, string>, string[]][]) {
-      const lists: unknown[] = []
-      const h = start({ preferences, features: ({ permissions: _, ...f }) => ({ ...f, acl: { get: async () => ({ entries: [] }), set: async (_p, a) => { lists.push(a.canned) }, roles: () => [], grantees: () => [] } }) })
+  it('never makes files public because of permissions; only the option for access control lists counts', async () => {
+    const chosen = { 'queue.upload.permissions.default': 'true', 'queue.upload.permissions.file.default': '644' }
+    for (const [preferences, expected] of [[chosen, undefined], [{ ...chosen, 'memory.default.acl': 'bucket-owner-read' }, 'bucket-owner-read'], [{}, undefined]] as [Record<string, string>, string | undefined][]) {
+      const lists: unknown[] = [], writes: (WriteOptions & { path: string })[] = []
+      const h = start({ preferences, features: ({ permissions: _, ...f }) => ({ ...spying(writes)(f), acl: { get: async () => ({ entries: [] }), set: async (_p, a) => { lists.push(a) }, roles: () => [], grantees: () => [] } }) })
       put(h.local('a.txt'), 'x')
       expect((await h.run(single(h, 'a.txt'))).state).toBe('complete')
-      expect(lists).toEqual(expected)
+      expect([lists, writes.map(w => w.acl?.canned)]).toEqual([[], [expected]])
     }
   })
 

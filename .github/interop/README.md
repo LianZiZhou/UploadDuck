@@ -20,6 +20,7 @@ The scripts are meant for a throw-away machine with Ubuntu 24.04: they install p
 | `REGION`, `CONTEXT`, `SECURE` | Region, path prefix, `false` for HTTP without TLS |
 | `OPTIONS` | Hidden options as JSON |
 | `EXPECT` | What the session has to report, as JSON |
+| `SMB_DFS_LINK`, `SMB_SNAPSHOTS` | SMB only: DFS link that leads to `PATH`, and folder with two snapshots, see `test/protocols/smb/interop.ts` |
 | `RESTART` | Command that restarts the server |
 | `SKIP` | Titles of tests that the server cannot pass, as JSON, with a reason in the script |
 

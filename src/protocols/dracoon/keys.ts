@@ -122,7 +122,7 @@ export class KeyRing {
       if (problem) { reason = `${problem} ${first}`; continue }
       const repeated = await this.#prompt('Set Decryption Password', 'Repeat the decryption password.', true)
       throwIfAborted(signal)
-      if (!password || repeated.password !== password) { reason = 'The passwords do not match. ' + first; continue }
+      if (!password || repeated.password !== password) { reason = 'The passwords do not match.\n' + first; continue }
       const pair = await generateUserKeyPair(await this.newVersion(signal), password)
       await this.#http.send({ method: 'POST', url: '/user/account/keypair', json: pair, retries: 0, ...(signal && { signal }) })
       this.#pairs = undefined

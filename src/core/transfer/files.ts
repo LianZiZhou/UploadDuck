@@ -88,7 +88,7 @@ export class JsonFile<T> {
       const value = this.#next
       this.#next = undefined
       try {
-        await writeFile(this.path + '.tmp', JSON.stringify(value()), { mode: 0o600 })
+        await writeFile(this.path + '.tmp', JSON.stringify(value()), { mode: 0o600, flush: true })
         await renameLocal(this.path + '.tmp', this.path)
       } catch (e) { this.#log.warn('Cannot write state file', { path: this.path, error: String(e) }) }
     }

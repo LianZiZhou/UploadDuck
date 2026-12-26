@@ -74,7 +74,7 @@ export function ShareDialog({ item, direction, password: canProtect, search, rec
         <div className="ud-row"><div className="ud-grow ud-text">{expiry}</div><Button label={t('&Open in Browser')} icon="globe" onClick={() => open(link.url)} /></div>
       </> : <div>
         {search && <RecipientSearch find={recipients} recipient={recipient} onChange={(id, typed) => { setRecipient(id); setSearching(typed) }} />}
-        {people.length > 0 && <Field label={t('Share &with:')} labelWidth={LABEL}><ComboBox width="100%" value={recipient} items={[{ value: '', label: t('Everyone with the link') }, ...people.map(c => ({ value: c.id, label: c.label }))]} onChange={setRecipient} /></Field>}
+        {people.length > 0 && <Field label={t('Share &with:')} labelWidth={LABEL}><ComboBox width="100%" value={recipient} items={[{ value: '', label: t('Everyone with the link') }, ...people.map(c => ({ value: c.id, label: t(c.label) }))]} onChange={setRecipient} /></Field>}
         {canProtect && <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Password:')} checked={protect} onChange={setProtect} /><TextBox style={{ flex: 1 }} password value={password} disabled={!protect} onChange={setPassword} /></div>}
         <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Expires after:')} checked={limited} onChange={setLimited} /><SpinBox min={1} max={3650} value={days} disabled={!limited} onChange={setDays} /><span style={{ paddingTop: 4 }}>{t('days')}</span></div>
         {working && <ProgressBar width="100%" style={{ marginTop: 8 }} />}

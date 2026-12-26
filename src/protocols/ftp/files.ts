@@ -205,7 +205,7 @@ async function replace(c: FtpConnection, source: PathRef, target: PathRef): Prom
     if (cleanup.code >= 400) c.context.log.warn('A file was left behind', { path: backup.path, reply: cleanup.text })
   } else if (!isPositive(await rename(backup, target))) {
     const { code, message } = replyError(reply, { path: target.path })
-    throw new BackendError(code, `${message} The previous file is now called ${basename(backup.path)}.`, { path: target.path, status: reply.code })
+    throw new BackendError(code, `${message}\nThe previous file is now called ${basename(backup.path)}.`, { path: target.path, status: reply.code })
   }
   return reply
 }

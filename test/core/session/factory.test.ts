@@ -157,6 +157,16 @@ describe('createSessionFactory', () => {
     expect(await ask(host)).toBe(true)
     expect(prompts.asked).toHaveLength(1)
   })
+  it('refuses server names that lead somewhere else in an address', async () => {
+    const { sessions } = setup()
+    // `https://` in front of the first one is an address on evil.example, though the name ends like one of Amazon.
+    expect(new URL('https://evil.example#.s3.amazonaws.com/').hostname).toBe('evil.example')
+    for (const hostname of ['evil.example#.s3.amazonaws.com', 'evil.example/.a.test', 'evil.example?.a.test', 'joe@evil.example', 'evil.example\\.a.test', 'a.test:443', 'a%2etest', 'a b', 'a\r\nb', '[::1', 'evil.example／.a.test', 'evil.example＃.a.test']) {
+      await expect(sessions({ ...host, hostname }), hostname).rejects.toMatchObject({ code: 'invalid-argument' })
+      await expect(sessions.context({ ...host, hostname }, descriptor), hostname).rejects.toMatchObject({ code: 'invalid-argument' })
+    }
+    for (const hostname of ['', 'localhost', 'files.example.net', 'my_server', 'EXAMPLE-1.test.', '10.0.0.1', '::1', '[::1]', 'fe80::1%eth0', 'münchen.example', '例え.テスト']) await sessions({ ...host, hostname })
+  })
   it('lets no bookmark or profile answer a question that can do harm', async () => {
     const { sessions, prompts, preferences } = setup()
     prompts.on.confirm = () => ({ ok: false })

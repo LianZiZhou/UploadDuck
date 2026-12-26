@@ -82,7 +82,7 @@ export function cloudFilesCdn({ client, managementUrl, storageUrl }: CloudFilesC
   /** Object names below a folder, one more than may be purged. */
   async function objectsBelow(folder: PathRef, signal?: AbortSignal): Promise<string[]> {
     const url = await storage(folder)
-    if (!url) throw new BackendError('unsupported', 'Only files can be purged.')
+    if (!url) throw new BackendError('unsupported', 'Only files can be removed from the cache.')
     const prefix = keyOf(folder.path)
     const entries = await client.json<{ name?: string }[]>({ url, query: { format: 'json', limit: PURGE_LIMIT + 1, prefix: prefix ? prefix + '/' : undefined }, ...(signal && { signal }) })
     return (entries ?? []).flatMap(e => e.name === undefined ? [] : [e.name])
@@ -123,5 +123,5 @@ function document(name: string, current: string | undefined, wanted: string | un
 }
 
 function limitReached(): BackendError {
-  return new BackendError('quota-exceeded', `Rackspace purges at most ${PURGE_LIMIT} files per day. Ask Rackspace support to purge a complete container.`)
+  return new BackendError('quota-exceeded', `Rackspace removes at most ${PURGE_LIMIT} files per day from the cache. Ask Rackspace support to clear the cache of a complete container.`)
 }

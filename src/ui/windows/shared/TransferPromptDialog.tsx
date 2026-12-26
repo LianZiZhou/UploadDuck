@@ -3,7 +3,7 @@ import type { ExistsAction, SyncAction, TransferPromptItem, TransferSnapshot } f
 import { t } from '../../../shared/i18n.ts'
 import { Button, CheckBox, ComboBox, Dialog, fileName, Icon, ListView, type Column } from '../../kit/index.ts'
 import { formatDate, formatNumber, formatSize, itemIcon } from './format.ts'
-import { buildTree, partialFolders, setIncluded, visibleRows, type PromptRow } from './promptTree.ts'
+import { buildTree, INCOMPLETE, partialFolders, setIncluded, visibleRows, type PromptRow } from './promptTree.ts'
 import './dialogs.css'
 
 const EXISTS: [ExistsAction, string][] = [
@@ -20,6 +20,9 @@ const SYNC: [Exclude<SyncAction, 'cancel'>, string][] = [
   ['mirror', 'Mirror: download and upload changed and missing files'],
 ]
 
+/** By transfer. The question can come back for a file that has appeared in the meantime; its answer is probably the same. */
+const answered = new Map<string, ExistsAction>()
+
 interface Answer<A> { action: A; excluded: string[] }
 type Props = { transfer: TransferSnapshot } & (
   | { kind: 'exists'; items: TransferPromptItem[]; onClose: (answer: Answer<ExistsAction>) => void }
@@ -30,7 +33,7 @@ type Props = { transfer: TransferSnapshot } & (
 export function TransferPromptDialog(props: Props) {
   const { transfer } = props
   const sync = props.kind === 'sync'
-  const [exists, setExists] = useState<ExistsAction>('overwrite')
+  const [exists, setExists] = useState<ExistsAction>(answered.get(transfer.id) ?? 'overwrite')
   const [direction, setDirection] = useState<Exclude<SyncAction, 'cancel'>>(transfer.sync && transfer.sync !== 'cancel' ? transfer.sync : 'upload')
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set())
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
@@ -44,20 +47,22 @@ export function TransferPromptDialog(props: Props) {
   }, [])
 
   const items = props.kind === 'sync' ? props.items[direction] : props.items
+  const incomplete = items.some(i => i.warning === INCOMPLETE)
   const tree = useMemo(() => buildTree(items), [items])
   const rows = useMemo(() => visibleRows(tree, collapsed), [tree, collapsed])
   const partial = useMemo(() => partialFolders(tree, excluded), [tree, excluded])
   const summary = useMemo(() => {
     const files = items.filter(i => !i.folder && !excluded.has(i.id) && !isUnchanged(i))
     const size = files.reduce((sum, i) => sum + ((i.direction === 'up' || (!i.direction && transfer.kind === 'upload') ? i.local?.size : i.remote?.size) ?? 0), 0)
-    return t('{0} of {1} files selected, {2}', formatNumber(files.length), formatNumber(items.filter(i => !i.folder).length), formatSize(size))
+    const [selected, all] = [formatNumber(files.length), formatNumber(items.filter(i => !i.folder).length)]
+    return incomplete ? t('{0} of {1} shown files selected', selected, all) : t('{0} of {1} files selected, {2}', selected, all, formatSize(size))
   }, [items, excluded])
 
   const toggle = (id: string, on: boolean) => setExcluded(e => setIncluded(tree, e, id, on))
   const accept = () => {
     const ids = [...excluded].filter(id => tree.items.has(id))
     if (props.kind === 'sync') props.onClose({ action: direction, excluded: ids })
-    else props.onClose({ action: exists, excluded: ids })
+    else { answered.set(transfer.id, exists); props.onClose({ action: exists, excluded: ids }) }
   }
   const cancel = () => props.onClose({ action: 'cancel', excluded: [] })
 
@@ -87,7 +92,8 @@ export function TransferPromptDialog(props: Props) {
         <div className="ud-text">{sync
           ? t('Select the files to synchronize. Arrows show the direction of the transfer, a plus sign marks files that do not exist yet.')
           : t('Some files already exist at the destination. A warning sign marks files that are empty or differ in size. Files without a check mark are skipped.')}</div>
-        <ListView<PromptRow> autoFocus multiple style={{ height: 'clamp(100px, 100vh - 215px, 260px)' }} rows={rows} rowKey={r => r.item.id} columns={columns} selection={selection} onSelectionChange={setSelection}
+        {incomplete && <div className="ud-row" role="alert"><Icon name="warning" /><b>{t(INCOMPLETE)}</b></div>}
+        <ListView<PromptRow> autoFocus multiple style={{ height: `clamp(100px, 100vh - ${incomplete ? 240 : 215}px, 260px)` }} rows={rows} rowKey={r => r.item.id} columns={columns} selection={selection} onSelectionChange={setSelection}
           tree={{
             level: r => r.level, expandable: r => tree.children.has(r.item.id), expanded: r => !collapsed.has(r.item.id),
             onToggle: (r, open) => setCollapsed(c => { const next = new Set(c); if (open) next.delete(r.item.id); else next.add(r.item.id); return next }),
@@ -119,7 +125,7 @@ function StatusIcons({ item }: { item: TransferPromptItem }) {
       {item.direction === 'up' && <Icon name="arrow-up" title={t('Will be uploaded')} />}
       {item.direction === 'down' && <Icon name="arrow-down" title={t('Will be downloaded')} />}
       {item.create && <Icon name="plus" title={t('Does not exist yet and will be created')} />}
-      {item.warning && <Icon name="warning" title={t(item.warning)} />}
+      {item.warning && item.warning !== INCOMPLETE && <Icon name="warning" title={t(item.warning)} />}
     </span>
   )
 }

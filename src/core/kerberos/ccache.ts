@@ -84,15 +84,15 @@ export function parseCache(data: Buffer, name: string): CredentialCache {
 }
 
 /**
- * Why a file must not be used, or undefined. With `owner` only a private file of this user is accepted: default caches are in a
+ * Why a file (`{0}`) must not be used, or undefined. With `owner` only a private file of this user is accepted: default caches are in a
  * public folder, where others could leave their own tickets, whose keys they know.
  */
 export function objection(stat: { isFile(): boolean; uid: number; mode: number; nlink: number }, owner?: number): string | undefined {
-  if (!stat.isFile()) return 'is not a file'
+  if (!stat.isFile()) return 'The Kerberos credential cache {0} is not a file'
   if (owner === undefined) return undefined
-  if (stat.uid !== owner) return 'belongs to another user'
-  if (stat.mode & 0o077) return 'is accessible to other users'
-  return stat.nlink === 1 ? undefined : 'has several names'
+  if (stat.uid !== owner) return 'The Kerberos credential cache {0} belongs to another user'
+  if (stat.mode & 0o077) return 'The Kerberos credential cache {0} is accessible to other users'
+  return stat.nlink === 1 ? undefined : 'The Kerberos credential cache {0} has several names'
 }
 
 async function readCacheFile(path: string, name = `FILE:${path}`, uid = -1): Promise<CredentialCache | undefined> {
@@ -103,7 +103,7 @@ async function readCacheFile(path: string, name = `FILE:${path}`, uid = -1): Pro
     const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (owner === undefined ? 0 : constants.O_NOFOLLOW))
     try {
       const problem = objection(await file.stat(), owner)
-      if (problem) throw new BackendError('local-access-denied', `The Kerberos credential cache ${path} ${problem}`, { path })
+      if (problem) throw new BackendError('local-access-denied', problem.replace('{0}', () => path), { path })
       return parseCache(await readAll(file.createReadStream({ autoClose: false }), MAX_SIZE), name)
     } finally { await file.close() }
   } catch (cause) {

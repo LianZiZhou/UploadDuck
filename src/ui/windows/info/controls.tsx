@@ -46,7 +46,7 @@ export function UrlRow({ entry }: { entry: Pick<UrlEntry, 'url'> & { label?: str
   const { shell } = window.duck
   return (
     <div className="ud-row">
-      <a className="ud-ellipsis ud-grow" href={entry.url} data-tip={entry.label ? `${entry.label}\n${entry.url}` : entry.url} onClick={e => { e.preventDefault(); shell.call('shell.openExternal', entry.url).catch(showError) }}>{entry.url}</a>
+      <a className="ud-ellipsis ud-grow" href={entry.url} data-tip={entry.label ? `${t(entry.label)}\n${entry.url}` : entry.url} onClick={e => { e.preventDefault(); shell.call('shell.openExternal', entry.url).catch(showError) }}>{entry.url}</a>
       <Button label={t('Copy')} onClick={() => { shell.call('clipboard.writeText', entry.url).catch(showError) }} />
     </div>
   )

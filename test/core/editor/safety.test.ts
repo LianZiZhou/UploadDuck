@@ -6,6 +6,7 @@ import type { EditorApp, PreferenceStore, RemoteItem, SessionFeatures, SessionPo
 import { createEditorService } from '../../../src/core/editor/index.ts'
 import type { EditOptions, EditorServiceOptions } from '../../../src/core/editor/index.ts'
 import { privateFolder } from '../../../src/core/editor/private-folder.ts'
+import { replaceFile } from '../../../src/core/editor/replace.ts'
 import { BackendError } from '../../../src/core/errors.ts'
 import { createSessionPool } from '../../../src/core/session/pool.ts'
 import { layeredOptions } from '../../../src/core/util/options.ts'
@@ -150,6 +151,22 @@ describe('uploading', () => {
     await settle()
     expect([server.text('/d/a.txt'), e.errors]).toEqual(['save 11', []])
   })
+})
+
+it('survives an upload that ends before its file was opened', async () => {
+  server.put('/d/a.txt', 'one')
+  const t = setup(), options = layeredOptions({ 'editor.upload.temporary': 'false' }, DEFAULTS)
+  adapt = f => ({ ...f, write: async () => { throw new BackendError('access-denied') } })
+  const current = await t.item('/d/a.txt')
+  // The working copy is gone, which the stream finds out when nobody reads from it anymore.
+  const uncaught: unknown[] = [], listeners = process.listeners('uncaughtException')
+  process.removeAllListeners('uncaughtException').on('uncaughtException', e => { uncaught.push(e) })
+  try {
+    const replacing = t.pool.use(s => replaceFile(s, { path: '/d/a.txt', type: 'file' }, current, { path: join(temp, 'missing'), size: 3 }, { options, versioning: createCustomVersioning(() => options), temporaryId: 'x' }))
+    await expect(replacing).rejects.toMatchObject({ code: 'access-denied' })
+    await new Promise(r => setTimeout(r, 100))
+  } finally { process.removeAllListeners('uncaughtException'); for (const l of listeners) process.on('uncaughtException', l) }
+  expect(uncaught).toEqual([])
 })
 
 describe('closing', () => {

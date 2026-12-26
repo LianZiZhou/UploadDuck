@@ -1,6 +1,7 @@
 import { _electron, expect, test as base } from '@playwright/test'
 import type { ElectronApplication, Page, TestInfo } from '@playwright/test'
 import { spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -55,6 +56,7 @@ const NOISE = [/Autofill\./, /DevTools/i, /GPU|dxgi|gles|vulkan/i]
 function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise<void> } {
   const problems: string[] = []
   let app: ElectronApplication | undefined
+  let child: ChildProcess | undefined
   let ended: Promise<void> = Promise.resolve()
   const running = () => { if (!app) throw new Error('The application has not been started'); return app }
   function watch(page: Page): void {
@@ -71,8 +73,8 @@ function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise
         executablePath: createRequire(import.meta.url)('electron') as unknown as string, cwd: profile.home, env: profile.env,
         args: ['--force-device-scale-factor=1', '--lang=en', '-r', join(ROOT, 'test', 'e2e', 'support', 'desktop.cjs'), APP, ...args],
       })
-      const child = app.process()
-      ended = new Promise(done => { if (child.exitCode !== null) done(); else child.once('exit', () => done()) })
+      const started = child = app.process()
+      ended = new Promise(done => { if (started.exitCode !== null) done(); else started.once('exit', () => done()) })
       app.on('window', watch)
       const page = await app.firstWindow()
       watch(page)
@@ -106,7 +108,7 @@ function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise
     exited: () => ended,
     async quit() {
       if (!app) return
-      const child = app.process()
+      if (child!.exitCode !== null) { app = undefined; return }
       await app.evaluate(({ app: electron }) => { setImmediate(() => electron.quit()) }).catch(() => undefined)
       const timeout = Promise.withResolvers<'late'>()
       const timer = setTimeout(() => timeout.resolve('late'), 25_000)
@@ -115,13 +117,13 @@ function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise
       const question = late === 'late' ? (await duck.desktop().catch(() => undefined))?.messages.find(m => m.response === undefined)?.message : undefined
       app = undefined
       if (late !== 'late') return
-      kill(child.pid!)
+      kill(child!.pid!)
       throw new Error(`The application did not quit. ${question ? `It asks: ${question}` : 'It asks nothing.'}`)
     },
   }
   async function finish(failed: boolean): Promise<void> {
     // A question may be open, so nothing is asked anymore.
-    if (failed) { if (app) kill(app.process().pid!); return }
+    if (failed) { if (child?.exitCode === null) kill(child.pid!); return }
     await duck.quit()
     const logs = profile.logs()
     // Secrets are checked before the errors, which might quote them.
@@ -149,7 +151,8 @@ export const test = base.extend<Fixtures>({
     const failed = info.status !== info.expectedStatus
     if (failed) await keepEvidence(duck, info)
     await duck.finish(failed)
-    if (!failed) profile.remove()
+    // Programs that have just been ended still hold their folders for a moment.
+    if (!failed) await expect(() => profile.remove()).toPass({ timeout: 20_000 })
   },
   servers: async ({ duck }, use) => {
     const servers = createServers(duck.profile)

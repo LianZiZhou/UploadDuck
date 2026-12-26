@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Page } from '@playwright/test'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { attach, buildApp, electronPath, environment, ready, removeApp } from './support/app.ts'
 
 // These run in a window station of their own: its clipboard and desktop are not those of the person at the computer.
@@ -42,11 +42,24 @@ describe.runIf(process.platform === 'win32')('separate desktop', () => {
   }), 90_000)
 
   test('running transfers hold the exit until the user decides', () => run('transfers', { UPLOADDUCK_HIDDEN: '' }, async (page, _home, ended) => {
-    await control(page, 'platform', 'setProgress', 0.5, 1)
+    const transfer = (id: string, state: string) => control(page, 'emit', 'transfer.changed', { id, state })
+    await transfer('a', 'preparing')
+    await control(page, 'emit', 'transfer.removed', { id: 'a' })
+    // No progress has been reported yet.
+    await transfer('b', 'preparing')
     await quit(page)
     // The question is open now.
     expect(await Promise.race([ended, new Promise(done => setTimeout(done, 1500, 'still running'))])).toBe('still running')
     expect(await page.evaluate(() => window.duck.shell.call('window.params'))).toMatchObject({ kind: 'browser' })
-    await control(page, 'platform', 'setProgress', undefined, 0)
+    // The engine collects changes for the task bar, so its count is late: the transfer is complete all the same.
+    await control(page, 'platform', 'setProgress', 0.5, 1)
+    await transfer('b', 'complete')
+  }), 90_000)
+
+  test('transfers of an engine that has crashed do not hold the exit', () => run('crash', { UPLOADDUCK_HIDDEN: '' }, async (page, home) => {
+    await control(page, 'emit', 'transfer.changed', { id: 'a', state: 'running' })
+    await control(page, 'crash')
+    // The old process still answers for a moment.
+    await vi.waitFor(async () => expect((await readFile(join(home, 'starts.txt'), 'utf8')).trim().split('\n')).toHaveLength(2), 10_000)
   }), 90_000)
 })

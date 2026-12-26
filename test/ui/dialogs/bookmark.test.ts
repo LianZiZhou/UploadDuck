@@ -90,6 +90,17 @@ describe('saver', () => {
     expect(save.mock.calls).toEqual([[2]])
     expect(saver.busy).toBe(false)
   })
+  it('sends the last value at once when the window closes, even during another write', async () => {
+    const sent: number[] = []
+    const saver = createSaver<number>(v => { sent.push(v); return new Promise(() => {}) }, () => {})
+    saver.schedule(1); void saver.flush()
+    await vi.advanceTimersByTimeAsync(0)
+    saver.schedule(2)
+    saver.leave()
+    expect(sent).toEqual([1, 2])
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(sent).toEqual([1, 2])
+  })
   it('flushes in order and survives failures', async () => {
     const order: number[] = []
     const failed = vi.fn()

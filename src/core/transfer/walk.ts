@@ -9,7 +9,7 @@ import type { LocalEntry } from './files.ts'
 import { listLocal, statLocal } from './files.ts'
 import { DigestSet } from './journal.ts'
 import type { Facts, Unit } from './model.ts'
-import { factsOf, inFolder } from './model.ts'
+import { begunKey, factsOf, inFolder, nameOf } from './model.ts'
 import { numbered, sanitizeLocalName } from './names.ts'
 import type { Run } from './run.ts'
 import { attempt } from './run.ts'
@@ -25,7 +25,6 @@ export async function walk(run: Run, folder: Unit, emit: Emit): Promise<void> {
   for (const unit of [...first, ...rest]) emit(unit)
 }
 
-const nameOf = (unit: Unit) => unit.id.slice(unit.id.lastIndexOf('/') + 1)
 const listers = { down: walkDownload, up: walkUpload, copy: walkCopy }
 
 // ---- names
@@ -44,13 +43,16 @@ export class LocalNames {
   }
 }
 
-/** Distinct names on the target server, even if the source has several files with the same one. */
+/**
+ * Distinct names on the target server, even if the source has several files with the same one. Names that differ only in the
+ * form of their accents are one for some servers, and the user could not tell them apart on the others.
+ */
 class RemoteNames {
   readonly #used = new DigestSet()
   readonly #sensitive: boolean
   constructor(connection: Connection) { this.#sensitive = connection.pool.descriptor.caseSensitive }
   choose(name: string): string {
-    const key = (choice: string) => this.#sensitive ? choice : choice.normalize('NFC').toLowerCase()
+    const key = (choice: string) => this.#sensitive ? choice.normalize('NFC') : choice.normalize('NFC').toLowerCase()
     let choice = name
     for (let n = 2; !this.#used.add(key(choice)); n++) choice = numbered(name, n)
     return choice
@@ -63,8 +65,8 @@ export function remoteName(local: string): string { return process.platform === 
 // ---- remote folders
 
 /**
- * All current files of a remote folder with an identifier that is unique in it. A repeated listing after a failure does
- * not repeat files. Some providers allow several files with the same name. Links come last, since looking at their
+ * All current files of a remote folder with an identifier that is unique in it and does not depend on the order, because some
+ * providers allow several files with the same name. A repeated listing after a failure does not repeat files. Links come last, since looking at their
  * targets needs the session. Without `onUnreadable` the listing fails when the folder contains files that cannot be shown.
  */
 export async function listRemote(run: Run, connection: Connection, directory: PathRef, onItem: (item: RemoteItem, key: string, session: Session) => void | Promise<void>, onUnreadable?: ListOptions['onUnreadable']): Promise<void> {
@@ -77,12 +79,11 @@ export async function listRemote(run: Run, connection: Connection, directory: Pa
         const { previousVersion, deleteMarker, incompleteUpload, trashed } = item.attributes
         if (previousVersion || deleteMarker || incompleteUpload || trashed || item.name === '') continue
         if (item.type === 'symlink') { links.push(item); continue }
-        // `/` cannot be part of a name.
-        const byId = item.fileId === undefined ? undefined : '/' + item.fileId
-        if (byId !== undefined && !seen.add(byId)) continue
-        const again = !seen.add(item.name)
-        if (again && byId === undefined) continue
-        await onItem(item, again ? `${item.name}#${item.fileId}` : item.name, session)
+        // `/` cannot be part of a name. In object stores a file and a folder can have the same one.
+        const file = item.name, folder = item.name + '/', [own, other] = isFolder(item) ? [folder, file] : [file, folder]
+        if (!seen.add(item.fileId === undefined ? own : folder + item.fileId)) continue
+        const suffix = item.fileId !== undefined ? encodeURIComponent(item.fileId) : seen.has(other) ? item.type : undefined
+        await onItem(item, suffix === undefined ? item.name : `${item.name}#${suffix}`, session)
       }
     }
     for (const item of links) {
@@ -121,16 +122,25 @@ export function storedChecksum(run: Run, connection: Connection, file: PathRef):
   }
 }
 
-/** Names in the target folder, or undefined when the folder does not exist yet. */
-async function targetNames(run: Run, connection: Connection, folder: Unit, directory: PathRef): Promise<((name: string) => RemoteEntry | undefined) | undefined> {
+/** What exists in the target folder, or undefined when the folder does not exist yet. */
+async function targetNames(run: Run, connection: Connection, folder: Unit, directory: PathRef): Promise<((name: string, folder: boolean) => RemoteEntry | undefined) | undefined> {
   if (folder.existing === null) return undefined
   const fold = (name: string) => connection.pool.descriptor.caseSensitive ? name.normalize('NFC') : name.normalize('NFC').toLowerCase()
-  const names = new Map<string, RemoteEntry>()
-  try { await listRemote(run, connection, directory, item => { names.set(fold(item.name), entryOf(item)) }) } catch (e) {
+  const names = new Map<string, (RemoteEntry & { name: string })[]>()
+  try {
+    await listRemote(run, connection, directory, item => {
+      const key = fold(item.name), entry = { ...entryOf(item), name: item.name }, same = names.get(key)
+      if (same) same.push(entry); else names.set(key, [entry])
+    })
+  } catch (e) {
     if (isMissing(e)) return undefined
     throw e
   }
-  return name => names.get(fold(name))
+  // Several entries may have the name: the exact spelling counts first, then the kind, then the date.
+  return (name, folder) => {
+    const rank = (e: { name: string; facts: Facts }) => (e.name === name ? 2 : 0) + (e.facts.folder === folder ? 1 : 0)
+    return names.get(fold(name))?.reduce((a, b) => (rank(b) - rank(a) || (b.facts.modified ?? 0) - (a.facts.modified ?? 0) || (b.ref.fileId ?? '').localeCompare(a.ref.fileId ?? '')) > 0 ? b : a)
+  }
 }
 
 // ---- symbolic links
@@ -199,13 +209,13 @@ function skipLink(run: Run, path: string): void {
   run.progress.skipped()
 }
 
-/** Addresses the file or folder behind a link. */
+/** Addresses the file or folder behind a link. Its size and date are looked up when it is its turn. */
 function followLink(unit: Unit, followed: Followed): void {
   Object.assign(unit, followed)
   unit.remote = { ...unit.remote, type: followed.folder ? 'directory' : 'file' }
   unit.source = { ...unit.source, folder: followed.folder }
-  // The size in the listing is the length of the link.
   delete unit.source.size
+  if (!followed.folder) unit.behind = true
 }
 
 /** Location behind followed links, passed on to the children. */
@@ -241,7 +251,7 @@ async function walkDownload(run: Run, folder: Unit, emit: Emit): Promise<void> {
 }
 
 async function walkUpload(run: Run, folder: Unit, emit: Emit): Promise<void> {
-  const find = await targetNames(run, run.source, folder, folder.remote), names = new RemoteNames(run.source)
+  const find = await targetNames(run, run.source, folder, folder.remote), names = new RemoteNames(run.source), seen = Date.now()
   for await (const batch of listLocal(folder.local!)) {
     for (const entry of batch) {
       if (run.signal.aborted) return
@@ -251,10 +261,10 @@ async function walkUpload(run: Run, folder: Unit, emit: Emit): Promise<void> {
       if (entry.link && !link) { skipLink(run, entry.path); continue }
       const facts = link?.facts ?? entry.facts
       const chosen = names.choose(name), path = joinPath(folder.remote.path, chosen)
-      const existing = find?.(chosen)
+      const existing = find?.(chosen, facts.folder)
       const unit: Unit = {
         id: `${folder.id}/${entry.name}`, way: 'up', folder: facts.folder, local: entry.path, source: facts,
-        remote: existing?.ref ?? inFolder(folder.remote, { path, type: facts.folder ? 'directory' : 'file' }), existing: existing?.facts ?? null,
+        remote: existing?.ref ?? inFolder(folder.remote, { path, type: facts.folder ? 'directory' : 'file' }), existing: existing?.facts ?? null, ...(find && { seen }),
         ...inherit(folder, entry.name, (parent, child) => resolve(parent, child)), ...link?.followed,
       }
       if (link?.link !== undefined) unit.link = relativeLink(path, link.link)
@@ -264,13 +274,15 @@ async function walkUpload(run: Run, folder: Unit, emit: Emit): Promise<void> {
 }
 
 async function walkCopy(run: Run, folder: Unit, emit: Emit): Promise<void> {
-  const find = await targetNames(run, run.target, folder, folder.target!), names = new RemoteNames(run.target)
+  const find = await targetNames(run, run.target, folder, folder.target!), names = new RemoteNames(run.target), seen = Date.now()
+  const partial = folder.partial || run.journal.has(begunKey(folder, folder.target!.path))
   await listRemote(run, run.source, folder.remote, async (item, key, session) => {
     const chosen = names.choose(item.name), path = joinPath(folder.target!.path, chosen)
-    const existing = find?.(chosen)
+    const existing = find?.(chosen, isFolder(item) || item.linkTargetType === 'directory')
     const unit: Unit = {
       id: `${folder.id}/${key}`, way: 'copy', folder: isFolder(item), remote: refOf(item), source: factsOf(item),
-      target: existing?.ref ?? inFolder(folder.target, { path, type: isFolder(item) ? 'directory' : 'file' }), existing: existing?.facts ?? null, ...inherit(folder, item.name, joinPath),
+      target: existing?.ref ?? inFolder(folder.target, { path, type: isFolder(item) ? 'directory' : 'file' }), existing: existing?.facts ?? null, ...(find && { seen }), ...(partial && { partial }),
+      ...inherit(folder, item.name, joinPath),
     }
     if (item.type === 'symlink') {
       const link = await resolveRemoteLink(run, session, folder, item)

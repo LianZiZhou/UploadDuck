@@ -5,6 +5,7 @@ import type {
 } from '../core/contracts/index.ts'
 import type { SessionServices } from '../core/session/factory.ts'
 import type { Activities } from './activities.ts'
+import type { Bookmarks } from './bookmarks.ts'
 import type { Hub } from './hub.ts'
 import type { PromptBroker } from './prompts.ts'
 
@@ -28,6 +29,7 @@ export interface EngineDeps {
 
 /** What the parts of the engine share. */
 export interface EngineContext extends EngineDeps {
+  bookmarks: Bookmarks
   hub: Hub
   prompts: PromptBroker
   activities: Activities

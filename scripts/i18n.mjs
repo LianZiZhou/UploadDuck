@@ -31,6 +31,7 @@ const TABLES = {
   registrations: ['src/ui/windows/preferences/oauth.ts', 'REGISTRATIONS', '*.steps'],
   registration: ['src/ui/windows/preferences/oauth.ts', 'GENERAL', 'steps'],
   transferStatus: ['src/core/transfer/units.ts', 'MESSAGES', '*'],
+  ticketPlaces: ['src/core/kerberos/ccache.ts', 'SYSTEM_CACHES', '*'],
   transferResult: ['src/core/transfer/queue.ts', 'COMPLETE', '*'],
 }
 
@@ -44,14 +45,16 @@ const DYNAMIC = {
   'src/ui/windows/browser/bookmarks.ts': { 's.reason': 'engine' },
   'src/ui/windows/browser/BookmarksView.tsx': { label: 'bookmarkSizes' },
   'src/ui/windows/browser/FilesView.tsx': { 'spec.label': 'columns' },
-  'src/ui/windows/browser/dialogs/NewFolderDialog.tsx': { 'level.label': 'strength' },
+  'src/ui/windows/browser/dialogs/NewFolderDialog.tsx': { 'level.label': 'strength', 'r.label': 'engine' },
+  'src/ui/windows/browser/dialogs/ShareDialog.tsx': { 'c.label': 'engine' },
+  'src/ui/windows/info/controls.tsx': { 'entry.label': 'engine' },
   'src/ui/windows/browser/menus.ts': { 'u.label': 'engine', 'c.label': 'columns', 'spec.label': 'commands', 'm.label': 'menus' },
   'src/ui/windows/browser/print.ts': { 'c.label': 'columns' },
   'src/ui/windows/browser/session.ts': { 'm.message': 'engine' },
   'src/ui/windows/browser/toolbar-config.ts': { 'special.label': 'toolbar', 'command(id).label': 'commands' },
   'src/ui/windows/info/AclTab.tsx': { 'r.entry.displayName': 'engine', 'g.label': 'engine', 'template.placeholder': 'engine' },
   'src/ui/windows/info/CdnTab.tsx': { 'd.status': 'engine' },
-  'src/ui/windows/info/StorageTab.tsx': { 'c.label': 'engine', 'o.label': 'engine', 'u.label': 'engine' },
+  'src/ui/windows/info/StorageTab.tsx': { 'c.label': 'engine', 'o.label': 'engine', 'u.label': 'engine', 'region.label': 'engine' },
   'src/ui/windows/preferences/choices.ts': { name: 'regions' },
   'src/ui/windows/preferences/index.tsx': { 'page.label': 'pages', 'p.label': 'pages' },
   'src/ui/windows/preferences/pages/OAuth.tsx': { steps: 'registrations' },
@@ -205,7 +208,7 @@ function lines(text) {
 }
 
 /** Sentences and phrases, as opposed to names (`South Carolina`), commands and lists of codes. */
-const isSentence = text => isReadable(text) && /^\S+ .*(?<![\p{L}\d_.-])\p{Ll}{2,}/u.test(text) && !/^[A-Z]{3,} |^LC_|\w+[a-z][A-Z]\w+ \w+[a-z][A-Z]| = |^Content-|^\{0\} (and \(|for \{1\})|errorlevel/.test(text)
+const isSentence = text => isReadable(text) && /^\S+ .*(?<![\p{L}\d_.-])\p{Ll}{2,}/u.test(text) && !/^[A-Z]{3,} |^LC_|\w+[a-z][A-Z]\w+ \w+[a-z][A-Z]| = |^Content-|^\{0\} (and \(|for \{1\})|errorlevel|-LiteralPath/.test(text)
 /** Log entries, internal errors and names of protocols are not translated. */
 function isInternal(parents, m) {
   return parents.some((p, i) => p.type === 'ImportDeclaration' || (p.type === 'NewExpression' && /^(Type|Range)?Error$|^RegExp$/.test(nameOf(p.callee)))
@@ -292,6 +295,11 @@ export function extract(files = globSync('src/{ui,shared,main,core,engine,protoc
         if (!engine) return
         if ((node.type === 'Literal' && typeof node.value === 'string') || node.type === 'TemplateLiteral') {
           for (const f of resolve(node, m).texts) for (const text of lines(f.text)) if (isSentence(text) && !isInternal(parents, m)) add({ ...f, text }, 'engine')
+        }
+        if (node.type === 'BinaryExpression' && node.operator === '+' && !isInternal(parents, m)) {
+          // t() sees the joined text and finds neither part. A line break between sentences solves it, see lines().
+          const [left, right] = [node.left, node.right].map(x => /^(Literal|TemplateLiteral)$/.test(bare(x).type) ? resolve(x, m).texts[0]?.text ?? '' : undefined)
+          if ((isSentence(left ?? '') && !left.endsWith('\n') && !right?.startsWith('\n')) || (isSentence(right?.trim() ?? '') && !right.startsWith('\n') && !left?.endsWith('\n'))) problems.push({ kind: 'joined', at: place({ node, m }), text: m.src.slice(node.start, node.end) })
         }
         if (node.type === 'NewExpression' && nameOf(node.callee) === 'BackendError' && node.arguments[1]) take(node.arguments[1], parents, 'engine')
         if (node.type === 'Property' && ENGINE_MEMBERS.has(nameOf(node.key)) && parents.at(-1)?.type === 'ObjectExpression') take(node.value, parents, 'engine')
@@ -415,8 +423,32 @@ export function assignMnemonics(tag, catalogue, scopes) {
     for (const key of open) if (!chosen.has(key)) { const x = options.get(key)[0]; if (x && !owner.has(x.c.toLowerCase())) { owner.set(x.c.toLowerCase(), key); chosen.set(key, x) } }
     for (const key of open) if (!chosen.has(key) && !place(key, new Set()) && options.get(key)[0]) chosen.set(key, options.get(key)[0])
   }
+  repair(options, chosen, [...scopes.values()])
+  // Real menus count more than windows, whose labels are not all visible together.
+  repair(options, chosen, [...scopes].filter(([name]) => name.startsWith('menu')).map(([, labels]) => labels))
   for (const [key, { at }] of chosen) { const label = withoutMnemonic(catalogue[key]); result[key] = label.slice(0, at) + '&' + label.slice(at) }
   return result
+}
+
+/** A label can belong to several menus. Where its letter collides in one of them, it or the other label moves to a letter that is free everywhere. */
+function repair(options, chosen, groups) {
+  const letter = key => chosen.get(key)?.c.toLowerCase()
+  const clashes = (key, wanted) => groups.filter(g => g.includes(key)).flatMap(g => g.filter(other => other !== key && letter(other) === wanted))
+  const move = key => {
+    const x = options.get(key).find(o => !clashes(key, o.c.toLowerCase()).length)
+    if (x) chosen.set(key, x)
+    return Boolean(x)
+  }
+  for (const key of chosen.keys()) {
+    if (!clashes(key, letter(key)).length || move(key)) continue
+    // Each letter of the label is taken; one of the owners may have an alternative.
+    for (const x of options.get(key)) {
+      const owners = clashes(key, x.c.toLowerCase()), before = new Map(chosen)
+      chosen.set(key, x)
+      if (owners.every(o => !clashes(o, letter(o)).length || move(o))) break
+      for (const [k, v] of before) chosen.set(k, v)
+    }
+  }
 }
 
 /** Pairs of labels in one menu or dialog with the same letter although the source texts have different ones. */
@@ -501,7 +533,7 @@ function main([command, tag, file]) {
     writeFileSync(fileOf(tag), JSON.stringify(merge(tag, file ? JSON.parse(readFileSync(file, 'utf8')) : {}, texts, scopes, old()), null, 1) + '\n')
     return report([tag], texts, scopes)
   }
-  const EXPLAIN = { unknown: 'unknown source of a text', built: 'text is put together at run time', unwrapped: 'text without t()', config: 'scripts/i18n.mjs is out of date', letter: 'letter used twice' }
+  const EXPLAIN = { unknown: 'unknown source of a text', built: 'text is put together at run time', unwrapped: 'text without t()', config: 'scripts/i18n.mjs is out of date', letter: 'letter used twice', joined: 'texts joined with +, use a line break between sentences or one text' }
   for (const p of problems) console.log(`${p.at}: ${EXPLAIN[p.kind]}: ${p.text}`)
   if (problems.length) process.exitCode = 1
   report(command ? process.argv.slice(2) : locales(), texts, scopes, !command)

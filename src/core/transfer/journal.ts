@@ -1,5 +1,5 @@
 import { hash } from 'node:crypto'
-import { appendFile, readFile, rm } from 'node:fs/promises'
+import { appendFile, readFile, rm, truncate } from 'node:fs/promises'
 import type { Logger } from '../contracts/index.ts'
 import { isMissing } from './errors.ts'
 
@@ -65,6 +65,8 @@ export class Journal {
     try {
       const data = await readFile(this.#path)
       for (let i = 0; i + RECORD <= data.length; i += RECORD) this.#known.addDigest(data.subarray(i, i + RECORD))
+      // The end of the program may have cut the last entry off, which would shift all that follow.
+      if (data.length % RECORD) await truncate(this.#path, data.length - data.length % RECORD)
     } catch (e) { if (!isMissing(e)) this.#log.warn('Cannot read the transfer journal', { path: this.#path, error: String(e) }) }
   }
 
@@ -77,13 +79,22 @@ export class Journal {
     else this.#timer ??= setTimeout(() => void this.flush(), 500)
   }
 
+  /** Like `add`, but resolves when a crash can no longer lose the entry. */
+  async begin(key: string): Promise<void> {
+    if (this.has(key)) return
+    this.add(key)
+    // Workers that begin at the same time share one write.
+    await Promise.resolve()
+    await this.flush()
+  }
+
   flush(): Promise<void> {
     clearTimeout(this.#timer)
     this.#timer = undefined
     if (!this.#buffer.length) return this.#writing
     const data = Buffer.concat(this.#buffer)
     this.#buffer = []
-    return this.#writing = this.#writing.then(() => appendFile(this.#path, data))
+    return this.#writing = this.#writing.then(() => appendFile(this.#path, data, { flush: true }))
       .catch(e => this.#log.warn('Cannot write the transfer journal', { path: this.#path, error: String(e) }))
   }
 }

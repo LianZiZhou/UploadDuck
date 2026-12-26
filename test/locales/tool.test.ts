@@ -39,6 +39,11 @@ describe('mnemonics', () => {
     const result = assignMnemonics('de', { '&Open': 'ab', '&Save': 'a', 'E&xit': 'ac' }, scopes)
     expect(Object.values(result).map(mnemonic).sort()).toEqual(['a', 'b', 'c'])
   })
+  it('fit every menu that a label belongs to', () => {
+    const both = new Map([['first', ['&Open', '&Save', '&Print']], ['second', ['&Open', 'E&xit']]])
+    const result = assignMnemonics('de', { '&Open': 'abc', '&Save': 'b', '&Print': 'c', 'E&xit': 'ad' }, both)
+    expect([result['&Open'], result['&Save'], result['&Print'], result['E&xit']].map(x => mnemonic(x!))).toEqual(['a', 'b', 'c', 'd'])
+  })
   it('use the classic form in East Asian languages', () => {
     expect(assignMnemonics('zh-CN', { '&Open...': '打开...', '&Name:': '名称:', 'E&xit': '退出(&Q)' }, scopes)).toEqual({ '&Open...': '打开(&O)...', '&Name:': '名称(&N):', 'E&xit': '退出(&X)' })
   })

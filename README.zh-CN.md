@@ -4,7 +4,7 @@
 
 一款适用于 Windows、macOS 和 Linux 的文件传输客户端，外观如同 20 世纪 90 年代的程序。它可以连接 FTP、SFTP、WebDAV 和 SMB 服务器，Amazon S3、Google Cloud Storage、Azure 等云存储，以及 Google Drive、OneDrive、Dropbox、Box 等服务。
 
-> **早期版本。** 目前还没有正式发布的版本。云服务是用替代服务器测试的，没有使用真实帐户；[协议](docs/zh-CN/protocols.md)一页说明了每个协议测试了什么、如何测试。重要文件请保留副本。
+> **早期版本。** 目前还没有正式发布的版本。云服务是用替代服务器测试的，没有使用真实帐户；[协议](docs/zh-CN/protocols.md)一页说明了每个协议测试了什么、如何测试。重要文件请保留副本。**[已知限制](docs/zh-CN/known-limits.md)列出了可能造成数据丢失的情况、缺少的功能和从未试过的内容，请先阅读。**
 
 ## 功能
 
@@ -25,6 +25,7 @@
 | [第一次连接](docs/zh-CN/getting-started.md) | 连接、书签、传输、保险库 |
 | [使用自己的 OAuth 客户端](docs/zh-CN/oauth.md) | Google Drive、OneDrive、Dropbox、Box 等需要在浏览器中登录的服务所必需 |
 | [协议](docs/zh-CN/protocols.md) | 每个协议的功能及测试方式 |
+| [已知限制](docs/zh-CN/known-limits.md) | 可能造成数据丢失的情况、缺少的功能、从未试过的内容 |
 | [命令行](docs/zh-CN/cli.md) | `uduck` 的命令和选项 |
 | [从源代码构建](docs/zh-CN/building.md) | 构建、测试、发布 |
 | [架构](docs/zh-CN/architecture.md) | 面向贡献者 |

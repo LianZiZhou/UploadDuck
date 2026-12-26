@@ -73,7 +73,7 @@ export async function relocate(place: Place, how: 'move' | 'copy', items: Crossi
   const { existing, same } = await findExisting(place, items)
   for (const { target: { path } } of existing) {
     const vault = vaults.service.list().find(v => v.directory.path === path || isDescendant(v.directory.path, path))
-    if (vault) throw new BackendError('conflict', `The vault ${basename(vault.directory.path)} cannot be replaced. Delete it first`, { path: vault.directory.path })
+    if (vault) throw new BackendError('conflict', `The vault ${basename(vault.directory.path)} exists already and is not replaced, because its files would be lost`, { path: vault.directory.path })
   }
   const done: RemoteItem[] = []
   for (const item of items) {

@@ -6,7 +6,7 @@
 
 1. Choose **File > Open Connection** (`Ctrl+O`, on a Mac `Cmd+O`).
 2. Select the protocol in the list at the top. Your provider can tell you which one it uses.
-3. Enter the server name, the user name and the password. You can also paste a complete address such as `sftp://user@example.net/folder/` into the field **Server**; the other fields are then filled in.
+3. Enter the server name, the user name and the password. You can also paste a complete address such as `sftp://user@example.net/folder/` into the field **Server**; the other fields are then filled in. A server name with a space or one of the characters `/ ? # @ % \` is refused, because such an address could lead to another server than it seems to.
 4. **More Options** contains the private key, the client certificate, the initial path, the character set and other settings, depending on the protocol.
 5. Choose **Connect**.
 
@@ -16,7 +16,8 @@
 
 - **SFTP:** the first time, UploadDuck shows the fingerprint of the server's key. Compare it with the one from your provider before you accept it. Accepted keys are stored in `~/.ssh/known_hosts`, together with those of OpenSSH. If the key of a known server has changed, you get a warning: ask the administrator, because somebody may be intercepting the connection.
 - **Encrypted connections with a certificate** (FTP-SSL, HTTPS): you are asked when the certificate is not valid. Accept it only if you know why, for example on a test server of your own.
-- **FTP without encryption** sends the password in the clear. UploadDuck warns you before it does. Use SFTP or FTP-SSL if the server offers them.
+- **FTP without encryption** sends the password in the clear. If the server also offers FTP-SSL, UploadDuck suggests to switch to it. If you decline, it asks a second time before it sends the password; **Disconnect** ends the connection without sending it. Use SFTP or FTP-SSL whenever the server offers them.
+- **Your AWS login at other servers:** a bookmark can use the access keys of the AWS command line, IAM Identity Center or the AWS console. If its server does not belong to Amazon, UploadDuck asks before it uses them there. Agree only if you know who operates the server.
 
 ### Cloud services
 
@@ -34,7 +35,7 @@ A provider that is not in the list may have a connection profile. **Edit > Prefe
 
 ## Transferring files
 
-- **Download:** drag files out of the window, or choose **File > Download**.
+- **Download:** choose **File > Download**, or hold down `Alt` and drag the files to another program or to the desktop. They are downloaded first; if UploadDuck tells you that they are ready, drag them again.
 - **Upload:** drag files into the window, or choose **File > Upload**.
 - **Synchronize:** select a folder and choose **File > Synchronize**. A preview shows what will be transferred before anything happens.
 - **Edit:** **File > Edit** opens a file in an editor and uploads it after every save.
@@ -51,4 +52,5 @@ UploadDuck detects vaults when you open their folder and asks for the passphrase
 
 1. **View > Toggle Log Drawer** (`Ctrl+L`) shows what UploadDuck and the server say to each other. Passwords and tokens are left out.
 2. **Help > Show Log File** opens the log of the application.
-3. Check the page of your protocol in [Protocols](protocols.md): it says what is supported and how far it has been tested.
+3. Check the section on your protocol in [Protocols](protocols.md): it says what is supported and how far it has been tested.
+4. [Known limits](known-limits.md) lists what does not work, and what to do about files with strange names after a lost connection.

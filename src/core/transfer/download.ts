@@ -10,14 +10,18 @@ import { BackendError, toBackendError } from '../errors.ts'
 import { createHasher } from '../util/checksum.ts'
 import { refOf } from '../util/paths.ts'
 import { hashFile, sameHash } from './checksum.ts'
+import { sameVersion } from './compare.ts'
+import { resolveConflict } from './conflicts.ts'
 import { localError } from './errors.ts'
-import { JsonFile, renameLocal } from './files.ts'
+import { JsonFile, renameLocal, statLocal } from './files.ts'
 import type { Unit } from './model.ts'
-import { factsOf, parentId } from './model.ts'
+import { factsOf, parentId, targetPath } from './model.ts'
+import { PARTIAL } from './names.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt } from './run.ts'
-import { closed } from './streams.ts'
+import { Samples } from './samples.ts'
+import { closed, localSource } from './streams.ts'
 
 const BLOCK = 512 * 1024
 const LARGEST_SEGMENT = 64 * 1024 * 1024
@@ -35,7 +39,7 @@ interface PartialState {
 export function partialPath(target: string): string {
   const name = basename(target)
   const short = Buffer.byteLength(name) <= 230 ? name : name.slice(0, 60) + '-' + createHash('sha256').update(name).digest('hex').slice(0, 16)
-  return join(dirname(target), short + '.duckpart')
+  return join(dirname(target), short + PARTIAL)
 }
 
 /** Collects small chunks and writes one block while the next one arrives. */
@@ -107,18 +111,42 @@ async function receive(run: Run, stream: Readable, writer: BlockWriter, file: Fi
   }
 }
 
-/** Downloads one file, continuing with the data of an interrupted attempt where possible. */
-export async function download(run: Run, unit: Unit, file: FileProgress): Promise<void> {
-  const target = unit.local!, partial = partialPath(target)
+/** Downloads one file, continuing with the data of an interrupted attempt where possible. False when the existing file stays after all. */
+export async function download(run: Run, unit: Unit, file: FileProgress): Promise<boolean> {
+  const target = unit.local!, partial = partialPath(target), { permissions } = run.down
   // The folder of a selected file may not exist yet, for example the download folder.
   if (parentId(unit.id) === undefined) await mkdir(dirname(target), { recursive: true }).catch(e => { throw localError(e, dirname(target)) })
-  if (unit.decision === 'append' && await askWhole(run, unit)) unit.decision = 'replace'
-  // The existing file is the beginning of this one, written by another program. It stays until the new one is complete.
+  if (unit.decision === 'append' && !await isBeginning(run, unit)) unit.decision = 'replace'
+  // It stays until the new file is complete.
   const append = unit.decision === 'append' && await copyBeginning(run, unit, target, partial)
+  const mode = permissions.file ?? (permissions.preserve ? unit.source.mode : undefined)
+  await obtain(run, unit, file, partial, { append, ...(mode !== undefined && { mode: (mode & 0o666) | 0o600 }) })
+  // Somebody may have stored another file there in the meantime.
+  while (!await isUndisturbed(unit)) {
+    if (run.request.kind === 'sync') throw new BackendError('conflict', 'The file has changed since it was compared', { path: target })
+    unit.existing = undefined
+    delete unit.decision
+    if (!await resolveConflict(run, unit)) { await dropPartial(partial); return false }
+    if (unit.decision) unit.decision = 'replace'
+    run.pending.set(unit.id, targetPath(unit))
+  }
+  await finish(run, unit, partial, mode)
+  return true
+}
+
+/** Whether the target is as it was when it was decided what to do with it. */
+export async function isUndisturbed({ local, existing }: Unit): Promise<boolean> {
+  const now = await statLocal(local!)
+  return existing ? !!now && now.folder === existing.folder && now.size === existing.size && now.modified === existing.modified : !now
+}
+
+/** Fetches a file until the data is complete and right. */
+export async function obtain(run: Run, unit: Unit, file: FileProgress, partial: string, o: { append?: boolean; mode?: number }): Promise<void> {
   for (let first = true; ; first = false) {
-    const fetched = await fetch(run, unit, file, partial, first && append)
+    // One stream is the best way to read a file that changes all the time.
+    const fetched = await fetch(run, unit, file, partial, { ...o, append: first && !!o.append, single: !first })
     const problem = fetched.replaced ? 'replaced' : await examine(run, unit, partial, fetched.hash)
-    if (!problem) break
+    if (!problem) return
     await dropPartial(partial)
     // Another attempt helps when the file is a new one, or when data of an earlier attempt may have been the reason.
     if (!first || (problem === 'damaged' && !fetched.resumed)) {
@@ -126,16 +154,20 @@ export async function download(run: Run, unit: Unit, file: FileProgress): Promis
     }
     file.reset()
     // It was another file after all.
-    if (problem === 'damaged') unit.decision = 'replace'
+    if (problem === 'damaged' && unit.decision) unit.decision = 'replace'
   }
-  await finish(run, unit, partial)
 }
-
 /** Encrypted files that only a complete read can check are never resumed or divided. */
 export async function readsWhole(run: Run, session: Session, unit: Unit): Promise<boolean> {
   return unit.whole ??= await session.features.ranges?.(refOf(unit.remote), { signal: run.signal }) === false
 }
 const askWhole = (run: Run, unit: Unit) => attempt(run, () => run.source.use(run.signal, session => readsWhole(run, session, unit)))
+
+/** Whether the existing file, which another program has written, is the beginning of this one. */
+function isBeginning(run: Run, unit: Unit): Promise<boolean> {
+  const { size = 0 } = unit.existing ?? {}, samples = new Samples(refOf(unit.remote), localSource(unit.local!, size), run.signal)
+  return attempt(run, () => run.source.use(run.signal, async session => !await readsWhole(run, session, unit) && await samples.beginning(session, size) === size))
+}
 
 /** False when an interrupted download has more of the file already. */
 async function copyBeginning(run: Run, unit: Unit, target: string, partial: string): Promise<boolean> {
@@ -186,10 +218,9 @@ async function verify(run: Run, unit: Unit, path: string, hash: string | undefin
 }
 
 /** Attributes are set before the file gets its final name, so that others never see it half-finished. */
-async function finish(run: Run, unit: Unit, partial: string): Promise<void> {
-  const target = unit.local!, { permissions, timestamps } = run.down
+async function finish(run: Run, unit: Unit, partial: string, mode: number | undefined): Promise<void> {
+  const target = unit.local!, { timestamps } = run.down
   await run.marks.apply(partial, target, unit.remote.path, parentId(unit.id) === undefined)
-  const mode = permissions.file ?? (permissions.preserve ? unit.source.mode : undefined)
   try {
     if (mode !== undefined && process.platform !== 'win32') await chmod(partial, mode & 0o777)
     if (unit.source.modified !== undefined && (timestamps || run.request.kind === 'sync')) await utimes(partial, new Date(), new Date(unit.source.modified))
@@ -203,8 +234,14 @@ async function finish(run: Run, unit: Unit, partial: string): Promise<void> {
 
 interface Fetched { /** Checksum calculated on the way. */ hash?: string; /** Contains data of an earlier attempt. */ resumed: boolean; /** Another file has taken its place meanwhile. */ replaced?: boolean }
 
-/** Fetches the contents of `unit.remote` into the file `partial`. */
-export async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, append: boolean): Promise<Fetched> {
+/** The data has to be on the disk before a name or a state file vouches for it: after a power failure it could be missing. */
+async function flush(handle: FileHandle, path: string): Promise<void> {
+  // Some network drives do not offer it.
+  await handle.sync().catch(e => { if (!['EINVAL', 'ENOTSUP', 'ENOSYS', 'EPERM'].includes(String((e as NodeJS.ErrnoException).code))) throw localError(e, path) })
+}
+
+/** Fetches the contents of `unit.remote` into the file `partial`. `single` uses one stream only. */
+async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, { append, single, mode }: { append: boolean; single: boolean; mode?: number }): Promise<Fetched> {
   const { size } = unit.source
   let keep = size !== undefined && size >= RESUMABLE
   const state = new JsonFile<PartialState>(partial + '.json', run.deps.log)
@@ -213,15 +250,30 @@ export async function fetch(run: Run, unit: Unit, file: FileProgress, partial: s
   const saved = have && !append ? await state.read() : undefined
   let start = append ? have : saved?.identity === identity ? have : 0
   if (size !== undefined && start > size) start = 0
-  let segments = run.options.getBoolean('queue.download.segments', true) && run.workers.size > 1 && size !== undefined && size >= run.options.getNumber('queue.download.segments.threshold', 10_485_760)
+  let segments = !single && run.options.getBoolean('queue.download.segments', true) && run.workers.size > 1 && size !== undefined && size >= run.options.getNumber('queue.download.segments.threshold', 10_485_760)
   if (!append && (have || segments) && await askWhole(run, unit)) { keep = segments = false; have = start = 0 }
+  let plan = start && !append && size !== undefined ? savedSegments(saved, size, start) : undefined
+  if (start && !append) {
+    const samples = new Samples(refOf(unit.remote), localSource(partial, have), run.signal)
+    // Neither size nor date prove that the data on the disk belongs to this file.
+    start = await attempt(run, () => run.source.use(run.signal, async session => {
+      if (saved?.done) return plan && await sameSegments(session, plan, samples) ? start : 0
+      return samples.beginning(session, start)
+    }))
+    if (!start) plan = undefined
+  }
   let handle: FileHandle | undefined
   try {
-    handle = await open(partial, start ? 'r+' : 'w+').catch(e => { throw localError(e, partial) })
-    if (size !== undefined && keep && (segments || (start && saved?.done))) {
-      const plan = start && saved?.done && saved.segment ? { segment: saved.segment, done: saved.done } : divide(run, size, start)
+    handle = await open(partial, start ? 'r+' : 'w+', mode).catch(e => { throw localError(e, partial) })
+    const data = handle
+    if (size !== undefined && keep && (segments || plan)) {
+      const parts = plan ?? divide(run, size, start)
       try {
-        await fetchSegments(run, unit, file, partial, handle, size, plan, () => state.save(() => ({ identity, ...plan })))
+        await fetchSegments(run, unit, file, partial, data, size, parts, async () => {
+          const { segment } = parts, done = [...parts.done]
+          await flush(data, partial)
+          await state.save(() => ({ identity, segment, done }))
+        })
         // Segments of two versions would make a file that never existed.
         return { resumed: start > 0, replaced: await attempt(run, () => run.source.use(run.signal, session => changed(run, session, unit))) }
       } catch (e) {
@@ -233,7 +285,9 @@ export async function fetch(run: Run, unit: Unit, file: FileProgress, partial: s
       }
     }
     if (keep) await state.save(() => ({ identity }))
-    return await fetchStream(run, unit, file, partial, handle, start)
+    const fetched = await fetchStream(run, unit, file, partial, handle, start)
+    await flush(handle, partial)
+    return fetched
   } catch (e) {
     await handle?.close().catch(() => undefined)
     handle = undefined
@@ -265,11 +319,12 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
     }
     const writer = new BlockWriter(handle, path, offset, bytes => { stored += bytes })
     await receive(run, stream, writer, file, { signal: run.signal, ...(hasher && { hash: (data: Uint8Array) => hasher!.update(data) }) })
-    if (size === undefined || stored === size) return
+    if (stored === size) return
     // The connection ended early, or the size of the file has changed since it was listed.
     const now = await session.features.stat(refOf(unit.remote), { signal: run.signal })
+    if (size === undefined && now.attributes.size === undefined) return
     if (now.attributes.size !== stored) {
-      if (stored < size) throw new BackendError('connection-lost', 'The connection was closed before the file was complete', { path: unit.remote.path })
+      if (stored < (size ?? now.attributes.size ?? 0)) throw new BackendError('connection-lost', 'The connection was closed before the file was complete', { path: unit.remote.path })
       // Too much data after an offset: the server has ignored it and sent the whole file.
       if (offset) { await restart(); return read(session) }
       // Otherwise the file is still growing, and this is its beginning.
@@ -283,29 +338,39 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
       await read(session)
     })
   }, { position: () => unit.source.size === undefined || unit.whole ? 0 : stored })
+  // A file that is rewritten while it is read arrives as a mixture; one that has only grown does not.
+  if (stored >= RESUMABLE && await attempt(run, () => run.source.use(run.signal, session => changed(run, session, unit, stored)))) return { resumed: false, replaced: true }
   return { resumed: start > 0, ...(hasher && unit.source.checksum && { hash: hasher.digest() }) }
 }
 
-/** Looks the file up again before data is appended after a failure. */
-async function changed(run: Run, session: Session, unit: Unit): Promise<boolean> {
+/** Looks whether the file is still the same, except that it may have grown beyond `length`. */
+async function changed(run: Run, session: Session, unit: Unit, length = Infinity): Promise<boolean> {
   const now = factsOf(await session.features.stat(refOf(unit.remote), { signal: run.signal }))
-  const { size, modified, etag } = unit.source
-  // Listings of S3 show the date of the upload, the file itself its original date.
-  const same = now.etag !== undefined && etag !== undefined ? now.etag === etag : now.modified === undefined || modified === undefined || Math.abs(now.modified - modified) < 60_000
-  if (now.size === size && same) return false
+  if (sameVersion(now, unit.source) || (now.size !== undefined && now.size > length)) return false
   unit.source = now
   return true
 }
-
 interface Segments { segment: number; done: number[] }
 
-/** Whether the second segment begins like the first one, which it does when a server ignores where reading should start. */
-async function repeats(handle: FileHandle, segment: number, path: string): Promise<boolean> {
-  const [a, b] = [Buffer.alloc(65_536), Buffer.alloc(65_536, 1)]
-  try { await handle.read(a, 0, a.length, 0); await handle.read(b, 0, b.length, segment) } catch (e) { throw localError(e, path) }
-  return a.equals(b)
+/** Progress of an interrupted run, unless the state does not fit the file. What is not on the disk is fetched again. */
+function savedSegments(saved: PartialState | undefined, size: number, have: number): Segments | undefined {
+  const { segment = 0, done } = saved ?? {}
+  if (!Array.isArray(done) || !Number.isInteger(segment) || segment < 1 || done.length !== Math.ceil(size / segment) || !done.every(Number.isInteger)) return undefined
+  return { segment, done: done.map((bytes, i) => Math.max(0, Math.min(bytes, segment, size - i * segment, have - i * segment))) }
 }
 
+async function sameSegments(session: Session, { segment, done }: Segments, samples: Samples): Promise<boolean> {
+  const begun = [...done.keys()].filter(i => done[i])
+  for (const i of new Set([...begun.slice(0, 1), ...begun.slice(-1)])) if (!await samples.sameEnd(session, i * segment, i * segment + done[i]!)) return false
+  return begun.length > 0
+}
+
+/** Whether the second segment begins like the first one, which it does when a server ignores where reading should start. */
+async function repeats(handle: FileHandle, segment: number, size: number, path: string): Promise<boolean> {
+  const length = Math.min(65_536, size - segment), [a, b] = [Buffer.alloc(length), Buffer.alloc(length, 1)]
+  try { await handle.read(a, 0, length, 0); await handle.read(b, 0, length, segment) } catch (e) { throw localError(e, path) }
+  return a.equals(b)
+}
 function divide(run: Run, size: number, start: number): Segments {
   const smallest = Math.max(1024 * 1024, run.options.getNumber('queue.download.segments.size', 5_242_880))
   const segment = Math.max(smallest, Math.min(LARGEST_SEGMENT, Math.ceil(size / 1000)))
@@ -330,5 +395,5 @@ async function fetchSegments(run: Run, unit: Unit, file: FileProgress, path: str
       if (done[i]! < length(i)) throw new BackendError('connection-lost', 'The connection was closed before the file was complete', { path: unit.remote.path })
     }), { signal, position: () => done[i]! }))
   } finally { await save() }
-  if (size >= segment + 65_536 && await repeats(handle, segment, path)) throw new BackendError('unsupported', 'The server does not read from the middle of files', { path: unit.remote.path })
+  if (size > segment && await repeats(handle, segment, size, path)) throw new BackendError('unsupported', 'The server does not read from the middle of files', { path: unit.remote.path })
 }

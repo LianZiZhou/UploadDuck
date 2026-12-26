@@ -1,39 +1,40 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
 import { basename as localBasename, dirname as localDirname } from 'node:path'
-import { Readable } from 'node:stream'
 import mime from 'mime'
-import type { Checksum, ChecksumAlgorithm, MultipartFeature, PathRef, ResumeRecord, Session, UploadSource, UploadedPart, WriteOptions, WriteResult } from '../contracts/index.ts'
+import type { Checksum, ChecksumAlgorithm, MultipartFeature, PathRef, RemoteItem, ResumeRecord, Session, UploadSource, UploadedPart, WriteOptions, WriteResult } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { createHasher } from '../util/checksum.ts'
 import { basename, dirname, joinPath, refOf } from '../util/paths.ts'
 import { hashFile, sameHash } from './checksum.ts'
-import { isMissing, localError } from './errors.ts'
-import { JsonFile, statLocal } from './files.ts'
+import { isMissing } from './errors.ts'
+import { JsonFile } from './files.ts'
 import type { Facts, Unit } from './model.ts'
-import { sibling } from './model.ts'
-import { temporaryName } from './names.ts'
+import { factsOf, sibling } from './model.ts'
+import { PARTIAL, temporaryName } from './names.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt, sourceKey, uploadRecordPath } from './run.ts'
+import { Samples } from './samples.ts'
 import { defaultAttributes } from './settings.ts'
 import { meter } from './streams.ts'
-
-const CHUNK = 256 * 1024
 
 /** Where the data comes from, and the session that stores it. */
 export interface Origin {
   use<T>(signal: AbortSignal, fn: (session: Session, source: UploadSource) => Promise<T>): Promise<T>
   /** The data as a local file. */
   local?: string
+  /** The present state of the file that is read when it is another version than `unit.source`. */
+  changed?(): Promise<Facts | undefined>
 }
 
 /** Persisted state of an unfinished upload. */
-interface UploadState extends Partial<ResumeRecord> {
+export interface UploadState extends Partial<ResumeRecord> {
   /** The file that was read, see `sourceKey`. */
   source: string
   size: number
   modified?: number
+  target: string
   /** Remote path that receives the data; differs from the target for temporary names. */
   path: string
   partSize?: number
@@ -42,22 +43,6 @@ interface UploadState extends Partial<ResumeRecord> {
   /** The previous version was moved away. */
   archived?: boolean
   savedAt: number
-}
-
-export function localSource(path: string, size: number): UploadSource {
-  async function* read(offset: number, length: number) {
-    const file = await open(path, 'r').catch(e => { throw localError(e, path) })
-    try {
-      for (let position = offset, left = length; left > 0;) {
-        const buffer = Buffer.allocUnsafe(Math.min(CHUNK, left))
-        const { bytesRead } = await file.read(buffer, 0, buffer.length, position)
-        if (!bytesRead) throw new BackendError('local-io', 'The file became shorter while it was uploaded', { path })
-        position += bytesRead; left -= bytesRead
-        yield buffer.subarray(0, bytesRead)
-      }
-    } catch (e) { throw localError(e, path) } finally { await file.close() }
-  }
-  return { size, open: (offset, length) => Readable.from(read(offset, length), { objectMode: false, highWaterMark: CHUNK }) }
 }
 
 /** State of storing one file that survives repeated attempts. */
@@ -70,50 +55,103 @@ interface Job {
   size: number | undefined
   record: JsonFile<UploadState>
   saved: UploadState | undefined
+  /** What is replaced. */
+  before: Facts | null
   /** Receives the data: the target itself or a temporary name. */
   written: PathRef | undefined
+  /** Something may be stored under this name. */
+  begun: boolean
+  /** All data came from the file as it was opened once. */
+  atOnce: boolean
   /** The previous version was moved away. */
   archived: boolean
+  /** The server stores files, but does not let the user rename them. */
+  refused: boolean
   /** Checksum calculated while sending. */
   hash: Checksum | undefined
+  /** What was compared with the stored part of the file. */
+  samples: Samples | undefined
 }
 
 /** Uploads one file: in parts when the server offers that, otherwise as one stream that is continued after failures. */
 export async function store(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<void> {
-  for (let again = false; ; again = true) {
-    try { return await storeVersion(run, unit, file, origin) } catch (e) {
-      const now = unit.way === 'up' && !run.signal.aborted ? await statLocal(unit.local!) : undefined
-      if (!now || (now.size === unit.source.size && now.modified === unit.source.modified)) throw e
-      if (again || now.folder) throw new BackendError('local-io', 'The file has changed during the upload', { path: unit.local!, cause: e })
+  for (let last = false; ;) {
+    const job = await prepare(run, unit, file, origin)
+    try { return await storeVersion(job, last) } catch (e) {
+      if (run.signal.aborted) throw e
+      file.reset()
+      if (job.refused) {
+        unit.direct = true
+        // The others need not try when this is a matter of permissions.
+        if (['access-denied', 'unsupported'].includes(toBackendError(e).code)) run.direct = true
+        continue
+      }
+      const now = await origin.changed?.().catch(() => undefined)
+      if (!now) throw e
+      if (last || now.folder) throw changedError(unit, e)
+      last = true
       unit.source = now
       // What the first round has stored belongs to the old version.
       if (unit.decision === 'append') unit.decision = 'replace'
-      file.reset()
     }
   }
 }
 
-async function storeVersion(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<void> {
+function changedError({ way, local, remote }: Unit, cause?: unknown): BackendError {
+  return way === 'up' ? new BackendError('local-io', 'The file has changed during the upload', { path: local!, cause })
+    : new BackendError('checksum-mismatch', 'The file was changed on the server while it was downloaded', { path: remote.path, cause })
+}
+
+/** A state that another version of the program has written is none. */
+export async function readState(record: JsonFile<UploadState>): Promise<UploadState | undefined> {
+  const state = await record.read()
+  return state && [state.source, state.target, state.path].every(v => typeof v === 'string') && (state.parts === undefined || Array.isArray(state.parts)) ? state : undefined
+}
+
+async function prepare(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<Job> {
   const target = unit.target ?? unit.remote, { size, modified } = unit.source
   const record = new JsonFile<UploadState>(uploadRecordPath(run, target.path), run.deps.log)
-  const found = unit.decision === 'append' || (size !== undefined && size >= RESUMABLE) ? await record.read() : undefined
+  const found = unit.decision === 'append' || (size !== undefined && size >= RESUMABLE) ? await readState(record) : undefined
   const own = found?.source === sourceKey(run, unit)
   const valid = found && own && !run.fresh && found.size === size && found.modified === modified
   // The file on the server is known to be the beginning of another version.
   if (found && !valid && unit.decision === 'append') unit.decision = 'replace'
-  const job: Job = { run, unit, file, origin, target, size, record, saved: valid ? found : undefined, written: undefined, archived: !!valid && (!found.before || !!found.archived), hash: undefined }
-  if (found?.upload && own && !valid) await abandon(job, found.upload)
-  try {
-    const stored = await writeStream(job) ?? await writeParts(job)
-    await complete(job, stored)
-  } catch (e) {
-    // Small files are sent again as a whole, but a later transfer has to know that the one on the server is incomplete.
-    if (job.written && size !== undefined && size < RESUMABLE) await remember(job, {})
-    throw e
+  const job: Job = {
+    run, unit, file, origin, target, size, record, saved: valid ? found : undefined, before: unit.existing ?? null, written: undefined, begun: false, atOnce: false,
+    archived: !!valid && (!found.before || !!found.archived), refused: false, hash: undefined, samples: undefined,
   }
-  if (found || size === undefined || size >= RESUMABLE || run.uploads.has(localBasename(record.path))) await forget(job)
+  if (found) run.uploads.add(localBasename(record.path))
+  if (found?.upload && own && !valid) await abandon(job, found.upload)
+  return job
 }
 
+async function storeVersion(job: Job, last: boolean): Promise<void> {
+  const { run, target, size, record } = job
+  try {
+    const stored = await writeStream(job) ?? await writeParts(job)
+    try {
+      await verify(job, stored, last)
+      await complete(job, stored)
+    } catch (e) {
+      // Wrong data must not be continued, but everything is there when only the connection is missing.
+      if (!run.signal.aborted && !toBackendError(e).retriable) await forget(job)
+      throw e
+    }
+  } catch (e) {
+    if (job.written && job.written !== target) { if (job.begun && !run.uploads.has(localBasename(record.path))) await dropTemporary(job) }
+    // Small files are sent again as a whole, but a later transfer has to know that the one on the server is incomplete.
+    else if (job.begun && size !== undefined && size < RESUMABLE) await remember(job, {})
+    throw e
+  }
+  if (size === undefined || size >= RESUMABLE || run.uploads.has(localBasename(record.path))) await forget(job)
+}
+
+/** Also after the transfer was stopped, but not for long. */
+async function dropTemporary({ run, written }: Job): Promise<void> {
+  const signal = AbortSignal.timeout(2000)
+  await run.target.use(signal, async s => s.features.delete?.run([written!], { signal }))
+    .catch(e => { run.deps.log.info('Cannot delete a temporary file', { path: written!.path, error: String(e) }) })
+}
 /** Upload states can contain signed addresses, so they do not stay longer than needed. */
 async function forget({ run, record }: Job): Promise<void> {
   await record.remove()
@@ -139,25 +177,34 @@ async function remember(job: Job, change: Partial<UploadState>): Promise<void> {
   }
   const { existing, source: { modified } } = job.unit
   const before = existing ? { size: existing.size, modified: existing.modified } : null
-  job.saved = { source: sourceKey(job.run, job.unit), size: job.size!, ...(modified !== undefined && { modified }), path: job.written!.path, before, ...job.saved, ...(job.archived && { archived: true }), ...change, savedAt: Date.now() }
+  job.saved = { source: sourceKey(job.run, job.unit), size: job.size!, ...(modified !== undefined && { modified }), target: job.target.path, path: job.written!.path, before, ...job.saved, ...(job.archived && { archived: true }), ...change, savedAt: Date.now() }
   await job.record.save(() => job.saved!)
+}
+
+/** The same for every attempt, so that the next one replaces what an interrupted one has left. */
+export function stableId(run: Run, unit: Unit): string {
+  return createHash('sha256').update(JSON.stringify([run.id, unit.id, (unit.target ?? unit.remote).path])).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5')
 }
 
 /** Chooses the name to write to. */
 function destination(job: Job, session: Session, append: boolean): PathRef {
   if (job.written) return job.written
-  const { run, target } = job, { move } = session.features
-  if (append || run.bulk || !run.options.getBoolean('queue.upload.file.temporary', false)) return job.written = target
-  const format = run.options.getString('queue.upload.file.temporary.format', '{0}-{1}')
-  const temporary = sibling(target, job.saved?.path ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, randomUUID())), 'file')
+  const { run, unit, target } = job, { move } = session.features
+  const chosen = run.options.getBoolean('queue.upload.file.temporary', false)
+  // An incomplete file on the server is newer than the complete one here, so that the next synchronisation would download it.
+  const needed = run.request.kind === 'sync' && !run.direct && !unit.direct && run.deps.resumeSupported(session.host.protocol)
+  const begun = job.saved && job.saved.path !== target.path ? job.saved.path : undefined
+  if (append || run.bulk || !(chosen || needed || begun)) return job.written = target
+  const format = chosen ? run.options.getString('queue.upload.file.temporary.format', '{0}-{1}') : '{0}-{1}' + PARTIAL
+  const temporary = sibling(target, begun ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, stableId(run, unit))), 'file')
   return job.written = temporary.path !== target.path && move?.supported(temporary, target) ? temporary : target
 }
-
 /** Keeps the previous version of a file that is about to be replaced. */
 async function archive(job: Job, session: Session): Promise<void> {
   const { run, target, unit } = job
   if (!unit.existing || job.archived || !run.deps.versioning.enabled(session, target)) return
-  await run.deps.versioning.save(session, target, run.signal)
+  // There is nothing to keep when the file has disappeared, for example because an earlier attempt has moved it.
+  try { await run.deps.versioning.save(session, target, run.signal) } catch (e) { if (!isMissing(e)) throw e }
   unit.existing = null
   job.archived = true
 }
@@ -200,27 +247,33 @@ async function hashLocal({ run, origin }: Job, algorithm: ChecksumAlgorithm): Pr
   try { return await hashFile(origin.local!, algorithm, run.signal) } finally { run.message('Uploading {0}') }
 }
 
-async function sizeOf(session: Session, file: PathRef, signal: AbortSignal): Promise<number | undefined> {
-  try { return (await session.features.stat(file, { signal })).attributes.size } catch (e) { if (isMissing(e)) return undefined; throw e }
+async function look(session: Session, file: PathRef, signal: AbortSignal): Promise<RemoteItem | undefined> {
+  try { return await session.features.stat(file, { signal }) } catch (e) { if (isMissing(e)) return undefined; throw e }
 }
 
-/** How much of the file an interrupted attempt has stored. */
-async function storedBytes(job: Job, session: Session, written: PathRef): Promise<number> {
-  const { run, unit, target, saved } = job
-  let now
-  try { now = (await session.features.stat(written, { signal: run.signal })).attributes } catch (e) { if (isMissing(e)) return 0; throw e }
+/** The stored file after an answer was lost, or undefined when what is there may still be the previous one. */
+async function storedFile(job: Job, session: Session, file: PathRef): Promise<WriteResult | undefined> {
+  const { before, archived, target, size, run } = job, now = await look(session, file, run.signal)
+  if (!now || now.attributes.size !== size) return undefined
+  const replaced = file === target && !archived ? before : null, facts = factsOf(now)
+  if (replaced && replaced.size === size && (replaced.etag !== undefined && facts.etag !== undefined ? replaced.etag === facts.etag : replaced.modified === undefined || replaced.modified === facts.modified)) return undefined
+  return { ref: refOf(now), attributes: now.attributes }
+}
+
+/** How much of the file an interrupted attempt or another program has stored. */
+async function storedBytes(job: Job, session: Session, source: UploadSource, written: PathRef): Promise<number> {
+  const { run, unit, target, saved, size } = job, now = (await look(session, written, run.signal))?.attributes
   const before = saved ? saved.before : unit.existing
+  if (!now?.size || now.size > size!) return 0
   // The attempt may have failed before it touched the previous version, which must not become the beginning of the new one.
   if (written === target && before && !job.archived && unit.decision !== 'append' && now.size === before.size && (now.modified === undefined || now.modified === before.modified)) return 0
-  return now.size ?? 0
+  job.samples ??= new Samples(written, source, run.signal)
+  return job.samples.beginning(session, now.size)
 }
-
 // ---- one stream
 
-interface Stored { result: WriteResult; /** Written to the final name. */ final: boolean }
-
 /** Undefined when the file has to be uploaded in parts. */
-async function writeStream(job: Job): Promise<Stored | undefined> {
+async function writeStream(job: Job): Promise<WriteResult | undefined> {
   const { run, unit, file, origin, target, size } = job
   const append = unit.decision === 'append' && !job.saved
   let result: WriteResult | undefined
@@ -235,7 +288,7 @@ async function writeStream(job: Job): Promise<Stored | undefined> {
     const written = destination(job, session, append && resumable)
     let demanded: number | undefined
     while (!result) {
-      let start = demanded ?? (resumable && !refused && (append || n || job.saved) ? await storedBytes(job, session, written) : 0)
+      let start = demanded ?? (resumable && !refused && (append || n || job.saved) ? await storedBytes(job, session, source, written) : 0)
       if (start > (size ?? 0)) start = 0
       durable = Math.max(durable, start)
       file.reset(start)
@@ -252,8 +305,10 @@ async function writeStream(job: Job): Promise<Stored | undefined> {
       try {
         await data.ready()
         if (!start && written === target) await archive(job, session)
+        job.begun = true
         const exists = start > 0 || (written === target && !!unit.existing && !job.archived)
         result = await features.write(written, data.stream, { ...options, exists, ...(start && { append: true, offset: start, size: size! - start }) })
+        job.atOnce = !start
         if (hasher) job.hash = { algorithm, hash: hasher.digest() }
       } catch (e) {
         const next = continuation(toBackendError(e), start)
@@ -262,7 +317,7 @@ async function writeStream(job: Job): Promise<Stored | undefined> {
         refused ||= next === 0
       } finally { data.close() }
     }
-    return { result: await publish(job, session, result, n), final: true }
+    return result
   }), { position: () => durable })
 }
 
@@ -274,24 +329,9 @@ function continuation(e: BackendError, start: number): number | undefined {
   return e.code === 'unsupported' || e.code === 'invalid-argument' ? 0 : undefined
 }
 
-/** Gives a file with a temporary name its final one. */
-async function publish(job: Job, session: Session, result: WriteResult, n: number): Promise<WriteResult> {
-  const { run, target, written, size } = job
-  if (written === target) return result
-  await archive(job, session)
-  try {
-    const item = await session.features.move!.run(result.ref, target, { overwrite: true, signal: run.signal })
-    return { ref: refOf(item), attributes: { ...result.attributes, ...item.attributes } }
-  } catch (e) {
-    // The answer to an earlier attempt may have been lost although the server had renamed the file.
-    if (!n || !isMissing(e) || await sizeOf(session, target, run.signal) !== size) throw e
-    return { ref: target, attributes: result.attributes }
-  }
-}
-
 // ---- parts
 
-async function writeParts(job: Job): Promise<Stored> {
+async function writeParts(job: Job): Promise<WriteResult> {
   for (let again = false; ; again = true) {
     try { return await uploadParts(job) } catch (e) {
       // The server has dropped the unfinished upload.
@@ -301,7 +341,7 @@ async function writeParts(job: Job): Promise<Stored> {
   }
 }
 
-async function uploadParts(job: Job): Promise<Stored> {
+async function uploadParts(job: Job): Promise<WriteResult> {
   const { run, file, origin } = job, size = job.size!
   const plan = await attempt(run, () => origin.use(run.signal, async session => {
     const feature = session.features.multipart
@@ -327,17 +367,17 @@ async function uploadParts(job: Job): Promise<Stored> {
     void remember(job, { parts: [...done.values()] })
   }), { signal }), parallel)
   const parts = [...done.values()].sort((a, b) => a.number - b.number)
-  const result = await attempt(run, n => origin.use(run.signal, async session => {
+  return attempt(run, n => origin.use(run.signal, async session => {
     if (job.written === job.target) await archive(job, session)
+    job.begun = true
     try { return await session.features.multipart!.complete(upload, parts, { signal: run.signal }) } catch (e) {
       // The answer to an earlier attempt may have been lost although the file is complete.
       if (!n || !isMissing(e)) throw e
-      const item = await session.features.stat(job.written!, { signal: run.signal }).catch(() => undefined)
-      if (item?.attributes.size !== size) throw e
-      return { ref: refOf(item), attributes: item.attributes }
+      const found = await storedFile(job, session, job.written!)
+      if (!found) throw e
+      return found
     }
   }))
-  return { result, final: job.written === job.target }
 }
 
 interface Parts { upload: ResumeRecord['upload']; parts: UploadedPart[]; partSize: number }
@@ -390,11 +430,21 @@ async function createParts(job: Job, session: Session, feature: MultipartFeature
 
 // ---- afterwards
 
-async function complete(job: Job, stored: Stored): Promise<void> {
-  const { run, unit, size, origin, target } = job
-  const { ref, attributes } = await attempt(run, n => origin.use(run.signal, async session => {
-    const result = stored.final ? stored.result : await publish(job, session, stored.result, n)
-    const { permissions, timestamps, acl } = session.features, mode = wantedMode(job), { modified } = unit.source
+/** Rejects unless the stored data is the file. A temporary name has not replaced anything yet. */
+async function verify(job: Job, { ref, attributes }: WriteResult, last: boolean): Promise<void> {
+  const { run, unit, size, origin } = job
+  if (size !== undefined && attributes.size !== undefined && attributes.size !== size) throw new BackendError('interoperability', `The server stored ${attributes.size} of ${size} bytes`, { path: ref.path })
+  const now = await origin.changed?.()
+  // The beginning of a file that keeps growing is all there is to get.
+  if (now && !(last && job.atOnce && size !== undefined && (now.size ?? 0) > size)) throw changedError(unit)
+  if (run.up.checksum && attributes.checksum && !await matches(job, attributes.checksum)) throw new BackendError('checksum-mismatch', 'The checksum of the uploaded file does not match the checksum on the server', { path: ref.path })
+}
+
+/** Attributes are set before the file gets its final name, so that others never see it half-finished. */
+async function complete(job: Job, stored: WriteResult): Promise<void> {
+  const { run, unit, origin, target } = job
+  await attempt(run, n => origin.use(run.signal, async session => {
+    const { permissions, timestamps } = session.features, mode = wantedMode(job), { modified } = unit.source
     const quietly = async (what: string, action: Promise<void> | undefined) => {
       try { await action } catch (e) {
         const error = toBackendError(e)
@@ -402,36 +452,43 @@ async function complete(job: Job, stored: Stored): Promise<void> {
         run.deps.log.info(`Cannot set the ${what} of an uploaded file`, { path: target.path, error: error.message })
       }
     }
-    if (mode !== undefined && result.attributes.mode !== mode) await quietly('permissions', permissions?.set(result.ref, mode, { signal: run.signal }))
-    const canned = !permissions && acl && !defaultAttributes(run.options, session.descriptor.id, session.features).acl ? cannedAcl(run.up.permissions.file) : undefined
-    if (canned) await quietly('access control list', acl!.set(result.ref, { entries: [], canned }, { signal: run.signal }))
-    if (modified !== undefined && (run.up.timestamps || run.request.kind === 'sync') && !(Math.abs((result.attributes.modified ?? 0) - modified) < 1000)) {
-      await quietly('modification date', timestamps?.set(result.ref, { modified }, { signal: run.signal }))
+    if (mode !== undefined && stored.attributes.mode !== mode) await quietly('permissions', permissions?.set(stored.ref, mode, { signal: run.signal }))
+    if (modified !== undefined && (run.up.timestamps || run.request.kind === 'sync') && !(Math.abs((stored.attributes.modified ?? 0) - modified) < 1000)) {
+      await quietly('modification date', timestamps?.set(stored.ref, { modified }, { signal: run.signal }))
     }
-    return result
+    if (job.written !== target) await publish(job, session, stored.ref, n)
   }))
-  if (size !== undefined && attributes.size !== undefined && attributes.size !== size) {
-    await forget(job)
-    throw new BackendError('interoperability', `The server stored ${attributes.size} of ${size} bytes`, { path: ref.path })
-  }
-  if (run.up.checksum && attributes.checksum && !await matches(job, attributes.checksum)) {
-    await forget(job)
-    throw new BackendError('checksum-mismatch', 'The checksum of the uploaded file does not match the checksum on the server', { path: ref.path })
-  }
 }
 
-/**
- * Servers with access control lists instead of modes: what everybody may do. Only for permissions that the user has chosen in
- * the preferences; taking over the mode of a local file would publish most of them.
- */
-function cannedAcl(mode: number | undefined): string | undefined {
-  return mode === undefined ? undefined : (mode & 0o006) === 0o006 ? 'public-read-write' : mode & 0o004 ? 'public-read' : 'private'
+/** Gives a file with a temporary name its final one. */
+async function publish(job: Job, session: Session, from: PathRef, n: number): Promise<void> {
+  const { run, target } = job
+  // The answer to an earlier attempt may have been lost although the server had renamed the file.
+  if (n && !await look(session, from, run.signal)) {
+    if (await storedFile(job, session, target)) return
+    throw new BackendError('not-found', 'The uploaded file has disappeared before it could be renamed', { path: from.path })
+  }
+  await archive(job, session)
+  try { await session.features.move!.run(from, target, { overwrite: true, signal: run.signal }) } catch (e) {
+    job.refused = !run.options.getBoolean('queue.upload.file.temporary', false) && !run.signal.aborted && !toBackendError(e).retriable
+    throw e
+  }
 }
-
 async function matches(job: Job, reported: Checksum): Promise<boolean> {
   const { hash, unit, origin } = job
   for (const known of [hash, unit.way === 'copy' ? unit.source.checksum : undefined]) if (known?.algorithm === reported.algorithm) return sameHash(known, reported)
   return !origin.local || sameHash(await hashLocal(job, reported.algorithm), reported)
+}
+
+/** Whether the existing target is what an interrupted upload of this very file has left there. */
+export async function isUnfinished(run: Run, unit: Unit, origin: Origin): Promise<boolean> {
+  const target = unit.target ?? unit.remote, { size, modified } = unit.source, stored = unit.existing?.size
+  if (size === undefined || stored === undefined || stored >= size) return false
+  const state = await readState(new JsonFile<UploadState>(uploadRecordPath(run, target.path), run.deps.log))
+  if (state?.path !== target.path || state.source !== sourceKey(run, unit) || state.size !== size || state.modified !== modified) return false
+  // Somebody may have replaced the file since.
+  let samples: Samples | undefined
+  return !stored || await attempt(run, () => origin.use(run.signal, (session, source) => (samples ??= new Samples(target, source, run.signal)).beginning(session, stored))) > 0
 }
 
 /** Short stable name for the temporary copy of a file. */

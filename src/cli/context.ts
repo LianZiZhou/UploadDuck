@@ -14,7 +14,9 @@ import { createAppPaths, createPreferences } from '../core/preferences/index.ts'
 import { createProfileRegistry, parseProfile } from '../core/profiles/index.ts'
 import { createSessionFactory } from '../core/session/factory.ts'
 import type { SessionServices } from '../core/session/factory.ts'
+import { toBackendError } from '../core/errors.ts'
 import { createCustomVersioning } from '../core/versioning/index.ts'
+import { Storing, within } from '../engine/storing.ts'
 import { UsageError } from './arguments.ts'
 import type { Options } from './arguments.ts'
 import { createPlatform } from './platform.ts'
@@ -80,12 +82,13 @@ export async function createContext(options: Options, { env, signal, terminal, s
   const profiles = createProfileRegistry({ paths, preferences, bookmarks: collection, log, ...(options.profile !== undefined && { files: [options.profile] }) })
   await profiles.load()
   const platform = createPlatform({ interactive: terminal.interactive, env })
-  const credentials = createCredentialStore({ paths, preferences, platform, log, ...(secrets && { backend: secrets }) })
+  const storing = new Storing(log)
+  const credentials = storing.watch(createCredentialStore({ paths, preferences, platform, log, ...(secrets && { backend: secrets }) }), ['save', 'delete', 'saveTokens', 'setSecret'])
   const prompts = createPrompts({
     terminal, assumeYes: options.assumeyes, onRedirect: url => sessions.handleCallback(url),
     syncDefault: () => defaultDirection(preferences),
   })
-  const sessions: SessionServices = createSessionFactory({ registry: profiles, preferences, credentials, prompts, platform, paths, log, environment: env })
+  const sessions: SessionServices = createSessionFactory({ registry: profiles, preferences, credentials, prompts, platform, paths, log, environment: env, store: work => storing.run(work) })
   const servers: Server[] = []
   const transcript: TranscriptListener = options.verbose ? (kind, line) => terminal.message(`${{ request: '>', response: '<', info: '*' }[kind]} ${redactText(line)}`) : () => undefined
 
@@ -127,6 +130,9 @@ export async function createContext(options: Options, { env, signal, terminal, s
 
     async close() {
       await Promise.all(servers.map(s => s.close()))
+      // After Ctrl+C, a host key or password that the user has just accepted may still be on its way to the disk.
+      const saved = await storing.finish(3000) && await within(1000, preferences.flush().catch((e: unknown) => log.error('The preferences could not be saved', { reason: toBackendError(e).message })))
+      if (!saved) terminal.message('Not everything could be saved: a server or password that was just accepted may be asked for again.')
       await file.close()
     },
   }

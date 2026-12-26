@@ -40,7 +40,10 @@ type Method = typeof METHODS[number]
 const PROMPT_ATTEMPTS = 3
 /** No server combines so many methods. */
 const MAX_STEPS = 10
-/** Servers whose keyboard-interactive method has refused a password. The next one is sent with the password method. */
+/**
+ * Accounts whose password works with the password method, although keyboard-interactive has refused it. A refusal alone proves
+ * nothing: the password may be wrong, and accounts with a second factor are refused by the password method.
+ */
 const passwordFirst = new Set<string>()
 
 /** Connects and logs in, asking the user for whatever is missing or was rejected. */
@@ -55,6 +58,8 @@ export async function login(options: LoginOptions): Promise<Transport> {
   let prompt = !credentials.username
   let stored = true
   let again = false
+  /** Password that keyboard-interactive has refused. Who enters it once more is sure that it is right. */
+  let refused: string | undefined
   for (;;) {
     if (prompt) {
       const answer = await untilAborted(context.login.prompt(account, descriptor, {
@@ -67,7 +72,7 @@ export async function login(options: LoginOptions): Promise<Transport> {
     prompt = true
     if (!credentials.username) { reason = 'Enter a user name.'; continue }
     const transport = await options.open()
-    const authentication = new Authentication(options, transport, credentials)
+    const authentication = new Authentication(options, transport, credentials, refused)
     const onAbort = () => void transport.close()
     signal?.addEventListener('abort', onAbort, { once: true })
     try {
@@ -82,6 +87,7 @@ export async function login(options: LoginOptions): Promise<Transport> {
       // Servers give up while the user is still looking for the answer. It is known now.
       if (error.code === 'connection-lost' && authentication.asked && !again) { again = true; prompt = false; continue }
       if (error.code !== 'login-failure') throw error
+      refused = authentication.refusedInteractively
       if (stored && authentication.passwordRefused) await context.login.rejected?.(account, descriptor)
       reason = error.message
     } finally {
@@ -105,27 +111,33 @@ class Authentication {
   readonly #notes: string[] = []
   readonly #identities: AsyncGenerator<Identity>
   readonly #explicitKey: boolean
-  readonly #server: string
+  readonly #account: string
+  /** Refused by keyboard-interactive in the attempt before this one. */
+  readonly #refusedBefore: string | undefined
   #offered: string[] = []
   #attempts = 0
   /** The user has a Kerberos ticket. */
   #ticket = false
   /** Methods that have sent the known password. */
   readonly #sent = new Set<Method>()
-  /** The server has refused the known password. Sending it again would only bring the account closer to being locked. */
+  /** Sending the password with another method would only bring the account closer to being locked. */
   #refused = false
+  /** The server has refused the password itself, and not a code that was asked for together with it. */
+  passwordRefused = false
+  /** The password, when it was keyboard-interactive that has refused it. */
+  refusedInteractively: string | undefined
   #sha1Allowed: boolean | undefined
   /** The user was asked something during the login. */
   asked = false
-  get passwordRefused(): boolean { return this.#refused }
 
-  constructor(options: LoginOptions, transport: Transport, credentials: Credentials) {
+  constructor(options: LoginOptions, transport: Transport, credentials: Credentials, refusedBefore: string | undefined) {
     this.#o = options
     this.#transport = transport
     this.#credentials = credentials
     this.#user = credentials.username!
     this.#explicitKey = !!credentials.identityFile
-    this.#server = `${options.server.hostname}:${options.server.port}`
+    this.#account = JSON.stringify([options.server, credentials.username])
+    this.#refusedBefore = refusedBefore
     this.#identities = this.#listIdentities()
   }
 
@@ -169,8 +181,9 @@ class Authentication {
    * for a password and a code in one go, where the password method would only cause a failed attempt.
    */
   #order(): Method[] {
-    const known = this.#credentials.password !== undefined
-    const passwords: Method[] = known && !passwordFirst.has(this.#server) ? ['keyboard-interactive', 'password'] : ['password', 'keyboard-interactive']
+    const { password } = this.#credentials
+    const known = password !== undefined
+    const passwords: Method[] = known && password !== this.#refusedBefore && !passwordFirst.has(this.#account) ? ['keyboard-interactive', 'password'] : ['password', 'keyboard-interactive']
     const usual: Method[] = !known ? ['publickey', 'gssapi-with-mic', ...passwords]
       : [...this.#explicitKey ? ['publickey', ...passwords] as const : [...passwords, 'publickey'] as const, 'gssapi-with-mic']
     const preferred = (this.#o.config.preferredAuthentications ?? []).filter((m): m is Method => (METHODS as readonly string[]).includes(m))
@@ -182,11 +195,6 @@ class Authentication {
     const supported = this.#offered.some(m => (METHODS as readonly string[]).includes(m) && (m !== 'gssapi-with-mic' || this.#ticket))
     const message = supported ? `The login of ${this.#user} was rejected.` : `The server only accepts the login methods ${printable(this.#offered.join(', ')) || '(none)'}, which are not supported.`
     return new BackendError(supported ? 'login-failure' : 'unsupported', [message, ...this.#notes].join('\n'))
-  }
-  #refuse(method: Method): void {
-    this.#refused = true
-    if (method === 'password') passwordFirst.delete(this.#server)
-    else passwordFirst.add(this.#server)
   }
 
   // ---- gssapi-with-mic
@@ -227,7 +235,10 @@ class Authentication {
       reply = await auth.password(this.#user, password, answer.password)
       if (reply.kind === 'success' || (reply.kind === 'failure' && reply.partial)) this.#remember({ password: answer.password }, answer)
     }
-    if (reply.kind === 'failure' && !reply.partial) this.#refuse('password')
+    if (reply.kind === 'failure' && !reply.partial) {
+      this.passwordRefused = true
+      passwordFirst.delete(this.#account)
+    } else if (password === this.#refusedBefore) passwordFirst.add(this.#account)
     return reply
   }
 
@@ -245,18 +256,18 @@ class Authentication {
   }
 
   // ---- keyboard-interactive
-  /** Undefined when the server asks for the password that it has just refused: the login prompt lets the user correct the name as well. */
-  async #interactive(): Promise<AuthReply | undefined> {
+  /** Gets the known password even if the password method has refused it, as that method cannot ask for a second factor. */
+  async #interactive(): Promise<AuthReply> {
     const { auth } = this.#transport
     const { transcript } = this.#o.context
     const credentials = this.#credentials
-    const automatic = !this.#refused && !this.#sent.has('keyboard-interactive')
+    const automatic = !this.#sent.has('keyboard-interactive')
     for (let round = 1; ; round++) {
       let known = automatic ? credentials.password : undefined
       let sent = false
       let typed: 'password' | 'code' | undefined
       /** The server has a password already, so that the next question means something else. */
-      let given = this.#sent.has('password')
+      let given = this.#sent.has('password') && !this.passwordRefused
       transcript('info', 'Trying keyboard-interactive')
       let reply = await auth.interactive(this.#user)
       while (reply.kind === 'prompts') {
@@ -267,7 +278,6 @@ class Authentication {
         for (const { prompt, echo } of reply.prompts) {
           const question = questionOf(prompt, echo)
           const wanted = question === 'password' || question === 'secret'
-          if (wanted && this.#refused) return undefined
           if (known !== undefined && (question === 'password' || (wanted && !given))) {
             answers.push(known)
             known = undefined
@@ -293,7 +303,8 @@ class Authentication {
       }
       if (reply.kind !== 'failure' || reply.partial) return reply
       if (!typed || round === PROMPT_ATTEMPTS || !reply.methods.includes('keyboard-interactive')) {
-        if (sent || typed === 'password') this.#refuse('keyboard-interactive')
+        this.#refused = sent || typed === 'password'
+        if (this.#refused && typed !== 'code') { this.passwordRefused = true; this.refusedInteractively = credentials.password }
         return reply
       }
       // Mistyped codes are more likely than a wrong password that was saved.

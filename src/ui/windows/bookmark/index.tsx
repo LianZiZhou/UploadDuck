@@ -35,6 +35,8 @@ function Editor({ initial }: { initial: Host }) {
   const stored = useRef(initial)
   const [passwordExists, setPasswordExists] = useState<boolean>()
   const [refused, setRefused] = useState(false)
+  /** Password that waits until the bookmark is saved. */
+  const unsent = useRef('')
   const content = useRef<HTMLDivElement>(null)
   const { host, descriptor } = draft
   const current = useRef(draft)
@@ -45,9 +47,13 @@ function Editor({ initial }: { initial: Host }) {
   async function commitPassword() {
     const value = current.current.password
     if (!value) return
+    unsent.current = value
     current.current.setPassword('')
     // The entry is named after the server and the user, so these have to be saved first.
     await saver.current!.flush()
+    // A newer one, or the closing window, has taken care of it.
+    if (unsent.current !== value) return
+    unsent.current = ''
     try {
       await engine.call('bookmarks.setPassword', initial.uuid, value)
       setRefused(await lookUp() === false)
@@ -84,14 +90,16 @@ function Editor({ initial }: { initial: Host }) {
       if (!changed) closeWindow()
       else if (!sameHost(changed, stored.current)) { stored.current = changed; current.current.replace(changed) }
     }
-    // There is no time to wait for an answer any more.
-    const flush = () => {
-      void saver.current!.flush()
-      if (current.current.password) engine.call('bookmarks.setPassword', initial.uuid, current.current.password).catch(() => {})
+    // There is no time to wait for an answer any more. The engine handles the calls in this order.
+    const leave = () => {
+      saver.current!.leave()
+      const password = current.current.password || unsent.current
+      unsent.current = ''
+      if (password) engine.call('bookmarks.setPassword', initial.uuid, password).catch(() => {})
     }
     const off = engine.on('bookmarks.changed', e => void refresh(e))
-    window.addEventListener('beforeunload', flush)
-    return () => { off(); window.removeEventListener('beforeunload', flush); flush() }
+    window.addEventListener('beforeunload', leave)
+    return () => { off(); window.removeEventListener('beforeunload', leave); leave() }
   }, [])
   // The window is as high as its content, also after unfolding the options. The form is empty until the protocols are known.
   const ready = descriptor !== undefined

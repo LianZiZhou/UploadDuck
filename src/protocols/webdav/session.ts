@@ -832,7 +832,7 @@ export class WebDavSession extends BaseSession {
 
   async #confirm(key: string, title: string, message: string, suppressKey?: string): Promise<boolean> {
     if (agreed.has(key)) return true
-    const ok = await this.context.login.confirm(title, message, { ok: 'Continue', cancel: 'Cancel', ...(suppressKey && { suppressKey }) })
+    const ok = await this.context.login.confirm(title, message, { ok: suppressKey ? 'Continue Unencrypted' : 'Continue', cancel: 'Cancel', ...(suppressKey && { suppressKey }) })
     if (ok) agreed.add(key)
     return ok
   }

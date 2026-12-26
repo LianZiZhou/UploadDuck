@@ -170,6 +170,17 @@ else {
         await expectPrefix('aborted', data)
       })
     })
+    it('can be aborted while the source delivers nothing', async () => {
+      await using({}, async ({ session }) => {
+        for (const size of [10, 10 * MiB]) {
+          const source = Readable.from((async function* () { yield Buffer.from('x'); await new Promise(() => undefined) })())
+          const start = performance.now()
+          await expect(session.features.write!(file('/data/blocked'), source, { size, signal: AbortSignal.timeout(50) })).rejects.toMatchObject({ code: 'canceled' })
+          expect(performance.now() - start).toBeLessThan(500)
+        }
+        await expect.poll(async () => (await server.report()).opens).toBe(0)
+      })
+    })
     it('waits for requests that are still being executed before it cuts the file', async () => {
       const data = randomBytes(20 * MiB)
       await using({ slow_write: 3 * MiB }, async ({ session }) => {
@@ -179,6 +190,8 @@ else {
         await expect(session.features.write!(file('/data/overtaken'), source, { size: data.length, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
         expect(performance.now() - start).toBeLessThan(450)
         await expect.poll(async () => (await server.report()).opens, { timeout: 5000 }).toBe(0)
+        // The slow request must not arrive afterwards.
+        await new Promise(resolve => setTimeout(resolve, 600))
         expect(await expectPrefix('overtaken', data)).toBe(3 * MiB)
       })
     })

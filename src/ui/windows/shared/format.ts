@@ -1,16 +1,16 @@
 /** Text for sizes, speeds, durations, dates, kinds and icons. Unknown values are shown as `--`. */
 import type { PathRef, RemoteItem } from '../../../core/contracts/index.ts'
 import { extname } from '../../../core/util/paths.ts'
-import { language, t, tn } from '../../../shared/i18n.ts'
+import { formatLocale, t, tn } from '../../../shared/i18n.ts'
 
 export const UNKNOWN = '--'
 const UNITS = ['{0} KB', '{0} MB', '{0} GB', '{0} TB', '{0} PB', '{0} EB']
 
 const cache = new Map<string, Intl.NumberFormat | Intl.DateTimeFormat>()
 function cached<F extends Intl.NumberFormat | Intl.DateTimeFormat>(kind: string, create: (locale: string) => F): F {
-  const key = `${language()}/${kind}`
+  const key = `${formatLocale()}/${kind}`
   let format = cache.get(key) as F | undefined
-  if (!format) cache.set(key, format = create(language()))
+  if (!format) cache.set(key, format = create(formatLocale()))
   return format
 }
 

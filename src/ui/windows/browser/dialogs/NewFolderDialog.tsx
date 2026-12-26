@@ -34,7 +34,7 @@ export function NewFolderDialog(p: Props) {
       buttons={[{ label: t('Create'), default: true, disabled: !ready, onClick: create }, cancelButton(p.onClose)]}>
       <div>
         <Field label={t('&Name:')} labelWidth={LABEL}><TextBox width="100%" value={name} autoFocus selectOnFocus onChange={setName} /></Field>
-        {p.regions.length > 0 && <Field label={t('&Region:')} labelWidth={LABEL}><ComboBox width="100%" value={region} items={p.regions.map(r => ({ value: r.id, label: r.label }))} onChange={setRegion} /></Field>}
+        {p.regions.length > 0 && <Field label={t('&Region:')} labelWidth={LABEL}><ComboBox width="100%" value={region} items={p.regions.map(r => ({ value: r.id, label: t(r.label) }))} onChange={setRegion} /></Field>}
         {p.vault && <>
           <Field label={t('&Passphrase:')} labelWidth={LABEL}><TextBox width="100%" password value={passphrase} onChange={setPassphrase} /></Field>
           <Field label={t('S&trength:')} labelWidth={LABEL}><ProgressBar width={140} value={level.value} /><span>{t(level.label)}</span></Field>

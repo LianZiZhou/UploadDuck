@@ -18,6 +18,8 @@ export function setCatalogue(tag: string, messages: Record<string, string>): voi
   }))
 }
 export function language(): string { return current }
+/** Locale for numbers, dates and sorting. Electron has no data for Galician and would use the language of the system. */
+export function formatLocale(): string { return current === 'gl' ? 'es' : current }
 
 const fixed = (key: string): string => key.replace(/\{\d\}/g, '')
 /** Two fixed words, or one that names an activity (`Deleting {0}`). Less would also fit the messages of servers. */
@@ -25,8 +27,12 @@ function isPattern(key: string): boolean {
   return /\{\d\}/.test(key) && !/\|\w+$/.test(key) && ((fixed(key).match(/\p{L}{2,}/gu)?.length ?? 0) > 1 || /^\w+ing \{0\}$/.test(key))
 }
 
+/**
+ * In Hebrew, invisible isolates keep the direction of a value to itself. Text with values is therefore for reading only: build
+ * file names and commands from the text without values.
+ */
 function fill(template: string, args: (string | number)[]): string {
-  return template.replace(/\{(\d+)\}/g, (m, i: string) => { const v = args[Number(i)]; return v === undefined ? m : String(v) })
+  return template.replace(/\{(\d+)\}/g, (m, i: string) => { const v = args[Number(i)]; return v === undefined ? m : current === 'he' ? `\u2068${v}\u2069` : String(v) })
 }
 
 export function t(text: string, ...args: (string | number)[]): string {
@@ -54,5 +60,5 @@ export function t(text: string, ...args: (string | number)[]): string {
 export function tn(count: number, one: string, many: string): string {
   if (count === 1) return t(one)
   const form = `${many}|${new Intl.PluralRules(current).select(count)}`
-  return t(form in catalogue ? form : many, count.toLocaleString(current))
+  return t(form in catalogue ? form : many, count.toLocaleString(formatLocale()))
 }

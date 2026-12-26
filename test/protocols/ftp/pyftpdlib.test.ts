@@ -102,9 +102,14 @@ describe.skipIf(!hasPython)('pyftpdlib', () => {
       expect(requests(yes.context)).toEqual(expect.arrayContaining(['AUTH TLS', 'PROT P']))
       expect(requests(yes.context).indexOf('AUTH TLS')).toBeLessThan(requests(yes.context).indexOf('USER duck'))
       expect(await names(yes.session)).toEqual([])
-      const no = await open('ftp', { port }, { confirm: false })
+      // Declining the offer is not enough to send the password.
+      const no = await open('ftp', { port }, { confirm: message => !message.includes('switch to FTP-SSL') })
+      expect(no.context.confirms).toEqual([expect.stringContaining('switch to FTP-SSL'), expect.stringContaining('sent in plaintext')])
       expect(requests(no.context)).not.toContain('AUTH TLS')
       expect(await names(no.session)).toEqual([])
+      const closed = createSession('ftp', { port }, { confirm: false })
+      await expect(closed.session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+      expect(requests(closed.context)).not.toContainEqual(expect.stringMatching(/^(USER|PASS)/))
     })
     it('refuses untrusted certificates before the login', async () => {
       const { port } = await serve({ tls: 'explicit' })
@@ -154,7 +159,7 @@ describe.skipIf(!hasPython)('pyftpdlib', () => {
     it('tells whether the connection is encrypted', async () => {
       const { port } = await serve({ tls: 'explicit' })
       expect((await open('ftp', { port })).session.encrypted).toBe(true)
-      expect((await open('ftp', { port }, { confirm: false })).session.encrypted).toBe(false)
+      expect((await open('ftp', { port }, { confirm: message => !message.includes('switch to FTP-SSL') })).session.encrypted).toBe(false)
       expect((await open('ftps', { port })).session.encrypted).toBe(true)
       expect((await open('ftps', { port }, { options: { 'ftp.tls.datachannel': 'C' } })).session.encrypted).toBe(false)
     })

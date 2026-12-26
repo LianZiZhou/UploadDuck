@@ -1,9 +1,9 @@
-import { existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { parsePlist } from '../../../src/core/plist/index.ts'
-import { compareTime } from '../../../src/core/transfer/compare.ts'
+import { compareTime, sameVersion } from '../../../src/core/transfer/compare.ts'
 import { DigestSet, Journal } from '../../../src/core/transfer/journal.ts'
 import { originUrl, whereFroms, zoneIdentifier } from '../../../src/core/transfer/marks.ts'
 import { numbered, renamed, sanitizeLocalName, temporaryName } from '../../../src/core/transfer/names.ts'
@@ -11,6 +11,7 @@ import { Progress, SpeedMeter } from '../../../src/core/transfer/progress.ts'
 import { Slots } from '../../../src/core/transfer/slots.ts'
 import { Spool } from '../../../src/core/transfer/spool.ts'
 import { meter } from '../../../src/core/transfer/streams.ts'
+import { Targets } from '../../../src/core/transfer/targets.ts'
 import { Throttle } from '../../../src/core/transfer/throttle.ts'
 import { relativeLink } from '../../../src/core/transfer/walk.ts'
 import { testHost } from '../../support/context.ts'
@@ -96,6 +97,34 @@ describe('journal', () => {
     expect(third.has('k0')).toBe(false)
     expect(existsSync(path)).toBe(false)
   })
+  it('begins entries at once and drops one that a crash has cut off', async () => {
+    const path = temporary('journal-cut'), first = new Journal(path, log)
+    await first.open(false)
+    await Promise.all(['a', 'b', 'c'].map(k => first.begin(k)))
+    expect(readFileSync(path)).toHaveLength(24)
+    appendFileSync(path, Buffer.alloc(3, 1))
+    const second = new Journal(path, log)
+    await second.open(true)
+    await second.begin('d')
+    const third = new Journal(path, log)
+    await third.open(true)
+    expect(['a', 'b', 'c', 'd', 'e'].map(k => third.has(k))).toEqual([true, true, true, true, false])
+  })
+})
+
+it('lets writers of one target wait for each other, but not for others', async () => {
+  const targets = new Targets(), signal = new AbortController().signal, order: string[] = []
+  let release: () => void = () => undefined
+  const first = targets.use('x', signal, async waited => { order.push(`1 ${waited}`); await new Promise<void>(r => { release = r }) })
+  const abort = new AbortController(), stopped = targets.use('x', abort.signal, async () => { order.push('stopped') })
+  const second = targets.use('x', signal, async waited => { order.push(`2 ${waited}`) })
+  await targets.use('y', signal, async waited => { order.push(`y ${waited}`) })
+  abort.abort()
+  await expect(stopped).rejects.toMatchObject({ code: 'canceled' })
+  release()
+  await Promise.all([first, second])
+  await targets.use('x', signal, async waited => { order.push(`3 ${waited}`) })
+  expect(order).toEqual(['1 false', 'y false', '2 true', '3 false'])
 })
 
 describe('throttle', () => {
@@ -169,4 +198,19 @@ it('reads filters and ignores invalid expressions', () => {
   expect(settings({ 'queue.download.skip.regex': '(' }).accept('a', false)).toBe(true)
   expect(settings({ 'queue.download.skip.enable': 'false' }).accept('CVS', true)).toBe(true)
   expect(settings({ 'queue.download.permissions.default': 'true', 'queue.download.permissions.file.default': '640' }).permissions).toEqual({ file: 0o640, folder: 0o755, preserve: false })
+})
+
+it('recognises the same version of a file in a listing and in its attributes', () => {
+  const t = Date.UTC(2024, 0, 1, 10, 20, 30), minute = Date.UTC(2024, 0, 1, 10, 20), file = { folder: false, size: 1, modified: t }
+  const same = (b: object, a: object = {}) => sameVersion({ ...file, ...a }, { ...file, ...b })
+  expect([same({}), same({ size: 2 }), same({ modified: t + 1000 }), same({ modified: t + 5000 }), same({ folder: true })]).toEqual([true, false, true, false, false])
+  // Listings of S3 show another date than the file, but the same ETag.
+  expect([same({ etag: 'a', modified: 0 }, { etag: 'a' }), same({ etag: 'b' }, { etag: 'a' }), same({ etag: 'a' })]).toEqual([true, false, true])
+  // Listings of FTP servers have minutes, and perhaps the time zone of the server.
+  expect([same({ modified: minute }), same({ modified: minute + 2 * 3_600_000 }), same({ modified: minute + 7 * 60_000 }), same({ modified: t + 30 * 86_400_000 })]).toEqual([true, true, false, false])
+})
+
+it('takes a date without seconds for the beginning of its minute', () => {
+  const minute = Date.UTC(2024, 0, 1, 10, 20)
+  expect([compareTime(minute, minute + 59_000), compareTime(minute + 59_000, minute), compareTime(minute, minute - 30_000), compareTime(minute, minute + 61_000)]).toEqual([0, 0, 1, -1])
 })

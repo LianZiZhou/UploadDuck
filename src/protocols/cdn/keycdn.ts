@@ -96,14 +96,14 @@ export class KeyCdn {
   /** Removes files from the cache, or everything where they cannot be addressed: folders are given as `undefined`. */
   async purge(origin: string, paths: string[] | undefined, signal?: AbortSignal): Promise<void> {
     const zone = await this.#zone(origin, signal)
-    if (!zone) throw new BackendError('not-found', 'There is no KeyCDN zone to purge files of.')
+    if (!zone) throw new BackendError('not-found', 'There is no KeyCDN zone from whose cache files can be removed.')
     // Only with this option files are cached under the name of an alias. Otherwise the unknown host name of the zone counts.
     const single = zone.cachekeyhost === 'enabled' && zone.cacheignorequerystring !== 'disabled' && VARIANTS.every(o => !zone[o] || zone[o] === 'disabled')
     const urls = paths && single ? (await this.#aliases(zone, signal)).flatMap(a => paths.map(p => a.name + p)) : []
     if (urls.length && Buffer.byteLength(JSON.stringify({ urls })) <= BODY_LIMIT) {
       return void await this.#call({ method: 'DELETE', url: `/zones/purgeurl/${zone.id}.json`, json: { urls }, ...(signal && { signal }) })
     }
-    if (paths && !await this.#context.login.confirm('Clear cache', `KeyCDN cannot remove single files from the cache of the zone ${zone.name}. Clear the cache of the whole zone?`, { ok: 'Clear' })) throw new BackendError('canceled')
+    if (paths && !await this.#context.login.confirm('Clear cache', `KeyCDN cannot remove single files from the cache of the zone ${zone.name}. Clear the cache of the whole zone?`, { ok: 'Clear Cache' })) throw new BackendError('canceled')
     await this.#call({ url: `/zones/purge/${zone.id}.json`, ...(signal && { signal }) })
   }
 }

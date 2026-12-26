@@ -46,7 +46,7 @@ async function replace(connection: IrodsConnection, source: PathRef, existing: R
   } catch (e) {
     const error = toBackendError(e)
     await rename(connection, aside, path, type).catch(() => {
-      throw new BackendError(error.code, `${error.message} The previous version is now ${aside}`, { path, ...(error.status !== undefined && { status: error.status }), cause: e })
+      throw new BackendError(error.code, `${error.message}\nThe previous version is now ${aside}`, { path, ...(error.status !== undefined && { status: error.status }), cause: e })
     })
     throw e
   }

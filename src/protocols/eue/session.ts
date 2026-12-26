@@ -8,7 +8,7 @@ export class EueSession extends WebDavSession {
   protected override mapError(response: HttpResponse, body: Buffer): BackendError | undefined {
     const error = super.mapError(response, body)
     if (error?.code !== 'login-failure') return error
-    return new BackendError('login-failure', `${error.message} ${this.descriptor.name} requires an application-specific password, which you create in the security settings of your account.`, { status: response.status })
+    return new BackendError('login-failure', `${error.message}\n${this.descriptor.name} requires an application-specific password, which you create in the security settings of your account.`, { status: response.status })
   }
 
   protected override buildFeatures(): SessionFeatures {

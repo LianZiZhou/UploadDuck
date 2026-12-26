@@ -112,8 +112,9 @@ Without a terminal `uduck` never waits for an answer. It ends with an error that
 - **Unknown SFTP servers:** add the key of the server to `~/.ssh/known_hosts` beforehand.
 - **Existing files and synchronization:** choose an action with `--existing`.
 - **FTP, WebDAV and iRODS without encryption:** `uduck` asks before it sends the password. If you accept the risk, set the preference `connection.unsecure.warning` to `false`.
+- **Access keys of the AWS command line at other servers:** if a bookmark or profile uses them and the server does not belong to Amazon, only a person can agree. In scripts, pass the access key yourself with `--username` and `UDUCK_PASSWORD`.
 
-`--assumeyes` answers these questions with yes. It trusts unknown servers and remembers their keys, accepts an invalid certificate unless another one was accepted for this server before, sends passwords without encryption, overwrites files, and saves passwords. Use it only in networks that you trust. It never accepts a changed host key or certificate, and some risky questions are left to a person.
+`--assumeyes` answers these questions with yes, except the last one. It trusts unknown servers and remembers their keys, accepts an invalid certificate unless another one was accepted for this server before, sends passwords without encryption, overwrites files, and saves passwords. Use it only in networks that you trust. It never accepts a changed host key or certificate, and some risky questions are left to a person.
 
 ### Interrupted transfers
 

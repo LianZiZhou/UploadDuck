@@ -3,7 +3,6 @@ import type { Credentials, Host, ListOptions, PathRef, RemoteItem } from '../cor
 import { BackendError, toBackendError } from '../core/errors.ts'
 import type { SerializedError } from '../core/errors.ts'
 import { resolvePath } from '../core/host/index.ts'
-import { Mutex } from '../core/util/async.ts'
 import { basename, dirname, isDescendant, isFolder, isRoot, refOf } from '../core/util/paths.ts'
 import type { BrowserId, BrowserState, Capabilities } from '../shared/api.ts'
 import { capabilitiesOf } from './capabilities.ts'
@@ -158,7 +157,6 @@ export class Browsers {
   readonly #workspace: Workspace
   readonly #open = new Map<BrowserId, Browser>()
   readonly #connections = new Set<Connection>()
-  readonly #bookmarks = new Mutex()
   /** The last request to connect or disconnect a window counts. */
   readonly #requests = new Map<BrowserId, object>()
   /** Set by the transfers, which are created later. */
@@ -217,17 +215,7 @@ export class Browsers {
     const { workdir: _, ...entry } = host
     const lastAccessed = Date.now()
     await this.#context.history.save({ ...entry, lastAccessed })
-    await this.updateBookmark(host.uuid, bookmark => ({ ...bookmark, lastAccessed, ...(host.custom && { custom: { ...bookmark.custom, ...host.custom } }) }))
-  }
-
-  /** Changes the bookmark a connection was opened from, if there is one. */
-  updateBookmark(uuid: string, change: (bookmark: Host) => Host): Promise<void> {
-    const { bookmarks } = this.#context
-    return this.#bookmarks.run(async () => {
-      const bookmark = bookmarks.get(uuid)
-      const next = bookmark && change(bookmark)
-      if (next && JSON.stringify(next) !== JSON.stringify(bookmark)) await bookmarks.save(next)
-    })
+    await this.#context.bookmarks.update(host.uuid, bookmark => ({ ...bookmark, lastAccessed, ...(host.custom && { custom: { ...bookmark.custom, ...host.custom } }) }))
   }
 
   /** Closes the window's connection; editors and transfers may go on using it. */
@@ -330,18 +318,19 @@ export class Browsers {
       // In place: sessions share the object and add further findings to it.
       if (connection.host.uuid === host.uuid) Object.assign(connection.host, !connection.host.username && user, files)
     }
-    await this.updateBookmark(host.uuid, b => ({ ...b, ...(!b.username && user), ...files, ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
+    await this.#context.bookmarks.update(host.uuid, b => ({ ...b, ...(!b.username && user), ...files, ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
   }
 
   /** The user has agreed to encrypt an FTP connection. The saved bookmark keeps that; its password moves along. */
   async #secured(host: Host): Promise<void> {
     const { bookmarks, credentials, profiles } = this.#context
-    const bookmark = bookmarks.get(host.uuid), from = profiles.find('ftp'), to = profiles.find('ftps')
+    const bookmark = await bookmarks.after(b => b.get(host.uuid)), from = profiles.find('ftp'), to = profiles.find('ftps')
     if (bookmark?.protocol !== 'ftp' || bookmark.vendor !== undefined || !from || !to) return
     const { password } = await credentials.load(bookmark, from)
     const next = { ...bookmark, protocol: 'ftps' }
     if (password !== undefined) await credentials.save(next, to, { ...(bookmark.username !== undefined && { username: bookmark.username }), password, save: true })
-    await this.updateBookmark(host.uuid, b => ({ ...b, protocol: 'ftps' }))
+    // The user may have chosen another protocol in the meantime.
+    await bookmarks.update(host.uuid, b => b.protocol === 'ftp' ? { ...b, protocol: 'ftps' } : b)
   }
 
   all(): Browser[] { return [...this.#open.values()].filter(b => b.capabilities) }

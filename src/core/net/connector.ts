@@ -6,6 +6,16 @@ import type { CertificateCallback, Connector, ConnectOptions, TlsOptions } from 
 import { BackendError, toBackendError } from '../errors.ts'
 import { openTunnel } from './tunnel.ts'
 
+/**
+ * Whether a server name can only mean itself. Names come from bookmarks and servers; with `#`, `/` or `@` in it an address
+ * leads to another host than its end suggests, and a proxy would read a line break as a new header.
+ */
+export function isServerName(name: string): boolean {
+  if (name.includes(':')) return net.isIPv6(name.replace(/^\[(.*)\]$/, '$1'))
+  // `normalize` turns full-width characters into those that addresses give a meaning, like browsers do.
+  return !/[\x00-\x20\x7f/?#@%\\[\]<>^|"]/.test(name.normalize('NFKC'))
+}
+
 export interface ProxySettings {
   kind: 'http' | 'https' | 'socks4' | 'socks5'
   host: string
@@ -94,8 +104,7 @@ export function createConnector(config: ConnectorOptions): Connector {
   return {
     async connect(o) {
       const timeout = o.timeout ?? defaultTimeout
-      // Names come from bookmarks and servers; a proxy would read a line break as a new header.
-      if (/[\x00-\x20\x7f/?#@\\]/.test(o.host)) throw new BackendError('invalid-argument', 'The server name is not valid')
+      if (!isServerName(o.host)) throw new BackendError('invalid-argument', 'The server name is not valid')
       const socket = await open(o, timeout)
       if (o.signal?.aborted) { socket.destroy(); throw new BackendError('canceled') }
       socket.setNoDelay(true)

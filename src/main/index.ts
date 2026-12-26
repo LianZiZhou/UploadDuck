@@ -114,6 +114,8 @@ function run(): void {
   const platform = createPlatform({ dist, prefs, log, oauthSchemes, show: transfer => { const recent = windows.list()[0]; if (transfer || !recent) windows.open(transfer ? 'transfers' : 'browser'); else windows.reveal(recent) } })
   const updates = createUpdates(prefs, paths.support, log, run => ending.endWith(run))
 
+  /** Transfers at work. The count of `setProgress` is late, because the engine collects changes for the task bar. */
+  const busy = new Set<string>()
   let reporting: Promise<void> | undefined
   const tell = (state: 'lost' | 'failed', error: SerializedError) => { for (const w of windows.list()) if (w.usesEngine) w.postEngine({ state, error }) }
   const connect = (w: ShellWindow) => {
@@ -123,6 +125,7 @@ function run(): void {
   const engine: EngineProcess = startEngine({
     module: join(dist, 'engine.cjs'), paths, version: app.getVersion(), locale, platform, log,
     onLost(error) {
+      busy.clear()
       void platform.setProgress(undefined, 0)
       tell('lost', error)
       // One message is enough while it is open.
@@ -131,6 +134,7 @@ function run(): void {
     },
     onRestarted() { for (const w of windows.list()) if (w.usesEngine) connect(w) },
     async onFailed(error) {
+      busy.clear()
       void platform.setProgress(undefined, 0)
       tell('failed', error)
       const { response } = await dialog.showMessageBox({
@@ -170,7 +174,9 @@ function run(): void {
   // A question without a window that could show it.
   engine.client.on('prompt', () => { windows.open('transfers') })
   const running = new Set<string>()
+  engine.client.on('transfer.removed', ({ id }) => { busy.delete(id) })
   engine.client.on('transfer.changed', ({ id, state }) => {
+    if (['preparing', 'prompt', 'running'].includes(state)) busy.add(id); else busy.delete(id)
     if (state === 'running') running.add(id)
     else if (['complete', 'failed', 'stopped'].includes(state) && running.delete(id) && prefs.getBoolean('queue.window.open.transfer.stop', false)) windows.open('transfers')
   })
@@ -201,7 +207,7 @@ function run(): void {
   }
   const ending = createEnding({
     quit: () => app.quit(), exit: () => app.exit(), restart,
-    active: () => hidden ? 0 : platform.active,
+    active: () => hidden ? 0 : busy.size,
     async ask() {
       const { response } = await dialog.showMessageBox({
         type: 'question', title: app.getName(), message: t('Transfers are still running.'), detail: t('They are interrupted when you exit now. You can continue them later in the Transfers window.'),

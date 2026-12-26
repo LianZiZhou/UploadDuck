@@ -18,6 +18,7 @@ import type { BookmarkSource, EngineMethods } from '../shared/api.ts'
 import { DEFAULTS } from '../shared/defaults.ts'
 import type { PortLike } from '../shared/rpc.ts'
 import { Activities } from './activities.ts'
+import { inOrder } from './bookmarks.ts'
 import { Browsers } from './browsers.ts'
 import { capabilitiesOf } from './capabilities.ts'
 import { sameServer } from './context.ts'
@@ -29,6 +30,7 @@ import { Hub } from './hub.ts'
 import { infoMethods } from './info.ts'
 import type { ClientKind } from './messages.ts'
 import { PromptBroker } from './prompts.ts'
+import { Storing, within } from './storing.ts'
 import { suggest } from './suggest.ts'
 import { Transfers } from './transfers.ts'
 import { COPY_PREFIX, statItem, walk } from './tree.ts'
@@ -51,7 +53,11 @@ const FLUSH_MS = 7000
 const REACHABLE_MS = 10_000
 
 export async function createEngine(deps: EngineDeps): Promise<Engine> {
-  const { paths, preferences, credentials, bookmarks, history, profiles, platform, log, discovery } = deps
+  const { paths, preferences, platform, log, discovery } = deps
+  const storing = new Storing(log)
+  const credentials = storing.watch(deps.credentials, ['save', 'delete', 'saveTokens', 'setSecret'])
+  const bookmarks = storing.watch(inOrder(deps.bookmarks), ['save', 'remove', 'reorder', 'importFiles', 'update']), history = storing.watch(deps.history, ['save', 'remove'])
+  const profiles = storing.watch(deps.profiles, ['install', 'setEnabled'])
   let stopping: Promise<void> | undefined
 
   const hub = new Hub(deps.windowGrace ?? 3000, (id, kind) => {
@@ -63,7 +69,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
   const activities = new Activities(hub, browser => prompts.cancel(browser, true))
   const versioning = createCustomVersioning(session => preferences.forHost(session.host, session.descriptor))
   const sessions = createSessionFactory({
-    registry: profiles, preferences, credentials, prompts: prompts.for(), platform, paths, log,
+    registry: profiles, preferences, credentials, prompts: prompts.for(), platform, paths, log, store: work => storing.run(work),
     onLogin: (host, login) => { browsers.loggedIn(host, login).catch((e: unknown) => log.warn('Cannot update the bookmark', { reason: toBackendError(e).message })) },
   })
   const editor = createEditorService({
@@ -73,7 +79,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       platform.notify('Unsaved changes', `Changes to ${basename(path.replaceAll('\\', '/'))} were not uploaded. The file is kept in ${path}`)
     },
   })
-  const context: EngineContext = { ...deps, hub, prompts, activities, sessions, versioning, editor }
+  const context: EngineContext = { ...deps, credentials, bookmarks, history, profiles, hub, prompts, activities, sessions, versioning, editor }
   const workspace = new Workspace(paths.sessions, () => preferences.getBoolean('browser.serialize', true), log)
   const browsers = new Browsers(context, workspace)
   const transfers = new Transfers(context, browsers)
@@ -134,7 +140,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
 
   /** Removes the secrets of a deleted bookmark that no other bookmark uses. */
   async function forgetLogin(host: Host): Promise<void> {
-    const others = bookmarks.list()
+    const others = await bookmarks.after(b => b.list())
     const descriptor = profiles.find(host.protocol, host.vendor)
     if (!descriptor || others.some(b => sameServer(b, host))) return
     const { identityFile, clientCertificate, ...server } = host
@@ -229,7 +235,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     'bookmarks.list': async source => source === 'bonjour' ? discovery.list() : collection(source).list(),
     'bookmarks.save': host => bookmarks.save(host),
     'bookmarks.remove': async (source, uuids) => {
-      const removed = source === 'bookmarks' ? bookmarks.list().filter(b => uuids.includes(b.uuid)) : []
+      const removed = source === 'bookmarks' ? await bookmarks.after(b => b.list().filter(h => uuids.includes(h.uuid))) : []
       await collection(source).remove(uuids)
       for (const host of removed) await forgetLogin(host)
     },
@@ -237,7 +243,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     'bookmarks.sort': async by => {
       const key = (h: Host) => by === 'nickname' ? h.nickname || h.hostname : by === 'hostname' ? h.hostname : profiles.find(h.protocol, h.vendor)?.name ?? h.protocol
       const label = (h: Host) => h.nickname || h.hostname
-      const sorted = bookmarks.list().sort((a, b) => key(a).localeCompare(key(b), undefined, { numeric: true }) || label(a).localeCompare(label(b), undefined, { numeric: true }))
+      const sorted = (await bookmarks.after(b => b.list())).sort((a, b) => key(a).localeCompare(key(b), undefined, { numeric: true }) || label(a).localeCompare(label(b), undefined, { numeric: true }))
       await bookmarks.reorder(sorted.map(h => h.uuid))
     },
     'bookmarks.importFiles': files => bookmarks.importFiles(files),
@@ -252,11 +258,11 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       return importFrom(importer, path)
     },
     'bookmarks.hasPassword': async uuid => {
-      const host = bookmarks.get(uuid)
+      const host = await bookmarks.after(b => b.get(uuid))
       return host !== undefined && (await credentials.load(host, descriptorOf(host.protocol, host.vendor))).password !== undefined
     },
     'bookmarks.favicon': async uuid => {
-      const webUrl = preferences.getBoolean('bookmark.favicon.download', true) ? bookmarks.get(uuid)?.webUrl : undefined
+      const webUrl = preferences.getBoolean('bookmark.favicon.download', true) ? await bookmarks.after(b => b.get(uuid)?.webUrl) : undefined
       return webUrl ? favicon(webUrl) : undefined
     },
     'host.suggest': async host => {
@@ -264,7 +270,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       return descriptor ? suggest(host, descriptor, preferences.forHost(host, descriptor)).catch(() => ({})) : {}
     },
     'bookmarks.setPassword': async (uuid, password) => {
-      const host = bookmarks.get(uuid) ?? history.get(uuid)
+      const host = await bookmarks.after(b => b.get(uuid)) ?? history.get(uuid)
       if (!host) throw new BackendError('local-not-found', 'The bookmark does not exist anymore')
       const descriptor = descriptorOf(host.protocol, host.vendor)
       if (password === undefined) await credentials.delete(host, descriptor)
@@ -315,7 +321,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     'prefs.set': (key, value) => preferences.set(key, value),
     'activities.list': async () => activities.list(),
     'activities.cancel': async id => activities.cancel(id),
-    'workspace.save': hosts => workspace.save(hosts),
+    'workspace.save': hosts => storing.run(workspace.save(hosts)),
     'workspace.restore': () => workspace.restore(),
     'prompt.respond': async (id, answer) => prompts.respond(id, answer),
     'prompt.pending': async browser => prompts.pending(browser),
@@ -326,21 +332,18 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
   function shutdown(): Promise<void> {
     stopping ??= (async () => {
       discovery.stop()
-      await workspace.flush()
-      await workspace.close()
-      // Unanswered questions would keep uploads and transfers from ending.
+      const windows = workspace.flush().then(() => workspace.close())
+      // Unanswered questions would keep uploads, transfers and logins from ending.
       prompts.close()
-      const done = new AbortController()
-      await Promise.race([
-        Promise.allSettled([editor.closeAll(), transfers.close()]).then(results => {
-          for (const r of results) if (r.status === 'rejected') log.error('Error while stopping', { reason: toBackendError(r.reason).message })
-        }),
-        sleep(FLUSH_MS, done.signal).catch(() => undefined),
-      ])
-      done.abort()
+      const ended = await within(FLUSH_MS, Promise.allSettled([windows, editor.closeAll(), transfers.close(), preferences.flush()]).then(results => {
+        for (const r of results) if (r.status === 'rejected') log.error('Error while stopping', { reason: toBackendError(r.reason).message })
+      }))
       activities.cancelAll()
-      await Promise.race([browsers.close(), sleep(1000)])
+      await within(1000, browsers.close())
       if (previews) await rm(await previews, { recursive: true, force: true }).catch(() => undefined)
+      // Last of all, because everything above can still store something, and so can windows that were closed in the meantime.
+      const saved = await storing.finish(1000) && await within(500, preferences.flush().catch((e: unknown) => log.error('The preferences could not be saved', { reason: toBackendError(e).message })))
+      if (!ended || !saved) log.error('Not everything was saved before the end')
       bookmarks.close()
       history.close()
       hub.close()

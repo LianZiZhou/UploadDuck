@@ -53,11 +53,13 @@ cryptolib 3.0.0-beta1 has read what we had written. The sessions included upload
 uploads in parts, failing requests, two clients at once, and changed, cut and exchanged files. They need Java and jars that
 are not part of the repository.
 
-Known limits of formats 7 and 8, which no client can overcome: missing chunks at the end of a file are only noticed when
-the cut is not at the border of a chunk, and whole files can be exchanged for one another, because contents are not bound to
-a name. cryptofs 1.9.15 itself does not find links and folders again
-after it has renamed them from one shortened name to another, since it keeps the old full name. We report such entries as
-unreadable.
+Known limits that no client can overcome: in every format, the Unified Vault Format included, nobody notices when the server
+puts back an older complete version of a file or exchanges two whole files, because contents are bound neither to a name nor
+to a time. In formats 7 and 8, missing chunks at the end of a file are only noticed when the cut is not at the border of a
+chunk; the Unified Vault Format notices every cut.
+
+cryptofs 1.9.15 itself does not find links and folders again after it has renamed them from one shortened name to another,
+since it keeps the old full name. We report such entries as unreadable.
 
 ## Unified Vault Format
 
