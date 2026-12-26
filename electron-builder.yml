@@ -30,7 +30,8 @@ generateUpdatesFilesForAllChannels: true
 # deb and rpm packages must name a home page and a maintainer. PLACEHOLDERS until the project has a public site.
 extraMetadata:
   homepage: https://example.net/uploadduck
-  author: UploadDuck contributors
+  # As an object: a plain text is ignored, and Windows would name GitHub, the maker of Electron, as the company.
+  author: { name: UploadDuck contributors }
   desktopName: uploadduck.desktop
 
 files:
