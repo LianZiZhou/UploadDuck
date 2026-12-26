@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Logger } from '../contracts/context.ts'
-import { redactData, redactText } from './redact.ts'
+import { redactData } from './redact.ts'
 
 export { redactData, redactText } from './redact.ts'
 
@@ -40,10 +40,10 @@ export function parseLogLevel(value: string | undefined): LogLevel {
 export function createLogger(options: LoggerOptions): LevelLogger {
   const log = (level: LogLevel) => (message: string, data?: Record<string, unknown>): void => {
     if (LEVELS.indexOf(level) < LEVELS.indexOf(logger.level)) return
-    // A log entry is one line, whatever a server puts into its messages.
-    const text = redactText(message).replace(/[\r\n]+\s*/g, ' | ')
+    const text = String(redactData(message)).replace(/[\r\n]+\s*/g, ' | ')
     const extra = data === undefined ? '' : ' ' + stringify(data)
-    options.write(`${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${text}${extra}`, level)
+    // An entry is one line without control characters, whatever a server puts into its messages.
+    options.write(`${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} ${text}${extra}`.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ''), level)
   }
   const logger: LevelLogger = { level: options.level ?? 'info', debug: log('debug'), info: log('info'), warn: log('warn'), error: log('error') }
   return logger
@@ -87,7 +87,7 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
   }
   const flush = async (): Promise<void> => { while (writing) await writing }
   // Lines written right before a crash are the interesting ones.
-  const onExit = () => { if (pending.length) try { fs.appendFileSync(file, pending.join('\n') + '\n') } catch { /* nowhere left to report */ } }
+  const onExit = () => { if (pending.length) try { fs.appendFileSync(file, pending.join('\n') + '\n', { mode: 0o600 }) } catch { /* nowhere left to report */ } }
   process.on('exit', onExit)
 
   const logger = createLogger({

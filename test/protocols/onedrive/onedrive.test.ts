@@ -457,22 +457,37 @@ describe('move and copy', () => {
     mock.intercept = r => { if (r.method === 'PATCH') controller.abort(); return undefined }
     await expect(f.copy!.run(folder('/My Files/src'), folder('/My Files/dst'), { overwrite: true, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
     await intact()
-    // The folder has stepped aside, but nobody was told.
+    // Nobody can tell whether the folder has stepped aside.
     let patches = 0
-    mock.intercept = undefined
+    mock.intercept = r => patches === 1 && r.method === 'GET' ? 'drop' : undefined
     mock.after = r => r.method === 'PATCH' && ++patches === 1 ? 'drop' : undefined
     await expect(f.copy!.run(folder('/My Files/src'), folder('/My Files/dst'), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
+    mock.intercept = undefined
     await intact()
   })
-  it('loses nothing when the reply to the move is lost', async () => {
+  it('recognises its own changes after lost replies', async () => {
+    const { f, session, mock, root } = await setup()
+    mock.add(root, 'a.txt', 'a'); mock.add(root, 'b.txt', 'b'); mock.add(root, 'dir')
+    // Every change is made, but none is confirmed.
+    mock.after = r => r.method === 'PATCH' ? 'drop' : undefined
+    expect(await f.move!.run(file('/My Files/a.txt'), file('/My Files/dir/a.txt'))).toMatchObject({ path: '/My Files/dir/a.txt' })
+    // A missing reply to the refusal is no permission to replace.
+    await expect(f.move!.run(file('/My Files/dir/a.txt'), file('/My Files/b.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
+    expect(names(await listAll(session, folder('/My Files')))).toEqual(['b.txt', 'dir'])
+    let patches = 0
+    mock.after = r => r.method === 'PATCH' && ++patches > 1 ? 'drop' : undefined
+    await f.move!.run(file('/My Files/dir/a.txt'), file('/My Files/b.txt'), { overwrite: true })
+    expect(names(await listAll(session, folder('/My Files')))).toEqual(['b.txt', 'dir'])
+    expect(mock.find(root.drive, 'b.txt')!.data.toString()).toBe('a')
+    expect(patches).toBe(3)
+  })
+  it('says where the replaced file is when it cannot be put back', async () => {
     const { f, mock, root } = await setup()
     mock.add(root, 'a.txt', 'a'); mock.add(root, 'b.txt', 'b')
-    const { id } = mock.find(root.drive, 'a.txt')!
-    let attempts = 0
-    mock.after = r => r.method === 'PATCH' && r.path.endsWith(id) && ++attempts === 2 ? 'drop' : undefined
+    let patches = 0
+    mock.intercept = r => r.method === 'PATCH' && ++patches > 2 ? { status: 403, body: { error: { code: 'accessDenied', message: 'no' } } } : undefined
     await expect(f.move!.run(file('/My Files/a.txt'), file('/My Files/b.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'conflict', message: expect.stringMatching(/“b\.txt\.\w+”/) as string })
-    expect(mock.find(root.drive, 'b.txt')!.data.toString()).toBe('a')
-    expect([...root.drive.items.values()].map(i => i.data.toString())).toContain('b')
+    expect([...root.drive.items.values()].map(i => i.data.toString()).sort()).toEqual(['', 'a', 'b'])
   })
   it('puts a shortcut back under its own name', async () => {
     const { session, f, mock, root } = await setup()
@@ -553,6 +568,20 @@ describe('delete', () => {
     expect(deleted.sort()).toEqual(items.map(i => i.path).sort())
     expect(root.drive.recycled).toHaveLength(25)
     expect(mock.requests(/^POST .*\$batch/)).toHaveLength(3)
+  })
+  it('does not mistake its own deletions for missing files after a lost reply', async () => {
+    const { session, f, mock, root } = await setup('business', undefined, { options: { 'connection.retry': '1' } })
+    for (const n of ['a', 'b', 'c']) mock.add(root, n, n)
+    const [first, ...others] = await listAll(session, folder('/My Files'))
+    const deleted: string[] = [], onDeleted = (i: PathRef) => { deleted.push(i.path) }
+    let lost = 0
+    mock.after = r => !r.batched && (r.method === 'DELETE' || r.path.endsWith('/$batch')) && lost++ % 2 === 0 ? 'drop' : undefined
+    await f.delete!.trash!([first!], { onDeleted })
+    await f.delete!.trash!(others, { onDeleted })
+    expect(deleted).toEqual(['/My Files/a', '/My Files/b', '/My Files/c'])
+    expect(lost).toBe(4)
+    mock.after = undefined
+    await expect(f.delete!.trash!([first!])).rejects.toMatchObject({ code: 'not-found' })
   })
   it('reports what was deleted when one item fails', async () => {
     const { session, f, mock, root } = await setup()
@@ -677,6 +706,19 @@ describe('throttling', () => {
     refuse(mock, 1, 429, '100')
     await expect(f.quota!({ signal: AbortSignal.timeout(100) })).rejects.toMatchObject({ code: 'canceled' })
   })
+  it('neither waits for hours nor ignores cancellation while it replaces something', async () => {
+    const { f, session, mock, root } = await setup('business', undefined, { options: { 'connection.retry': '1' } })
+    mock.add(root, 'a.txt', 'a'); mock.add(root, 'b.txt', 'b')
+    const throttle = (wait: string) => { let n = 0; mock.intercept = r => r.method === 'PATCH' && ++n === 2 ? { status: 429, headers: { 'retry-after': wait }, body: { error: { code: 'activityLimitReached', message: 'x' } } } : undefined }
+    const run = (signal?: AbortSignal) => f.move!.run(file('/My Files/a.txt'), file('/My Files/b.txt'), { overwrite: true, ...(signal && { signal }) })
+    throttle('3600')
+    await expect(run()).rejects.toMatchObject({ code: 'retriable', retryAfter: 3_600_000 })
+    throttle('100')
+    await expect(run(AbortSignal.timeout(200))).rejects.toMatchObject({ code: 'canceled' })
+    expect(root.drive.items.size).toBe(3)
+    expect(mock.find(root.drive, 'b.txt')!.data.toString()).toBe('b')
+    await session.close()
+  }, 5000)
   it('ends the pause when the session is closed', async () => {
     const { session, f, mock } = await setup()
     refuse(mock, 1, 429, '100')

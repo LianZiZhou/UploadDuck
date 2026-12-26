@@ -59,6 +59,7 @@ If there is a bookmark for the server and the user, its settings are used, for e
 | `-y`, `--assumeyes` | Answers questions with yes. Never accepts a changed host key |
 | `-q`, `--quiet` | No progress messages |
 | `-v`, `--verbose` | Prints the protocol transcript |
+| `--debug` | Prints what the program does. The environment variable `logging` with `debug`, `info`, `warn` or `error` sets another level |
 | `-V`, `--version` | Prints the version |
 | `-h`, `--help` | Prints the help |
 
@@ -66,7 +67,7 @@ Actions for `--existing`:
 
 | Action | |
 | --- | --- |
-| `overwrite` | Replaces existing files |
+| `overwrite` | Replaces existing files. Those on this computer are not moved to the trash |
 | `resume` | Appends to existing files that are smaller, skips those of the same size |
 | `rename` | Adds a date to the name of the transferred file |
 | `rename-existing` | Adds a date to the name of the existing file |

@@ -42,7 +42,8 @@ export async function checksum(c: FtpConnection, file: PathRef, algorithm?: Chec
     if (reply.code >= 400 && /\s/.test(path)) reply = await c.command(command, argument, { timeout: 0 })
   }
   if (!isPositive(reply)) throw replyError(reply, { path, unavailable: 'not-found' })
-  const text = reply.text.replaceAll(argument.text, ' ')
+  // `SHA-256 0-49 <hash> <name>`; the name may look like a hash as well.
+  const text = (/^\S+\s+\d+-\d+\s+(\S+)/.exec(reply.text)?.[1] ?? reply.text).replaceAll(argument.text, ' ')
   const exact = text.match(new RegExp(`\\b[0-9a-f]{${method.digits}}\\b`, 'gi'))?.at(-1)
   // Leading zeros of a CRC may be missing.
   const hash = exact ?? (method.algorithm === 'crc32' ? /\b[0-9a-f]{1,8}$/i.exec(text.trim())?.[0] : undefined)

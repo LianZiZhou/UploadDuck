@@ -3,7 +3,7 @@ import type { Logger } from '../contracts/context.ts'
 import type { Credentials, Host, OAuthTokens, ProtocolDescriptor } from '../contracts/host.ts'
 import type { AppPaths, CredentialStore, PlatformServices, PreferenceStore } from '../contracts/services.ts'
 import { toBackendError } from '../errors.ts'
-import { fileBackend, keyringBackend, splitting, WINDOWS_LIMIT, withFallback } from './backends.ts'
+import { fileBackend, keyringBackend, serialized, splitting, WINDOWS_LIMIT, withFallback } from './backends.ts'
 import type { SecretBackend } from './backends.ts'
 
 export type { SecretBackend } from './backends.ts'
@@ -35,7 +35,7 @@ export function createCredentialStore(options: CredentialStoreOptions): Credenti
     onPlaintext: () => log?.warn('Passwords are saved without encryption because connection.login.plaintext is set'),
   })
   const failed = (e: unknown) => log?.warn('The credential store of the system failed', { reason: toBackendError(e).message })
-  const backend = withFallback(system, file, failed)
+  const backend = serialized(withFallback(system, file, failed))
   const enabled = () => preferences.getBoolean('connection.login.keychain', true)
 
   const read = async (service: string, account: string): Promise<string | undefined> => {
@@ -48,27 +48,28 @@ export function createCredentialStore(options: CredentialStoreOptions): Credenti
   }
 
   const server = (host: Host) => `${host.protocol}://${host.hostname.toLowerCase()}:${host.port}`
-  const oauth = (host: Host) => `oauth ${server(host)}`
+  /** Names the issuer: another connection profile for the same server must not get tokens that it would send elsewhere. */
+  const oauth = (host: Host, { vendor, oauth: config }: ProtocolDescriptor) => ['oauth', server(host), vendor, config?.tokenUrl].filter(Boolean).join(' ')
   const privateKey = 'private key'
   const certificate = 'client certificate'
 
-  const loadTokens = async (host: Host): Promise<OAuthTokens | undefined> => {
+  const loadTokens = async (host: Host, descriptor: ProtocolDescriptor): Promise<OAuthTokens | undefined> => {
     // Bookmarks without user name can belong to different accounts of one provider.
     for (const account of [host.username, host.uuid]) {
-      const tokens = account ? parseTokens(await read(oauth(host), account)) : undefined
+      const tokens = account ? parseTokens(await read(oauth(host, descriptor), account)) : undefined
       if (tokens) return tokens
     }
     return undefined
   }
-  const saveTokens = async (host: Host, tokens: OAuthTokens): Promise<void> => {
+  const saveTokens = async (host: Host, descriptor: ProtocolDescriptor, tokens: OAuthTokens): Promise<void> => {
     const { accessToken, refreshToken, idToken, expiresAt } = tokens
-    await write(oauth(host), host.username || host.uuid, JSON.stringify({ accessToken, refreshToken, idToken, expiresAt }))
+    await write(oauth(host, descriptor), host.username || host.uuid, JSON.stringify({ accessToken, refreshToken, idToken, expiresAt }))
     // Saved before the user name was known. It must not apply to another user name later.
-    if (host.username) await backend.delete(PREFIX + oauth(host), host.uuid).catch(failed)
+    if (host.username) await backend.delete(PREFIX + oauth(host, descriptor), host.uuid).catch(failed)
   }
 
   return {
-    async load(host) {
+    async load(host, descriptor) {
       const username = host.username || (host.anonymous ? undefined : await read(server(host), LAST_USER))
       const credentials: Credentials = {
         ...(username && { username }), ...(host.anonymous && { anonymous: true }),
@@ -78,7 +79,7 @@ export function createCredentialStore(options: CredentialStoreOptions): Credenti
         host.anonymous ? undefined : read(server(host), username || host.uuid),
         host.identityFile ? read(privateKey, host.identityFile) : undefined,
         host.clientCertificate ? read(certificate, host.clientCertificate) : undefined,
-        loadTokens(host),
+        loadTokens(host, descriptor),
       ])
       if (password !== undefined) credentials.password = password
       if (identityPassphrase !== undefined) credentials.identityPassphrase = identityPassphrase
@@ -86,7 +87,7 @@ export function createCredentialStore(options: CredentialStoreOptions): Credenti
       if (tokens) credentials.oauth = tokens
       return credentials
     },
-    async save(host, _descriptor, credentials) {
+    async save(host, descriptor, credentials) {
       if (credentials.save === false) return
       const { username = host.username, password, identityFile = host.identityFile, identityPassphrase, clientCertificate = host.clientCertificate, clientCertificatePassphrase } = credentials
       if (password !== undefined && !credentials.anonymous) {
@@ -95,19 +96,18 @@ export function createCredentialStore(options: CredentialStoreOptions): Credenti
       }
       if (identityFile && identityPassphrase !== undefined) await write(privateKey, identityFile, identityPassphrase)
       if (clientCertificate && clientCertificatePassphrase !== undefined) await write(certificate, clientCertificate, clientCertificatePassphrase)
-      if (credentials.oauth) await saveTokens(host, credentials.oauth)
+      if (credentials.oauth) await saveTokens(host, descriptor, credentials.oauth)
     },
-    async delete(host) {
+    async delete(host, descriptor) {
       const username = host.username || await read(server(host), LAST_USER)
-      const entries: [string, string][] = [[server(host), host.uuid], [oauth(host), host.uuid]]
-      if (username) entries.push([server(host), username], [oauth(host), username])
+      const entries: [string, string][] = [[server(host), host.uuid], [oauth(host, descriptor), host.uuid]]
+      if (username) entries.push([server(host), username], [oauth(host, descriptor), username])
       if (!host.username) entries.push([server(host), LAST_USER])
       if (host.identityFile) entries.push([privateKey, host.identityFile])
       if (host.clientCertificate) entries.push([certificate, host.clientCertificate])
       for (const [service, account] of entries) await backend.delete(PREFIX + service, account).catch(unavailable)
     },
-    loadTokens,
-    saveTokens: (host, _descriptor, tokens) => saveTokens(host, tokens),
+    loadTokens, saveTokens,
     getSecret: read,
     async setSecret(service, account, secret) {
       try {

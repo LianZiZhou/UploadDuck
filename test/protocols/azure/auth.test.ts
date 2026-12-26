@@ -85,6 +85,7 @@ describe('details', () => {
     expect(azureCode(e)).toBe('PathNotFound')
     expect(azureError(503, 'ServerBusy', '', { retryAfter: 5 })).toMatchObject({ code: 'retriable', retryAfter: 5 })
     expect(azureError(412, 'LeaseIdMissing', '')).toMatchObject({ code: 'locked' })
+    expect(azureError(400, 'OutOfRangeInput', '<Error><Code>OutOfRangeInput</Code><Message>One of the request inputs is out of range.</Message></Error>')).toMatchObject({ code: 'invalid-filename', message: 'The name does not follow the naming rules of Azure Storage.' })
   })
   it('parses permissions and default metadata', () => {
     expect(['rwxr-x---', 'rw-r--r--+', 'rwxrwxrwt', 'rwxrwxrwT', 'nonsense'].map(parsePermissions)).toEqual([0o750, 0o644, 0o1777, 0o1776, undefined])

@@ -3,18 +3,22 @@ import type { CdnDistribution, CdnMethod, LoggingConfig, SessionContext } from '
 import { BackendError } from '../../core/errors.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { child, childrenOf, textOf } from '../../core/net/xml.ts'
-import { providerCall } from '../s3/auth/client.ts'
+import { sleep } from '../../core/util/async.ts'
+import { awsCodeOf, providerCall } from '../s3/auth/client.ts'
 import { endpointOf } from '../s3/auth/endpoints.ts'
 import type { AwsCredentialsProvider } from '../s3/types.ts'
 import { element, items, list, replace, serialize, setText } from './tree.ts'
 import { NO_DISTRIBUTION } from './types.ts'
+import type { Distribution } from './types.ts'
 
 const API = '/2020-05-31'
 const NAMESPACE = 'http://cloudfront.amazonaws.com/doc/2020-05-31/'
 /** AWS managed cache policy `CachingOptimized`. */
 const CACHE_POLICY = '658327ea-f89d-4fab-a63d-7e88639e58f6'
-/** Paths in progress per distribution. */
-const INVALIDATION_LIMIT = 3000
+/** Quotas per second; a wildcard counts for all files it covers. */
+const PATHS_PER_SECOND = 150
+/** As many are free every month, all further ones are charged. */
+const PATHS_LIMIT = 1000
 
 /** Where a distribution fetches its files. */
 export interface Origin {
@@ -31,6 +35,7 @@ export interface Origin {
 }
 
 interface Versioned { etag: string; distribution: XmlNode }
+type Settings = Pick<CdnDistribution, 'enabled' | 'indexDocument' | 'cnames' | 'logging'>
 
 export class CloudFront {
   readonly #context: SessionContext
@@ -44,30 +49,38 @@ export class CloudFront {
     this.#region = region
   }
 
-  async read(origin: Origin, signal?: AbortSignal): Promise<CdnDistribution> {
+  async read(origin: Origin, signal?: AbortSignal): Promise<Distribution> {
     const found = await this.#find(origin, signal)
     return found ? describe(origin, (await this.#get(found, signal)).distribution) : { method: origin.method, enabled: false, status: NO_DISTRIBUTION, origin: origin.url ?? origin.domain, cnames: [] }
   }
 
-  /** Creates the distribution when it is enabled for the first time, otherwise updates it. */
-  async write(origin: Origin, wanted: CdnDistribution, signal?: AbortSignal): Promise<CdnDistribution> {
+  /**
+   * Creates the distribution when it is enabled for the first time, otherwise updates the one that `read` returned. Only the
+   * differences to `shown` are applied, because others may have changed the distribution since then.
+   */
+  async write(origin: Origin, wanted: CdnDistribution, shown: Settings | undefined, signal?: AbortSignal): Promise<Distribution> {
     for (let attempt = 0; ; attempt++) {
-      const id = await this.#find(origin, signal)
+      const id = wanted.id ?? await this.#find(origin, signal)
       if (!id && !wanted.enabled) return this.read(origin, signal)
       try {
         if (!id) {
           const config = newConfig(origin)
-          apply(config, wanted, origin)
+          apply(config, wanted, settingsOf(config), origin)
           return describe(origin, await this.#send('POST', '/distribution', config, undefined, signal))
         }
         const { etag, distribution } = await this.#get(id, signal)
         const config = child(distribution, 'DistributionConfig')
         if (!config) throw new BackendError('interoperability', 'CloudFront returned no distribution configuration')
         const before = serialize(config, NAMESPACE)
-        apply(config, wanted, origin)
+        apply(config, wanted, shown ?? settingsOf(config), origin)
         if (serialize(config, NAMESPACE) === before) return describe(origin, distribution)
         return describe(origin, await this.#send('PUT', `/distribution/${id}/config`, config, etag, signal))
       } catch (e) {
+        if (!id && awsCodeOf(e) === 'DistributionAlreadyExists') {
+          // The caller reference is known: our first attempt was executed, but its answer got lost.
+          const created = await this.read(origin, signal)
+          if (created.id) return created
+        }
         // Somebody else changed the distribution between reading and writing.
         const outdated = e instanceof BackendError && (e.status === 412 || /If-Match/i.test(e.message))
         if (!outdated || attempt >= 2) throw e
@@ -75,23 +88,28 @@ export class CloudFront {
     }
   }
 
-  async invalidate(origin: Origin, paths: string[], signal?: AbortSignal): Promise<void> {
-    const id = await this.#find(origin, signal)
-    if (!id) throw new BackendError('not-found', 'There is no CloudFront distribution to invalidate files of.')
-    for (let i = 0; i < paths.length; i += INVALIDATION_LIMIT) {
-      const batch = element('InvalidationBatch', list('Paths', paths.slice(i, i + INVALIDATION_LIMIT).map(p => element('Path', p))), element('CallerReference', randomUUID()))
-      await this.#call({ method: 'POST', path: `/distribution/${id}/invalidation`, body: batch }, signal)
+  async invalidate(id: string, paths: string[], signal?: AbortSignal): Promise<void> {
+    if (paths.length > PATHS_LIMIT) {
+      throw new BackendError('invalid-argument', `Amazon charges for every invalidation path beyond ${PATHS_LIMIT.toLocaleString('en')} per month, and ${paths.length.toLocaleString('en')} are selected. Invalidate their folder or the bucket instead, which counts as one path.`)
+    }
+    const files = paths.filter(p => !p.endsWith('*'))
+    const batches = Array.from({ length: Math.ceil(files.length / PATHS_PER_SECOND) }, (_, i) => files.slice(i * PATHS_PER_SECOND, (i + 1) * PATHS_PER_SECOND))
+    batches.push(...paths.filter(p => p.endsWith('*')).map(p => [p]))
+    for (const [i, batch] of batches.entries()) {
+      if (i) await sleep(1000, signal)
+      const body = element('InvalidationBatch', list('Paths', batch.map(p => element('Path', p))), element('CallerReference', randomUUID()))
+      await this.#call({ method: 'POST', path: `/distribution/${id}/invalidation`, body }, signal)
     }
   }
 
-  /** Id of the distribution for an origin, preferring enabled ones. */
+  /** Id of the distribution whose files come from an origin, preferring enabled ones. */
   async #find(origin: Origin, signal?: AbortSignal): Promise<string | undefined> {
     let marker: string | undefined
     let found: string | undefined
     do {
       const { root } = await this.#call({ method: 'GET', path: '/distribution', query: { MaxItems: '100', Marker: marker } }, signal)
       for (const summary of childrenOf(child(root, 'Items'), 'DistributionSummary')) {
-        if (!items(summary, 'Origins', 'Origin').some(o => isOrigin(o, origin))) continue
+        if (!mainOrigins(summary).some(o => isOrigin(o, origin))) continue
         const id = textOf(summary, 'Id')
         if (textOf(summary, 'Enabled') === 'true') return id
         found ??= id
@@ -119,6 +137,17 @@ export class CloudFront {
   }
 }
 
+/**
+ * Origins of the default cache behavior. Others only serve some paths of a distribution that belongs to another site, which
+ * must not be changed or switched off.
+ */
+function mainOrigins(config: XmlNode | undefined): XmlNode[] {
+  const target = textOf(config, 'DefaultCacheBehavior', 'TargetOriginId')
+  const group = items(config, 'OriginGroups', 'OriginGroup').find(g => textOf(g, 'Id') === target)
+  const ids = group ? items(group, 'Members', 'OriginGroupMember').map(m => textOf(m, 'OriginId')) : [target]
+  return items(config, 'Origins', 'Origin').filter(o => ids.includes(textOf(o, 'Id')))
+}
+
 function isOrigin(node: XmlNode, origin: Origin): boolean {
   const domain = textOf(node, 'DomainName')?.toLowerCase()
   if (!domain || !origin.matches(domain)) return false
@@ -127,43 +156,55 @@ function isOrigin(node: XmlNode, origin: Origin): boolean {
 }
 
 function statusOf(distribution: XmlNode): string {
-  const status = textOf(distribution, 'Status') === 'InProgress' ? 'In Progress' : textOf(distribution, 'Status') ?? 'Unknown'
+  if (textOf(distribution, 'Status') === 'InProgress') return 'In Progress'
   const invalidations = Number(textOf(distribution, 'InProgressInvalidationBatches') ?? 0)
-  return invalidations > 0 ? `${status}, ${invalidations} invalidations in progress` : status
+  return invalidations > 0 ? `Deployed, invalidations in progress: ${invalidations}` : 'Deployed'
 }
 
-function describe(origin: Origin, distribution: XmlNode): CdnDistribution {
+function loggingOf(config: XmlNode | undefined): LoggingConfig {
+  const log = child(config, 'Logging')
+  // The name of the bucket itself may contain `.s3-`.
+  const target = textOf(log, 'Bucket')?.replace(/^(.+)\.s3[.-].*$/, '$1')
+  const prefix = textOf(log, 'Prefix')
+  return { enabled: textOf(log, 'Enabled') === 'true', ...(target && { target }), ...(prefix && { prefix }) }
+}
+
+function settingsOf(config: XmlNode | undefined): Settings {
+  const index = textOf(config, 'DefaultRootObject')
+  return { enabled: textOf(config, 'Enabled') === 'true', cnames: items(config, 'Aliases', 'CNAME').map(n => n.text), ...(index && { indexDocument: index }), logging: loggingOf(config) }
+}
+
+function describe(origin: Origin, distribution: XmlNode): Distribution {
   const config = child(distribution, 'DistributionConfig')
   const id = textOf(distribution, 'Id')
   const domain = textOf(distribution, 'DomainName')
-  const index = textOf(config, 'DefaultRootObject')
-  const log = child(config, 'Logging')
-  const logging: LoggingConfig = { enabled: textOf(log, 'Enabled') === 'true' }
-  const target = textOf(log, 'Bucket')?.replace(/\.s3[.-][a-z0-9.-]*$/, '')
-  const prefix = textOf(log, 'Prefix')
-  if (target) logging.target = target
-  if (prefix) logging.prefix = prefix
+  // The path of a web server is part of the origin that was looked for.
+  const originPath = origin.server ? undefined : textOf(mainOrigins(config).find(o => isOrigin(o, origin)), 'OriginPath')
   return {
-    ...(id && { id }), method: origin.method, enabled: textOf(config, 'Enabled') === 'true', status: statusOf(distribution),
-    origin: origin.url ?? origin.domain, ...(domain && { url: `https://${domain}` }),
-    cnames: items(config, 'Aliases', 'CNAME').map(n => n.text), ...(index && { indexDocument: index }), logging,
+    ...(id && { id }), method: origin.method, status: statusOf(distribution), origin: origin.url ?? origin.domain,
+    ...(domain && { url: `https://${domain}` }), ...settingsOf(config), ...(originPath && { originPath }),
   }
 }
 
-function apply(config: XmlNode, wanted: CdnDistribution, origin: Origin): void {
-  setText(config, 'Enabled', String(wanted.enabled))
-  setText(config, 'DefaultRootObject', (wanted.indexDocument ?? '').replace(/^\/+/, ''))
-  const cnames = [...new Set(wanted.cnames.map(c => c.trim().toLowerCase()).filter(Boolean))]
-  if (cnames.join() !== items(config, 'Aliases', 'CNAME').map(n => n.text).join()) replace(config, list('Aliases', cnames.map(c => element('CNAME', c))))
+/** Changes what differs between `shown` and `wanted`. */
+function apply(config: XmlNode, wanted: Settings, shown: Settings, origin: Origin): void {
+  if (wanted.enabled !== shown.enabled) setText(config, 'Enabled', String(wanted.enabled))
+  if ((wanted.indexDocument ?? '') !== (shown.indexDocument ?? '')) setText(config, 'DefaultRootObject', (wanted.indexDocument ?? '').replace(/^\/+/, ''))
+  const names = (list: string[]) => new Set(list.map(c => c.trim().toLowerCase()).filter(Boolean))
+  const [before, after, present] = [names(shown.cnames), names(wanted.cnames), names(settingsOf(config).cnames)]
+  const cnames = [...present].filter(c => !before.has(c) || after.has(c)).concat([...after].filter(c => !before.has(c) && !present.has(c)))
+  if (cnames.join() !== [...present].join()) replace(config, list('Aliases', cnames.map(c => element('CNAME', c))))
   const { logging } = wanted
-  if (!logging) return
+  if (!logging || (['enabled', 'target', 'prefix'] as const).every(k => logging[k] === shown.logging?.[k])) return
   const current = child(config, 'Logging')
-  if (!logging.enabled && textOf(current, 'Enabled') !== 'true') return
-  const target = logging.target || origin.logBucket
+  const known = loggingOf(config)
+  const target = logging.target || known.target || origin.logBucket
   if (logging.enabled && !target) throw new BackendError('invalid-argument', 'Choose the bucket that receives the access logs.')
+  const bucket = target === known.target ? textOf(current, 'Bucket')! : `${target}.s3.amazonaws.com`
+  const prefix = logging.prefix ?? (known.enabled ? known.prefix ?? '' : 'logs/')
   replace(config, element('Logging',
     element('Enabled', String(logging.enabled)), element('IncludeCookies', textOf(current, 'IncludeCookies') || 'false'),
-    element('Bucket', logging.enabled ? `${target}.s3.amazonaws.com` : ''), element('Prefix', logging.enabled ? logging.prefix ?? 'logs/' : '')))
+    element('Bucket', logging.enabled ? bucket : ''), element('Prefix', logging.enabled ? prefix : '')))
 }
 
 function newConfig(origin: Origin): XmlNode {
@@ -190,7 +231,10 @@ function newConfig(origin: Origin): XmlNode {
     element('IsIPV6Enabled', 'true'))
 }
 
-/** Escapes what RFC 1738 calls unsafe; CloudFront compares all other characters literally. */
+/**
+ * Escapes what RFC 1738 calls unsafe; CloudFront compares all other characters literally. It does not support `~` at all, so
+ * everything with the same beginning is invalidated instead.
+ */
 export function invalidationPath(path: string): string {
-  return encodeURI(path.toWellFormed()).replace(/[?#~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+  return encodeURI(path.toWellFormed()).replace(/~[^]*$/, '*').replace(/[?#]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
 }

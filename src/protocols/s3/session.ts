@@ -1,21 +1,22 @@
 import { Readable } from 'node:stream'
 import type { Host, OptionReader, ProtocolDescriptor, SessionContext, SessionFeatures } from '../../core/contracts/index.ts'
-import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { child, childrenOf, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { retry } from '../../core/util/async.ts'
-import { keyOf, volumeOf } from '../../core/util/paths.ts'
+import { encodePath, keyOf, volumeOf } from '../../core/util/paths.ts'
 import { createCloudFrontCdn } from '../cdn/index.ts'
 import { awsLogin } from './auth/index.ts'
 import { STORAGE_CLASSES } from './choices.ts'
-import { homeRegion, locate, parseEndpoint, regionFromHost, regionInHost } from './endpoints.ts'
+import { homeRegion, isSameService, locate, parseEndpoint, regionFromHost, regionInHost } from './endpoints.ts'
 import type { Location, S3Endpoint } from './endpoints.ts'
 import { hasCode, s3Error } from './errors.ts'
 import type { S3Error } from './errors.ts'
 import { createFeatures } from './features.ts'
+import { prefixExists } from './listing.ts'
 import {
   ChunkedEncoder, chunkedLength, MAX_PRESIGN_SECONDS, presignV2, presignV4, signRequest, signV2, STREAMING_SIGNED_TRAILER, STREAMING_UNSIGNED_TRAILER, UNSIGNED_PAYLOAD,
 } from './signer.ts'
@@ -32,6 +33,8 @@ interface Progress {
   region?: string
   /** Target of a redirect to another host. */
   url?: URL
+  /** `url` belongs to somebody else, who must not see credentials. */
+  foreign?: boolean
   renewed: boolean
   /** Part of a stream body was sent, so the request cannot be repeated. */
   consumed: boolean
@@ -61,7 +64,8 @@ export class S3Session extends BaseSession implements S3Access {
   readonly #known = new Map<string, string>()
   readonly #accelerated = new Map<string, Promise<boolean>>()
   readonly #aclsDisabled = new Map<string, Promise<boolean>>()
-  readonly #etagsAreMd5 = new Map<string, Promise<boolean>>()
+  /** Buckets that charge this account instead of their owner. */
+  readonly #charging = new Set<string>()
   /** Server time minus local time in ms. */
   #skew = 0
   /** Cleared when the server does not know the DeleteObjects request. */
@@ -119,7 +123,7 @@ export class S3Session extends BaseSession implements S3Access {
     const bucket = fixed ?? volumeOf(path)
     const prefix = fixed ? '' : keyOf(path).replace(/\/+$/, '')
     try {
-      if (bucket) await this.xml({ bucket, query: { ...(this.listVersion === 2 && { 'list-type': 2 }), 'max-keys': 1, prefix: prefix ? prefix + '/' : undefined }, ...(signal && { signal }) })
+      if (bucket) await prefixExists(this, bucket, prefix && prefix + '/', signal)
       // Amazon answers anonymous requests to list buckets with a redirect to its web site.
       else if (this.#credentials || !this.aws) await this.listBuckets(signal)
     } catch (e) {
@@ -142,7 +146,7 @@ export class S3Session extends BaseSession implements S3Access {
       Object.assign(target.headers, signV2(target, { credentials, date, ...(scope.bucketInHost && scope.bucket && { bucket: scope.bucket }) }))
       return undefined
     }
-    return signRequest(target, { credentials, date, region: scope.region, service: 's3', ...(payloadHash && { payloadHash }) }).seed
+    return signRequest(target, { credentials, date, region: scope.region, service: this.#endpoint.service, ...(payloadHash && { payloadHash }) }).seed
   }
 
   protected createFeatures(): SessionFeatures { return createFeatures(this) }
@@ -170,7 +174,6 @@ export class S3Session extends BaseSession implements S3Access {
     this.#regions.clear()
     this.#accelerated.clear()
     this.#aclsDisabled.clear()
-    this.#etagsAreMd5.clear()
   }
 
   // ---- requests
@@ -199,7 +202,7 @@ export class S3Session extends BaseSession implements S3Access {
       try { return { value: await consume(await this.#corrected({ ...request, ...(source !== undefined && { body: source }) }, progress)) } }
       catch (e) { if (!progress.consumed) throw e; failure = e; return undefined }
     }, {
-      retries: this.options.getNumber('connection.retry', 1), delay: 500, ...(request.signal && { signal: request.signal }),
+      retries: request.retries ?? this.options.getNumber('connection.retry', 1), delay: 500, ...(request.signal && { signal: request.signal }),
       onRetry: (e, n) => this.context.log.info('Repeat S3 request', { attempt: n, reason: e.message }),
     })
     if (!result) throw toBackendError(failure)
@@ -210,7 +213,7 @@ export class S3Session extends BaseSession implements S3Access {
   async #corrected(request: S3Request, progress: Progress): Promise<HttpResponse> {
     for (let n = 0; ; n++) {
       const region = progress.region ?? (request.bucket === undefined ? this.region : await this.bucketRegion(request.bucket, request.signal))
-      const credentials = await this.#credentials?.get(request.signal)
+      const credentials = progress.foreign ? undefined : await this.#credentials?.get(request.signal)
       const pathStyle = this.#pathStyle
       let response: HttpResponse
       try {
@@ -225,7 +228,7 @@ export class S3Session extends BaseSession implements S3Access {
       }
       if (response.ok || request.allow?.includes(response.status)) return response
       let error = await failure(response, request)
-      if (request.method === 'HEAD' && (response.status === 400 || response.status === 403)) error = await this.#diagnose(request, region, credentials, error)
+      if (request.method === 'HEAD' && !progress.foreign && (response.status === 400 || response.status === 403)) error = await this.#diagnose(request, region, credentials, error)
       if (n >= MAX_CORRECTIONS || progress.consumed || !this.#correct(error, request, region, credentials, progress, response.url)) throw error
     }
   }
@@ -245,7 +248,7 @@ export class S3Session extends BaseSession implements S3Access {
     const status = Number(error.status)
     const redirect = status >= 301 && status <= 308
     const target = redirect ? redirectTarget(s3, sent) : undefined
-    const correct = s3.region ?? (target && regionFromHost(target.hostname))
+    const correct = progress.foreign ? undefined : s3.region ?? (target && regionFromHost(target.hostname))
     if (correct && correct !== region && (redirect || status === 400 || status === 403)) {
       this.context.log.info('Repeat request in other region', { region: correct })
       if (request.bucket === undefined || !this.aws) this.#serviceRegion = correct
@@ -254,7 +257,19 @@ export class S3Session extends BaseSession implements S3Access {
       delete progress.url
       return true
     }
-    if (target && target.host !== sent.host && (target.protocol === 'https:' || sent.protocol === 'http:')) { progress.url = target; return true }
+    if (target && target.host !== sent.host && (target.protocol === 'https:' || sent.protocol === 'http:')) {
+      progress.foreign ||= !isSameService(this.#endpoint, target.hostname)
+      // Some stores hand downloads over to another service; nothing else leaves the provider.
+      if (progress.foreign && (this.aws || !request.key || !['GET', 'HEAD'].includes(request.method ?? 'GET'))) return false
+      progress.url = target
+      return true
+    }
+    if (progress.foreign) return false
+    // It was turned off since the bucket was asked.
+    if (request.accelerate && request.bucket !== undefined && status === 400 && error.message.includes('Transfer Acceleration')) {
+      this.setAccelerated(request.bucket, false)
+      return true
+    }
     if (error.code === 'expired-token' && this.#credentials?.invalidate && !progress.renewed) {
       progress.renewed = true
       this.#credentials.invalidate(credentials)
@@ -306,11 +321,13 @@ export class S3Session extends BaseSession implements S3Access {
     if (credentials) {
       seed = this.sign({ method, url, headers, ...(body !== undefined && { body }) }, { credentials, region, bucketInHost, date: this.now(), ...(bucket !== undefined && { bucket }) }, payloadHash)
     }
-    return http.request({
+    const response = await http.request({
       method, url, headers, noAuth: true, retries: 0, redirect: 'manual', allow: true,
       ...(body !== undefined && { body }), ...(contentLength !== undefined && { contentLength }),
       ...(request.expectContinue && { expectContinue: true }), ...(signal && { signal }), ...(request.timeout !== undefined && { timeout: request.timeout }),
     })
+    if (bucket !== undefined && response.header('x-amz-request-charged')) this.#charging.add(bucket)
+    return response
   }
 
   /** Current time of the server, as far as known. */
@@ -325,11 +342,11 @@ export class S3Session extends BaseSession implements S3Access {
     if (!credentials) throw new BackendError('unsupported', 'Signed URLs require an access key')
     const region = request.region ?? (request.bucket === undefined ? this.region : await this.bucketRegion(request.bucket, request.signal))
     const { url, bucketInHost } = this.#link(request.bucket, request.key, region)
-    url.search = queryString(request.query)
+    url.search = queryString({ ...request.query, ...(request.bucket !== undefined && this.#charging.has(request.bucket) && !this.legacySignature && { 'x-amz-request-payer': 'requester' }) })
     const target: SignTarget = { method: request.method ?? 'GET', url }
     const date = this.now()
     if (this.legacySignature) return presignV2(target, { credentials, date, expires, ...(bucketInHost && request.bucket && { bucket: request.bucket }) }).href
-    return presignV4(target, { credentials, date, region, service: 's3', payloadHash: UNSIGNED_PAYLOAD, expires: Math.min(expires, MAX_PRESIGN_SECONDS) }).href
+    return presignV4(target, { credentials, date, region, service: this.#endpoint.service, payloadHash: UNSIGNED_PAYLOAD, expires: Math.min(expires, MAX_PRESIGN_SECONDS) }).href
   }
 
   /** Unsigned URL for browsers. Works offline: without a known region the global host name of AWS leads to the bucket. */
@@ -339,11 +356,17 @@ export class S3Session extends BaseSession implements S3Access {
   #link(bucket: string | undefined, key: string | undefined, known: string | undefined): Location {
     const e = this.#endpoint
     if (!e.derivable) return this.locate(bucket, key, known ?? this.region)
-    const region = known ?? e.region ?? (e.dnsSuffix.endsWith('.cn') ? homeRegion(e) : undefined)
+    const region = known ?? e.region ?? (e.dnsSuffix === 'amazonaws.com' ? undefined : homeRegion(e))
     const addressing = { region: region ?? homeRegion(e), pathStyle: this.#pathStyle, dualstack: false, accelerate: false }
     // Only virtual hosts of the global name are routed to other regions.
     if (region || !bucket || bucket.includes('.')) return locate(e, bucket, key, addressing)
     return locate({ ...e, derivable: false, bucket: undefined, hostname: `s3.${e.dnsSuffix}` }, bucket, key, addressing)
+  }
+
+  /** Value of the `x-amz-copy-source` header without the version. */
+  copySource(bucket: string, key: string): string {
+    const { arn } = this.#endpoint
+    return arn && bucket === this.#endpoint.bucket ? encodeURIComponent(arn) + encodePath(`/object/${key}`) : encodePath(`${bucket}/${key}`)
   }
 
   /** Storage classes offered for this connection. */
@@ -359,73 +382,36 @@ export class S3Session extends BaseSession implements S3Access {
   bucketRegion(bucket: string, signal?: AbortSignal): Promise<string> {
     if (!this.aws) return Promise.resolve(this.region)
     if (!this.#endpoint.derivable) return Promise.resolve(this.#endpoint.region ?? homeRegion(this.#endpoint))
-    let region = this.#regions.get(bucket)
-    if (!region) {
-      region = this.#discover(bucket, signal)
-      this.#regions.set(bucket, region)
-      region.then(r => this.#known.set(bucket, r), () => { if (this.#regions.get(bucket) === region) this.#regions.delete(bucket) })
-    }
-    // Another caller that shares this lookup may have been canceled.
-    return region.catch(e => { if (!isCanceled(e) || signal?.aborted) throw e; return this.bucketRegion(bucket, signal) })
+    return shared(this.#regions, bucket, () => this.#discover(bucket), signal)
   }
 
   /** Every answer to HEAD, even an error, names the region of the bucket. */
-  async #discover(bucket: string, signal?: AbortSignal): Promise<string> {
+  async #discover(bucket: string): Promise<string> {
     const region = this.#endpoint.region ?? homeRegion(this.#endpoint)
-    const credentials = await this.#credentials?.get(signal)
-    const response = await this.#exchange({ method: 'HEAD', bucket, ...(signal && { signal }) }, region, credentials)
+    const credentials = await this.#credentials?.get()
+    const response = await this.#exchange({ method: 'HEAD', bucket }, region, credentials)
     await response.discard()
-    const known = response.header('x-amz-bucket-region')
-    if (known || !response.ok) return known || region
-    const root = await (await this.#exchange({ bucket, query: { location: '' }, ...(signal && { signal }) }, region, credentials)).xml()
-    return regionOfConstraint(root) ?? region
+    let found = response.header('x-amz-bucket-region') || undefined
+    if (!found && response.ok) found = regionOfConstraint(await (await this.#exchange({ bucket, query: { location: '' } }, region, credentials)).xml())
+    this.#known.set(bucket, found ?? region)
+    return found ?? region
   }
 
   /** Whether transfers can use the acceleration endpoint of the bucket. */
   accelerated(bucket: string, signal?: AbortSignal): Promise<boolean> {
-    const possible = this.#endpoint.derivable && !this.#endpoint.dnsSuffix.endsWith('.cn') && this.#credentials && !this.legacySignature && !bucket.includes('.')
+    const possible = this.#endpoint.derivable && this.dnsSuffix === 'amazonaws.com' && this.#credentials && !this.legacySignature && !bucket.includes('.')
     if (!possible || !this.options.getBoolean('s3.accelerate.enable', true)) return Promise.resolve(false)
-    let state = this.#accelerated.get(bucket)
-    if (!state) {
-      state = this.xml({ bucket, query: { accelerate: '' }, ...(signal && { signal }) }).then(root => textOf(root, 'Status') === 'Enabled', e => {
-        if (isCanceled(e)) this.#accelerated.delete(bucket)
-        else this.context.log.debug('Transfer acceleration status is unknown', { reason: String(e) })
-        return false
-      })
-      this.#accelerated.set(bucket, state)
-    }
-    return state
+    return shared(this.#accelerated, bucket, () => this.xml({ bucket, query: { accelerate: '' } }).then(root => textOf(root, 'Status') === 'Enabled', e => {
+      this.context.log.debug('Transfer acceleration status is unknown', { reason: String(e) })
+      return false
+    }), signal)
   }
   setAccelerated(bucket: string, enabled: boolean): void { this.#accelerated.set(bucket, Promise.resolve(enabled)) }
-
-  /** Whether ETags in listings are MD5 checksums, which they are not when the bucket encrypts with KMS by default. Never rejects. */
-  etagsAreMd5(bucket: string, signal?: AbortSignal): Promise<boolean> {
-    if (!this.#credentials) return Promise.resolve(true)
-    let state = this.#etagsAreMd5.get(bucket)
-    if (!state) {
-      state = this.xml({ bucket, query: { encryption: '' }, ...(signal && { signal }) }).then(
-        root => !textOf(root, 'Rule', 'ApplyServerSideEncryptionByDefault', 'SSEAlgorithm')?.startsWith('aws:'),
-        e => { if (isCanceled(e)) this.#etagsAreMd5.delete(bucket); return true },
-      )
-      this.#etagsAreMd5.set(bucket, state)
-    }
-    return state
-  }
-  /** The default encryption of the bucket was changed. */
-  forgetEncryption(bucket: string): void { this.#etagsAreMd5.delete(bucket) }
 
   /** Object Ownership “bucket owner enforced”, the default of new buckets. */
   aclsDisabled(bucket: string, signal?: AbortSignal): Promise<boolean> {
     if (!this.aws) return Promise.resolve(false)
-    let state = this.#aclsDisabled.get(bucket)
-    if (!state) {
-      state = this.xml({ bucket, query: { ownershipControls: '' }, ...(signal && { signal }) }).then(root => textOf(root, 'Rule', 'ObjectOwnership') === 'BucketOwnerEnforced', e => {
-        if (isCanceled(e)) this.#aclsDisabled.delete(bucket)
-        return false
-      })
-      this.#aclsDisabled.set(bucket, state)
-    }
-    return state
+    return shared(this.#aclsDisabled, bucket, () => this.xml({ bucket, query: { ownershipControls: '' } }).then(root => textOf(root, 'Rule', 'ObjectOwnership') === 'BucketOwnerEnforced', () => false), signal)
   }
 
   async listBuckets(signal?: AbortSignal): Promise<BucketInfo[]> {
@@ -434,7 +420,7 @@ export class S3Session extends BaseSession implements S3Access {
     const buckets: BucketInfo[] = []
     let token: string | undefined
     do {
-      const root = await this.xml({ ...(this.aws && !this.legacySignature && { query: { 'max-buckets': 1000, 'continuation-token': token } }), ...(signal && { signal }) })
+      const root = await this.xml({ query: { ...(this.aws && !this.legacySignature && { 'max-buckets': 1000 }), 'continuation-token': token }, ...(signal && { signal }) })
       if (root.name === 'ListBucketResult') {
         // The host name stands for one bucket: a CDN or a custom domain.
         const name = textOf(root, 'Name') || this.#endpoint.hostname
@@ -448,10 +434,32 @@ export class S3Session extends BaseSession implements S3Access {
         if (region) this.setBucketRegion(name, region)
         buckets.push({ name, ...(region && { region }), ...(Number.isFinite(created) && { created }) })
       }
-      token = textOf(root, 'ContinuationToken') || undefined
+      const next = textOf(root, 'ContinuationToken') || undefined
+      if (next && next === token) throw new BackendError('interoperability', 'Server returned a list of buckets without end')
+      token = next
     } while (token)
     return buckets
   }
+}
+
+/**
+ * Lookup that several operations share. It goes on when one of them is canceled, which only ends the waiting of that one.
+ * Failures are not kept.
+ */
+function shared<T>(cache: Map<string, Promise<T>>, key: string, load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  let state = cache.get(key)
+  if (!state) {
+    const started = state = load()
+    cache.set(key, started)
+    started.catch(() => { if (cache.get(key) === started) cache.delete(key) })
+  }
+  if (!signal) return state
+  const { promise, resolve, reject } = Promise.withResolvers<T>()
+  const cancel = () => reject(new BackendError('canceled'))
+  if (signal.aborted) cancel()
+  signal.addEventListener('abort', cancel, { once: true })
+  state.then(resolve, reject)
+  return promise.finally(() => signal.removeEventListener('abort', cancel))
 }
 
 /** Region in the answer to `GET ?location`; the oldest regions have special names. */

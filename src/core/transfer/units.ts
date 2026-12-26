@@ -1,9 +1,10 @@
 import { mkdir, rm, stat, symlink } from 'node:fs/promises'
 import { dirname as localDirname, join, resolve } from 'node:path'
+import type { Session } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { dirname, normalizePath, refOf } from '../util/paths.ts'
 import { resolveConflict, targetPath } from './conflicts.ts'
-import { download, fetch, partialPath } from './download.ts'
+import { download, fetch, partialPath, readsWhole } from './download.ts'
 import { localError } from './errors.ts'
 import { lstatLocal, renameLocal } from './files.ts'
 import type { Unit } from './model.ts'
@@ -12,7 +13,8 @@ import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { attempt, guard } from './run.ts'
 import type { Origin } from './store.ts'
-import { localSource, remoteSource, scratchName, store } from './store.ts'
+import { localSource, scratchName, store } from './store.ts'
+import { RemoteSource } from './streams.ts'
 
 const MESSAGES = { down: 'Downloading {0}', up: 'Uploading {0}', copy: 'Copying {0}' }
 
@@ -118,8 +120,10 @@ async function readTarget(run: Run, unit: Unit): Promise<void> {
 /** Copies on the server when that is possible, otherwise through this computer. */
 async function copy(run: Run, unit: Unit, file: FileProgress): Promise<void> {
   if (run.source === run.target && await copyOnServer(run, unit)) { file.move(unit.source.size ?? 0); return }
-  if (run.source !== run.target || await run.source.use(run.signal, async s => s.concurrent)) return store(run, unit, file, relay(run, unit))
-  // One connection cannot read and write at the same time, and waiting for a second one could wait forever.
+  const { concurrent, whole } = await attempt(run, () => run.source.use(run.signal, async s => ({ concurrent: s.concurrent, whole: await readsWhole(run, s, unit) })))
+  if (!whole && (run.source !== run.target || concurrent)) return store(run, unit, file, relay(run, unit))
+  // One connection cannot read and write at the same time, and waiting for a second one could wait forever. Files that can
+  // only be checked as a whole must not reach the target before.
   const local = join(run.deps.paths.temp, `uploadduck-copy-${run.id}-${scratchName(unit.id)}`)
   try {
     await fetch(run, { ...unit, way: 'down', local }, file, local, false)
@@ -147,14 +151,17 @@ export async function copyOnServer(run: Run, unit: Unit): Promise<boolean> {
 
 /** Reads from one server while writing to another, or on one session that can do both. */
 function relay(run: Run, unit: Unit): Origin {
-  const { source, target } = run, size = unit.source.size ?? Infinity
+  const { source, target } = run
+  const size = unit.source.size ?? Infinity
   return {
     use: (signal, fn) => {
-      if (source === target) return source.use(signal, s => fn(s, remoteSource(s, unit.remote, size, signal)))
+      const join = async (from: Session, to: Session) => {
+        const data = new RemoteSource(from, unit.remote, size, signal)
+        try { return await fn(to, data) } finally { await data.closed() }
+      }
+      if (source === target) return source.use(signal, s => join(s, s))
       // Always taking the connections in the same order prevents two opposite copies from waiting for each other.
-      return source.key < target.key
-        ? source.use(signal, from => target.use(signal, to => fn(to, remoteSource(from, unit.remote, size, signal))))
-        : target.use(signal, to => source.use(signal, from => fn(to, remoteSource(from, unit.remote, size, signal))))
+      return source.key < target.key ? source.use(signal, from => target.use(signal, to => join(from, to))) : target.use(signal, to => source.use(signal, from => join(from, to)))
     },
   }
 }

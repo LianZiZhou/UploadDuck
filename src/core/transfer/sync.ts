@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import type { PathRef, SyncAction, TransferPromptItem } from '../contracts/index.ts'
+import { BackendError } from '../errors.ts'
 import { mapLimit } from '../util/async.ts'
 import { isFolder, joinPath, refOf } from '../util/paths.ts'
 import { hashFile } from './checksum.ts'
@@ -28,6 +29,8 @@ interface Entry {
   comparison?: Comparison
   /** A file on one side and a folder on the other. */
   mismatch?: boolean
+  /** Entries of this folder on the server whose names cannot be decrypted. */
+  unreadable?: number
 }
 
 interface Pair { id: string; name: string; parent?: Pair; remote: PathRef; local: string; remoteFacts?: Facts; localFacts?: Facts }
@@ -74,7 +77,7 @@ export class SyncPlan {
     return this.entries.map(e => {
       const direction = directionOf(e, action), parent = parentId(e.id), remote = side(e.remoteFacts), local = side(e.localFacts)
       const undecided = !e.folder && e.comparison && direction === 'none' && action === 'mirror'
-      const warning = e.mismatch ? 'A file on one side is a folder on the other' : undecided ? 'The files differ but have the same modification date' : undefined
+      const warning = e.unreadable ? `${e.unreadable} files on the server cannot be read. Files that exist only on this computer are left out.` : e.mismatch ? 'A file on one side is a folder on the other' : undecided ? 'The files differ but have the same modification date' : undefined
       return {
         id: e.id, ...(parent !== undefined && { parentId: parent }), name: e.name, folder: e.folder, ...(remote && { remote }), ...(local && { local }),
         direction, create: direction !== 'none' && (!e.remoteFacts || !e.localFacts), ...(warning && { warning }),
@@ -124,6 +127,7 @@ export class SyncPlan {
   async #compare(pair: Pair, action: SyncAction | undefined, workers: Workers<Pair>): Promise<void> {
     const run = this.#run
     const pairs = new Map<string, Pair>()
+    let unreadable = 0
     // The repetition of a failed step starts over.
     if (pair.remoteFacts) {
       const names = new LocalNames()
@@ -132,8 +136,14 @@ export class SyncPlan {
           if (!run.down.accept(item.name, isFolder(item)) || item.type === 'symlink') return
           const name = names.choose(item.name)
           pairs.set(LocalNames.key(name), { id: `${pair.id}/${key}`, name: item.name, parent: pair, remote: refOf(item), local: join(pair.local, name), remoteFacts: factsOf(item) })
-        })
+        }, () => { unreadable++ })
       } catch (e) { if (!isMissing(e)) throw e }
+    }
+    if (unreadable) {
+      this.#include(pair)
+      this.#entries.get(pair.id)!.unreadable = unreadable
+      for (let i = 0; i < unreadable; i++) run.progress.failed()
+      run.report(new BackendError('vault-failure', `${unreadable} files cannot be read. Local files next to them were not uploaded.`, { path: pair.remote.path }))
     }
     if (pair.localFacts) {
       for await (const batch of listLocal(pair.local)) {
@@ -141,6 +151,8 @@ export class SyncPlan {
           const name = remoteName(entry.name)
           if (entry.link || !run.up.accept(name, entry.facts.folder)) continue
           const other = pairs.get(LocalNames.key(entry.name))
+          // One of the unreadable entries may be this very file.
+          if (!other && unreadable) continue
           if (other) { other.localFacts = entry.facts; other.local = entry.path } else {
             pairs.set('/' + entry.name, {
               id: `${pair.id}/${entry.name}`, name: entry.name, parent: pair, local: entry.path, localFacts: entry.facts,

@@ -4,7 +4,7 @@ import type { Logger } from '../contracts/context.ts'
 import type { Host } from '../contracts/host.ts'
 import type { DiscoveryService, PreferenceStore, ProfileRegistry } from '../contracts/services.ts'
 import { Mutex } from '../util/async.ts'
-import { browseInterface, systemNetwork, type InterfaceBrowser, type Network } from './browser.ts'
+import { browseInterface, MAX_SERVICES, systemNetwork, type InterfaceBrowser, type Network } from './browser.ts'
 import { SERVICE_TYPES, serviceId, toHost } from './service.ts'
 
 export interface DiscoveryOptions {
@@ -22,8 +22,6 @@ const PREFERENCE = 'rendezvous.enable'
 const FIRST_QUERY = 1_000
 const LAST_QUERY = 20 * 60_000
 const RESOLVE_TIMEOUT = 3_000
-/** Any device can announce services; a flood of them must not fill the menu or the memory. */
-const MAX_SERVICES = 200
 const RETRY_FAILED = 10 * 60_000
 
 interface Entry {

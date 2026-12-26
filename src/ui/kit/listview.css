@@ -27,6 +27,11 @@
 .k-cell.k-center { justify-content: center; }
 .k-cell-text { min-width: 0; padding: 1px 2px 2px; overflow: hidden; text-overflow: ellipsis; }
 .k-headless .k-cell-text { flex: 1; }
+.k-cell-text:has(> .k-name) { display: flex; }
+/* Spaces are not collapsed: `report.pdf          .exe` has to look like what it is. Each part keeps its place in every script. */
+.k-name, .k-extension { white-space: pre; unicode-bidi: isolate; }
+.k-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.k-name ~ * { flex: none; }
 .k-row.k-sel { background: var(--face); color: var(--text); }
 .k-list-scroll:focus-within .k-row.k-sel, .k-row.k-drop { background: var(--select); color: var(--select-text); }
 .k-list-scroll:focus-within .k-row.k-sel > .k-first > .k-icon { opacity: .6; }

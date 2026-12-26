@@ -4,18 +4,20 @@ import { basename, dirname, joinPath, normalizePath, refOf } from '../../../core
 import type { BrowserState, Capabilities, DuckBridge } from '../../../shared/api.ts'
 import { DEFAULTS } from '../../../shared/defaults.ts'
 import { t, tn } from '../../../shared/i18n.ts'
+import { descriptorOf } from './bookmark-list.ts'
 import { filesAllowed } from './command-state.ts'
 import type { RemoteClipboard } from './clipboard.ts'
 import { dropKind, ITEMS_TYPE, serverKey, serverType } from './drop.ts'
 import type { DropKind, RemotePayload } from './drop.ts'
 import { directoryRef, isNavigable } from './items.ts'
+import { visibleText } from '../../kit/text.ts'
 import { duplicateName, localBasename, localJoin, localName, nameProblem } from './names.ts'
 import type { Platform } from './names.ts'
 import type { Prefs } from './prefs.ts'
 import { listingHtml } from './print.ts'
 import { topmost } from './rows.ts'
 import type { Session } from './session.ts'
-import type { FolderQuestion, Ui } from './ui.ts'
+import type { FolderQuestion, Question, Ui } from './ui.ts'
 
 export interface OperationsOptions { id: string; duck: Pick<DuckBridge, 'engine' | 'shell'>; session: Session; prefs: Prefs; ui: Ui; clipboard: RemoteClipboard; platform: Platform }
 /** More pages than this are only opened after a question. */
@@ -29,7 +31,7 @@ export function targetRef(item: RemoteItem): PathRef {
 
 /** `"a", "b" and 3 more` */
 export function nameList(items: { name: string }[], limit = 10): string {
-  const names = items.slice(0, limit).map(i => `\u2022 ${i.name}`)
+  const names = items.slice(0, limit).map(i => `\u2022 ${visibleText(i.name)}`)
   return [...names, ...(items.length > limit ? [tn(items.length - limit, '... and 1 more', '... and {0} more')] : [])].join('\n')
 }
 
@@ -78,7 +80,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
     return Number.isInteger(n) && n > 0 ? n : Number(DEFAULTS[key])
   }
   /** Asks unless switched off; the check box switches it off. */
-  async function confirm(key: string, question: { title: string; message: string; detail?: string; ok: string; icon?: 'warning' | 'question' }): Promise<boolean> {
+  async function confirm(key: string, question: Omit<Question, 'checkbox'>): Promise<boolean> {
     if (!prefs.bool(key)) return true
     const { ok, checked } = await ui.confirm({ icon: 'question', ...question, checkbox: t('Do not ask again') })
     if (ok && checked) prefs.set(key, 'false')
@@ -107,10 +109,10 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
     return Promise.all(paths.map(async local => {
       const stat = await shell.call('fs.stat', local)
       if (!stat.exists) throw new BackendError('local-not-found', undefined, { path: local })
-      return { remote: { path: joinPath(directory, localBasename(local)), type: stat.directory ? 'directory' : 'file' }, local }
+      return { remote: { path: joinPath(directory, localBasename(local, platform)), type: stat.directory ? 'directory' : 'file' }, local }
     }))
   }
-  async function upload(paths: string[], directory = target()!) {
+  async function upload(paths: string[], directory: PathRef) {
     if (!paths.length) return
     checkFolder(directory)
     await transfer({ kind: 'upload', host: connection().host, roots: await uploadRoots(paths, directory.path) })
@@ -121,8 +123,11 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
   }
   /** Start folder of a bookmark; asks when it has none. */
   async function folderOf(host: Host): Promise<string | undefined> {
-    if (host.defaultPath?.startsWith('/')) return normalizePath(host.defaultPath)
-    const path = await ui.text({ title: t('Upload'), message: t('Enter the folder on {0} that receives the files:', host.nickname || host.hostname), value: '/', ok: t('Upload'), icon: 'upload', validate: v => v.startsWith('/') ? undefined : t('Enter an absolute path.') })
+    const descriptor = descriptorOf(host, await engine.call('protocols.list'))
+    const usable = (path: string) => filesAllowed({ path: normalizePath(path), type: 'directory' }, descriptor)
+    if (host.defaultPath?.startsWith('/') && usable(host.defaultPath)) return normalizePath(host.defaultPath)
+    const problem = (path: string) => !path.startsWith('/') ? t('Enter an absolute path.') : usable(path) ? undefined : t('Files cannot be stored here. Enter a path that begins with a volume.')
+    const path = await ui.text({ title: t('Upload'), message: t('Enter the folder on {0} that receives the files:', host.nickname || host.hostname), value: '/', ok: t('Upload'), icon: 'upload', validate: problem })
     return path && normalizePath(path)
   }
   async function duplicate(items: RemoteItem[], directory: PathRef) {
@@ -132,23 +137,20 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
 
   const operations = {
     target, confirm,
-    async newFolder() {
-      const directory = target()!
+    async newFolder(directory: PathRef) {
       const answer = await ui.newFolder(folderQuestion(directory))
       if (!answer) return
       await call('files.mkdir', id, directory, answer.name, answer.region ? { region: answer.region } : {})
       reveal(directory)
     },
-    async newVault() {
-      const directory = target()!
+    async newVault(directory: PathRef) {
       const answer = await ui.newVault(folderQuestion(directory))
       if (!answer) return
       const { name, ...options } = answer
       await call('files.mkvault', id, directory, name, options)
       reveal(directory)
     },
-    async newFile() {
-      const directory = target()!
+    async newFile(directory: PathRef) {
       checkFolder(directory)
       const name = await ui.text({ title: t('New File'), message: t('Create a new empty file in {0}.', directory.path), value: t('Untitled') + '.txt', ok: t('Create'), icon: 'file-new', validate: newNameProblem(directory) })
       if (!name) return
@@ -187,7 +189,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
           message: t('Everything in the following volumes will be deleted for good, including all folders, old versions and unfinished uploads. This cannot be undone.'),
         })
         if (!ok) return
-      } else if (!await confirm('browser.delete.confirm', { title: t('Delete'), message: deleteMessage(capabilities, trash, old), detail, ok: t('Delete'), icon: 'warning' })) return
+      } else if (!await confirm('browser.delete.confirm', { title: t('Delete'), message: deleteMessage(capabilities, trash, old), detail, ok: t('Delete'), icon: 'warning', dangerous: !trash })) return
       await call('files.delete', id, items.map(targetRef), { trash })
     },
     async revert(items: RemoteItem[]) {
@@ -205,12 +207,11 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
 
     // ---- transfers
     upload,
-    async chooseUpload() {
+    async chooseUpload(directory: PathRef) {
       const { workdir } = session.store.get()
-      const directory = target()!
       const { host, descriptor } = connection()
       const directories = [directory, ...(workdir && workdir.path !== directory.path ? [workdir] : [])].filter(d => filesAllowed(d, descriptor))
-      const answer = await ui.upload({ directories, server: host.hostname })
+      const answer = await ui.upload({ directories, server: host.hostname, platform })
       if (answer) await upload(answer.paths, answer.directory)
     },
     /** Drop on a bookmark: uploads without opening the server in a window. */
@@ -245,23 +246,24 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
       const folder = path === '/' || defaultPath.endsWith('/')
       await transfer({ kind: 'download', host, roots: [{ remote: { path, type: folder ? 'directory' : 'file' }, ...(answer.folder && { local: localJoin(answer.folder, path === '/' ? host.hostname : basename(path), platform) }) }] })
     },
-    async synchronize(items: RemoteItem[]) {
+    async synchronize(folder: PathRef) {
       const { host } = connection()
-      const directory = items[0] ? directoryRef(items[0]) : session.store.get().workdir!
+      const directory = directoryRef(folder)
       const local = await ui.synchronize({ directory, server: host.hostname })
       if (local) await transfer({ kind: 'sync', host, roots: [{ remote: directory, local }] })
     },
 
     // ---- moving files around
-    async drop(kind: DropKind, payload: RemotePayload, directory: PathRef) {
+    /** Resolves false when the user declined. */
+    async drop(kind: DropKind, payload: RemotePayload, directory: PathRef): Promise<boolean> {
       const items = topmost(payload.items)
       if (kind === 'move') {
-        if (await confirm('browser.move.confirm', { title: t('Move'), message: t('Do you want to move the following files to {0}?', directory.path), detail: nameList(items), ok: t('Move') })) {
-          await call('files.move', id, items.map(targetRef), directory)
-        }
+        if (!await confirm('browser.move.confirm', { title: t('Move'), message: t('Do you want to move the following files to {0}?', directory.path), detail: nameList(items), ok: t('Move') })) return false
+        await call('files.move', id, items.map(targetRef), directory)
       } else if (kind === 'copy') await call('files.copy', id, items.map(targetRef), directory)
       else if (kind === 'duplicate') await duplicate(items, directory)
       else await copyBetween(payload, connection().host, directory.path)
+      return true
     },
     async copy(items: RemoteItem[], cut: boolean) {
       const { host } = connection()
@@ -270,8 +272,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
       const base = await engine.call('host.url', host, '/')
       await shell.call('clipboard.writeText', items.map(i => base.replace(/\/$/, '') + i.path).join('\n'))
     },
-    async paste() {
-      const directory = target()!
+    async paste(directory: PathRef) {
       const files = await shell.call('clipboard.readFiles')
       if (files.length) { await upload(files, directory); return }
       const payload = clipboard.read()
@@ -280,8 +281,8 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
       const { host, capabilities, descriptor } = connection()
       const kind = dropKind({ types: [ITEMS_TYPE, serverType(payload.host)], payload, copy: !payload.cut }, { host, directory, capabilities, descriptor })
       if (!kind) return
-      await operations.drop(kind, payload, directory)
-      if (payload.cut && serverKey(payload.host) === serverKey(host)) clipboard.write(undefined)
+      const done = await operations.drop(kind, payload, directory)
+      if (done && payload.cut && serverKey(payload.host) === serverKey(host)) clipboard.write(undefined)
     },
     /** Downloads to temporary files and hands them to the system's drag and drop. Resolves false when the button was released before. */
     async dragOut(items: RemoteItem[]): Promise<boolean> {

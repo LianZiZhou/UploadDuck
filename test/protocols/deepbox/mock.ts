@@ -48,6 +48,10 @@ export class MockDeepBox {
   storageOrigin: string | undefined
   infected = new Set<string>()
   before: ((call: Call) => number | undefined) | undefined
+  /** Requests that are executed, but whose answer gets lost. */
+  drop: ((call: Call) => boolean) | undefined
+  /** Result of the virus scan of prepared downloads. */
+  issue: { level: string; messageId: string; info?: string } | undefined
   readonly #servers: http.Server[] = []
 
   async start(): Promise<this> {
@@ -126,7 +130,9 @@ export class MockDeepBox {
       const status = this.before?.(call)
       if (status !== undefined) throw new Refused(status, `Status ${status}`)
       const operation = OPERATIONS.find(o => o.id === call.id)!
-      send(operation.status, this.#run(call))
+      const result = this.#run(call)
+      if (this.drop?.(call)) return void response.destroy()
+      send(operation.status, result)
     } catch (e) {
       if (!(e instanceof Refused)) { response.destroy(); return }
       if (e.status === 418) this.violations.push(`${request.method} ${request.url}: ${e.message}`)
@@ -286,6 +292,7 @@ export class MockDeepBox {
         const downloadId = ids.downloadId!
         if (download.polls++ === 0) return { downloadId, status: 'in-progress', progress: 50, logEntries: [] }
         if (this.infected.has(download.nodeId)) return { downloadId, status: 'ready-with-issues', logEntries: [{ level: 'error', messageId: 'avScan.virusFound' }] }
+        if (this.issue) return { downloadId, status: 'ready-with-issues', logEntries: [this.issue] }
         return { downloadId, status: 'ready', progress: 100, downloadUrl: this.#sign(this.#node(download.nodeId)), logEntries: [] }
       }
       case 'createAddress': {

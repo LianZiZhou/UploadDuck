@@ -1,7 +1,7 @@
 import type { Duplex } from 'node:stream'
 import { BackendError } from '../../core/errors.ts'
 import type { BackendErrorCode } from '../../core/errors.ts'
-import { string, uint32, uint64, uint8, WireReader } from './wire.ts'
+import { printable, string, uint32, uint64, uint8, WireReader } from './wire.ts'
 
 /** File attributes of SFTP version 3. Times are seconds. */
 export interface Attributes { size?: number; uid?: number; gid?: number; mode?: number; atime?: number; mtime?: number }
@@ -30,6 +30,8 @@ const ATTR = { size: 0x01, owner: 0x02, permissions: 0x04, times: 0x08 } as cons
 const BASE_LENGTH = 32768
 /** Larger requests do not make transfers faster. */
 const MAX_LENGTH = 255 * 1024
+/** Type and request number, or the version. */
+const MIN_PACKET = 5
 const MAX_PACKET = 16 * 1024 * 1024
 
 interface Pending { resolve(reply: { type: number; body: WireReader }): void; reject(e: BackendError): void; path: string | undefined; slow: boolean }
@@ -74,6 +76,8 @@ export class SftpClient {
     return client
   }
 
+  /** Why the channel cannot be used any more. */
+  get failure(): BackendError | undefined { return this.#failure }
   /** Ends all outstanding requests. */
   fail(reason: BackendError): void {
     this.#failure ??= reason
@@ -92,14 +96,20 @@ export class SftpClient {
   close(handle: Buffer, path?: string): Promise<void> { return this.#simple(REQUEST.close, [string(handle)], { slow: true, ...(path !== undefined && { path }) }) }
   /** Undefined at the end of the file. May return less than requested. */
   async read(handle: Buffer, offset: number, length: number, options?: RequestOptions): Promise<Buffer | undefined> {
-    return this.#request(REQUEST.read, [string(handle), uint64(offset), uint32(length)], { ...options, eof: true }).then(r => r && expectType(r, RESPONSE.data).string())
+    const reply = await this.#request(REQUEST.read, [string(handle), uint64(offset), uint32(length)], { ...options, eof: true })
+    const data = reply && expectType(reply, RESPONSE.data).string()
+    // Would shift everything that follows.
+    if (data && data.length > length) throw new BackendError('interoperability', 'The server sent more data than requested', { ...(options?.path !== undefined && { path: options.path }) })
+    return data
   }
   write(handle: Buffer, offset: number, data: Uint8Array, options?: RequestOptions): Promise<void> {
     return this.#simple(REQUEST.write, [uint32(handle.length), handle, uint64(offset), uint32(data.length), data], options)
   }
-  /** Undefined at the end of the directory. */
+  /** Undefined at the end of the directory, for which some servers send an empty list. */
   async readdir(handle: Buffer, options?: RequestOptions): Promise<DirectoryEntry[] | undefined> {
-    return this.#request(REQUEST.readdir, [string(handle)], { ...options, eof: true }).then(r => r && decodeNames(expectType(r, RESPONSE.name)))
+    const reply = await this.#request(REQUEST.readdir, [string(handle)], { ...options, eof: true })
+    const entries = reply && decodeNames(expectType(reply, RESPONSE.name))
+    return entries?.length ? entries : undefined
   }
 
   // ---- attributes
@@ -160,7 +170,7 @@ export class SftpClient {
     }
     const status = reply.body.uint32()
     // Servers of the first drafts send neither message nor language.
-    const message = reply.body.remaining > 4 ? reply.body.text() : ''
+    const message = reply.body.remaining > 4 ? printable(reply.body.text()) : ''
     if ((status === STATUS.ok && options.status) || (status === STATUS.eof && options.eof)) return undefined
     throw statusError(status, message, options.path)
   }
@@ -197,7 +207,7 @@ export class SftpClient {
     this.#buffered += chunk.length
     for (;;) {
       const length = this.#buffered < 4 ? undefined : this.#peekLength()
-      if (length !== undefined && (length > MAX_PACKET || length === 0)) return this.fail(new BackendError('interoperability', 'The server sent invalid SFTP data. A login script that prints text can cause this.'))
+      if (length !== undefined && (length > MAX_PACKET || length < MIN_PACKET)) return this.fail(new BackendError('interoperability', 'The server sent invalid SFTP data. A login script that prints text can cause this.'))
       if (length === undefined || this.#buffered < 4 + length) break
       const packet = new WireReader(this.#take(4 + length).subarray(4))
       const type = packet.uint8()

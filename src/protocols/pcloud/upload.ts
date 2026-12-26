@@ -1,22 +1,25 @@
+import { Transform, pipeline } from 'node:stream'
 import type { Readable } from 'node:stream'
 import type { MultipartFeature, MultipartUpload, OpOptions, PathRef, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
 import { basename, dirname } from '../../core/util/paths.ts'
-import { chunked, drain } from '../../core/util/streams.ts'
+import { abortable, chunked, drain } from '../../core/util/streams.ts'
 import type { CallOptions, Params, PCloudApi } from './api.ts'
 import type { Answer } from './errors.ts'
-import { dateParams, folderId } from './files.ts'
+import { dateParams, folderId, once } from './files.ts'
 import type { Checksums, Id, Metadata, MetadataAnswer } from './model.ts'
 import { attributesOf, bestChecksum } from './model.ts'
 
 /*
  * `uploadfile` takes a whole file. Files that are large or of unknown size go into an upload session: `upload_create`,
  * `upload_write` at an offset, `upload_info`, `upload_save`. The sessions are missing from the method reference; their
- * parameters are those used by pCloud's own Swift and PHP SDKs.
+ * parameters are those used by pCloud's own Swift and PHP SDKs and its C client.
  */
 
 const MIB = 1024 * 1024
 const CHUNK = 8 * MIB
+/** Documented for `uploadprogress`. */
+const UNKNOWN_UPLOAD = 1900
 
 interface UploadAnswer extends Answer { metadata: Metadata[]; checksums?: Checksums[] }
 interface UploadInfo extends Answer, Checksums { size: number }
@@ -34,6 +37,27 @@ function verify(path: string, size: number | undefined, sums: Checksums | undefi
 function resultOf(path: string, meta: Metadata, sums?: Checksums): WriteResult {
   const checksum = bestChecksum(sums)
   return { ref: { path, type: 'file', fileId: String(meta.fileid) }, attributes: { ...attributesOf(meta), ...(checksum && { checksum }) } }
+}
+
+/**
+ * Passes on exactly `size` bytes. The last chunk is held back until the source has ended, because the server stores the
+ * content as soon as the announced number of bytes has arrived.
+ */
+function exactly(source: Readable, size: number, signal?: AbortSignal): Readable {
+  let seen = 0
+  let last: Buffer | undefined
+  const wrong = () => new BackendError('interoperability', `Expected ${size} bytes, but the source has ${seen > size ? 'more' : `only ${seen}`}`)
+  const out = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      seen += chunk.length
+      if (seen > size) return callback(wrong())
+      const ready = last
+      last = chunk
+      callback(null, ready)
+    },
+    flush(callback) { if (seen === size) callback(null, last); else callback(wrong()) },
+  })
+  return pipeline(abortable(source, signal), out, () => { /* surfaced by the request */ })
 }
 
 /** Sends a file in one request. */
@@ -54,24 +78,36 @@ function emptyFile(path: string): CallOptions {
   return { method: 'POST', body: Buffer.from(body), headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } }
 }
 
+/** Calls a method of an upload session. One that the server does not know (any more) has to be started again. */
+async function inSession<T extends object>(api: PCloudApi, method: string, params: Params, options: CallOptions): Promise<T> {
+  try { return await api.call<T>(method, params, options) } catch (e) {
+    if ((e as BackendError).status !== UNKNOWN_UPLOAD) throw e
+    throw new BackendError('not-found', 'pCloud does not know this upload any more', { status: UNKNOWN_UPLOAD, ...(options.path !== undefined && { path: options.path }), cause: e })
+  }
+}
 async function begin(api: PCloudApi, path: string, options: WriteOptions): Promise<Id> {
   const params = options.size !== undefined ? { filesize: options.size } : {}
   return (await api.call<Answer & { uploadid: Id }>('upload_create', params, { signal: options.signal, path })).uploadid
 }
 async function send(api: PCloudApi, path: string, id: Id, offset: number, body: Readable | Uint8Array, size: number, signal?: AbortSignal): Promise<void> {
-  await api.call('upload_write', { uploadid: id, uploadoffset: offset }, { body, size, signal, path })
+  await inSession(api, 'upload_write', { uploadid: id, uploadoffset: offset }, { body, size, signal, path })
 }
 /** Turns an upload session into a file after checking that everything has arrived. */
 async function save(api: PCloudApi, path: string, id: Id, expected: Expected, dates: Params, options: OpOptions = {}): Promise<WriteResult> {
   const o = { signal: options.signal, path }
-  const info = await api.call<UploadInfo>('upload_info', { uploadid: id }, o)
+  const info = await inSession<UploadInfo>(api, 'upload_info', { uploadid: id }, o)
   verify(path, info.size, info, expected)
   const folder = await folderId(api, dirname(path), options)
-  const { metadata } = await api.call<MetadataAnswer>('upload_save', { uploadid: id, folderid: folder, name: basename(path), ...dates }, o)
+  const run = async () => (await inSession<MetadataAnswer>(api, 'upload_save', { uploadid: id, folderid: folder, name: basename(path), ...dates }, { ...o, retries: 0 })).metadata
+  // After a lost answer the session is gone, and the file has the contents of the session.
+  const metadata = await once(api, run, async () => {
+    const stored = await api.call<Checksums & MetadataAnswer>('checksumfile', { path }, o)
+    return info.sha1 && stored.sha1 === info.sha1 ? stored.metadata : undefined
+  }, options.signal)
   return resultOf(path, metadata, info)
 }
 async function discard(api: PCloudApi, path: string, id: Id, options: OpOptions = {}): Promise<void> {
-  await api.call('upload_delete', { uploadid: id }, { signal: options.signal, path }).catch(e => { if ((e as BackendError).code !== 'not-found') throw e })
+  await inSession(api, 'upload_delete', { uploadid: id }, { signal: options.signal, path }).catch(e => { if ((e as BackendError).code !== 'not-found') throw e })
 }
 
 /** Uploads a stream of unknown length in chunks; only one of them is in memory. */
@@ -80,7 +116,7 @@ async function writeUnknown(api: PCloudApi, path: string, source: Readable, opti
   let id: Id | undefined
   let size = 0
   try {
-    for await (const chunk of chunked(source, CHUNK)) {
+    for await (const chunk of chunked(abortable(source, signal), CHUNK)) {
       id ??= await begin(api, path, options)
       await send(api, path, id, size, chunk, chunk.length, signal)
       size += chunk.length
@@ -88,18 +124,22 @@ async function writeUnknown(api: PCloudApi, path: string, source: Readable, opti
     if (id === undefined) return await store(api, path, options, emptyFile(path))
     return await save(api, path, id, { ...options, size }, dateParams(options.modified, options.created), options)
   } catch (e) {
-    if (id !== undefined) await discard(api, path, id).catch(() => undefined) // the first error matters
+    const cleaned = id === undefined ? undefined : discard(api, path, id).catch(() => undefined) // the first error matters
+    if (!signal?.aborted) await cleaned
     throw e
-  } finally { source.destroy() }
+  }
 }
 
 export async function write(api: PCloudApi, file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
-  const { path } = file, { size } = options
-  if (size === undefined) return writeUnknown(api, path, source, options)
+  const { path } = file, { size, signal } = options
   try {
-    if (size > 0) return await store(api, path, options, { body: source, size })
-    await drain(source)
+    if (size === undefined) return await writeUnknown(api, path, source, options)
+    const body = exactly(source, size, signal)
+    if (size > 0) return await store(api, path, options, { body, size })
+    await drain(body)
     return await store(api, path, options, emptyFile(path))
+  } catch (e) {
+    throw signal?.aborted ? new BackendError('canceled') : toBackendError(e, { path })
   } finally { source.destroy() }
 }
 
@@ -115,7 +155,7 @@ export function multipart(api: PCloudApi): MultipartFeature {
       return { id: String(await begin(api, file.path, options)), file: { path: file.path, type: 'file' }, createdAt: Date.now(), state: Object.fromEntries(state.map(([k, v]) => [k, String(v)])) }
     },
     async uploadPart(upload, number, source, part) {
-      try { await send(api, pathOf(upload), upload.id, part.offset, source, part.size, part.signal) } finally { source.destroy() }
+      try { await send(api, pathOf(upload), upload.id, part.offset, exactly(source, part.size, part.signal), part.size, part.signal) } finally { source.destroy() }
       return { number, size: part.size }
     },
     complete(upload, parts, options) {

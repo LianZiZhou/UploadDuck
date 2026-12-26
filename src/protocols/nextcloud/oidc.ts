@@ -1,3 +1,4 @@
+import { parseIdToken } from '../../core/auth/oauth.ts'
 import type { OAuthConfig, OAuthTokens } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { OutgoingRequest } from '../../core/net/http.ts'
@@ -24,20 +25,27 @@ export async function resolveOAuth(http: DavHttp, server: string, config: OAuthC
   if (config.authorizationUrl && config.tokenUrl) return config
   const finger = await document<WebFinger>(http, `${server}/.well-known/webfinger?resource=${encodeURIComponent(server)}`, signal)
   const issuer = (finger?.links?.find(l => l.rel === ISSUER)?.href ?? server).replace(/\/$/, '')
+  const insecure = () => new BackendError('ssl-failure', 'The identity provider of the server does not use a secure connection.')
+  // The authorization address is opened in the browser, which would start other programs for other kinds of address.
+  const isWeb = (url: string) => /^https:\/\//i.test(url) || (server.startsWith('http:') && /^http:\/\//i.test(url))
+  if (!isWeb(issuer)) throw insecure()
   const provider = await document<Discovery>(http, `${issuer}/.well-known/openid-configuration`, signal)
   if (!provider?.authorization_endpoint || !provider.token_endpoint) {
     throw new BackendError('unsupported', 'The server does not offer a login with OpenID Connect. Choose Nextcloud or ownCloud and log in with an app password instead.')
   }
   const endpoints = [provider.authorization_endpoint, provider.token_endpoint]
-  if (server.startsWith('https:') && endpoints.some(e => !e.startsWith('https:'))) {
-    throw new BackendError('ssl-failure', 'The identity provider of the server does not use a secure connection.')
-  }
+  if (!endpoints.every(isWeb)) throw insecure()
   return {
     ...config, authorizationUrl: endpoints[0]!, tokenUrl: endpoints[1]!,
     scopes: config.scopes.filter(s => !provider.scopes_supported || provider.scopes_supported.includes(s)),
     // OpenID Connect only grants offline access, i.e. a refresh token, after asking for consent.
     authorizationParams: { prompt: 'consent', ...config.authorizationParams },
   }
+}
+
+/** Name for the bookmark. The login works without it. */
+export function accountOf({ idToken }: OAuthTokens): string | undefined {
+  try { return idToken === undefined ? undefined : parseIdToken(idToken).preferred_username } catch { return undefined }
 }
 
 /** Uploads cannot be repeated after a 401, so tokens are renewed this long before they expire. */

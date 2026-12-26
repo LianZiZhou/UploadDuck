@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import mime from 'mime'
 import type { OptionReader } from '../contracts/context.ts'
@@ -6,6 +5,7 @@ import type { ItemAttributes, PathRef, RemoteItem } from '../contracts/item.ts'
 import type { CustomVersioning } from '../contracts/services.ts'
 import type { Session, WriteOptions } from '../contracts/session.ts'
 import { BackendError, toBackendError } from '../errors.ts'
+import { temporaryName } from '../transfer/names.ts'
 import { basename, dirname, joinPath, refOf } from '../util/paths.ts'
 
 /** Whether two observations show the same content. Uses the strongest property both have. */
@@ -29,47 +29,72 @@ export async function statOrUndefined(session: Session, file: PathRef, signal?: 
   }
 }
 
-export interface ReplaceOptions { options: OptionReader; versioning: CustomVersioning; signal?: AbortSignal }
+export interface ReplaceOptions {
+  options: OptionReader
+  versioning: CustomVersioning
+  /** Part of the name of the temporary file, the same for all attempts of one upload. */
+  temporaryId: string
+  /** An earlier attempt has failed and may have done a part of the work. */
+  repeated?: boolean
+}
 
-/** Uploads a local file over `file` and keeps what the server knows about it. `current` is undefined when it was deleted meanwhile. */
-export async function replaceFile(session: Session, file: PathRef, current: RemoteItem | undefined, source: { path: string; size: number }, o: ReplaceOptions): Promise<void> {
-  const { features, descriptor } = session
+/**
+ * Uploads a local file over `file`, keeps what the server knows about it and returns its new address. `current` is undefined
+ * when it was deleted meanwhile.
+ */
+export async function replaceFile(session: Session, file: PathRef, current: RemoteItem | undefined, source: { path: string; size: number }, o: ReplaceOptions): Promise<PathRef> {
+  const { features, descriptor } = session, { versioning } = o
   if (!features.write) throw new BackendError('unsupported', 'The connection is read-only', { path: file.path })
-  const signal = o.signal ? { signal: o.signal } : {}
-  const write = async (target: PathRef, exists: boolean, attributes: Partial<WriteOptions>) => {
+  const write = async (target: PathRef, exists: boolean, attributes: Partial<WriteOptions>): Promise<PathRef> => {
     const content = createReadStream(source.path)
-    try { await features.write!(target, content, { ...attributes, size: source.size, exists, ...signal }) } finally { content.destroy() }
+    try { return (await features.write!(target, content, { ...attributes, size: source.size, exists })).ref } finally { content.destroy() }
   }
   const known = current?.attributes
   const contentType = known?.contentType ?? mime.getType(file.path) ?? undefined
   // Uploads replace the access control list; it is not part of ordinary listings.
-  const acl = current && descriptor.category === 'storage' ? known?.acl ?? await features.acl?.get(file, signal).catch(() => undefined) : undefined
+  const acl = current && descriptor.category === 'storage' ? known?.acl ?? await features.acl?.get(file).catch(() => undefined) : undefined
   const attributes: Partial<WriteOptions> = {
     ...(contentType !== undefined && { contentType }), ...(known?.metadata && { metadata: known.metadata }), ...(known?.mode !== undefined && { mode: known.mode }),
     ...(known?.storageClass !== undefined && { storageClass: known.storageClass }), ...(known?.encryption && { encryption: known.encryption }), ...(acl && { acl }),
   }
-  /** A repeated attempt may find that the previous one has moved the file already. */
-  const saveVersion = async () => {
-    if (current && o.versioning.enabled(session, file) && await statOrUndefined(session, file, o.signal)) await o.versioning.save(session, file, o.signal)
+  /** Keeps the current file as a version while `replace` puts the new one in its place. */
+  const keepingVersion = async <T>(replace: () => Promise<T>): Promise<T> => {
+    const present = current && versioning.enabled(session, file) ? await statOrUndefined(session, file) : undefined
+    // The earlier attempt has moved the old file already, or even stored the new one.
+    if (!present || (o.repeated && !sameRevision(present.attributes, current!.attributes))) return replace()
+    await versioning.save(session, file)
+    try { return await replace() } catch (e) {
+      // Nothing is lost, but the file would be missing at its place.
+      await restore().catch(() => undefined)
+      throw e
+    }
+  }
+  const restore = async () => {
+    const [latest] = await versioning.list(session, file)
+    if (!latest) return
+    if (await statOrUndefined(session, file)) await features.delete!.run([file])
+    await versioning.revert(session, latest)
   }
 
   // Servers with plain files show half-written content during an upload. Renaming would replace a link by a file.
-  const temporary: PathRef = { type: 'file', path: joinPath(dirname(file.path), o.options.getString('queue.upload.file.temporary.format', '{0}-{1}').replace('{0}', () => basename(file.path)).replace('{1}', () => randomUUID())) }
+  const temporary: PathRef = { type: 'file', path: joinPath(dirname(file.path), temporaryName(basename(file.path), o.options.getString('queue.upload.file.temporary.format', '{0}-{1}'), o.temporaryId)) }
   const indirect = current?.type === 'file' && (descriptor.category === 'server' || descriptor.category === 'local')
     && o.options.getBoolean('editor.upload.temporary', true) && features.delete && features.move?.supported(temporary, file)
   if (indirect) {
     try {
-      await write(temporary, false, attributes)
-      await saveVersion()
-      await features.move!.run(temporary, file, { overwrite: true, ...signal })
-      return
+      await write(temporary, o.repeated === true, attributes)
+      await keepingVersion(() => features.move!.run(temporary, file, { overwrite: true }))
+      return currentRef(file)
     } catch (e) {
       await features.delete!.run([temporary]).catch(() => undefined)
       // The folder may not allow new files although the file itself is writable.
-      const { code } = toBackendError(e)
-      if (o.signal?.aborted || !['access-denied', 'unsupported', 'conflict'].includes(code)) throw e
+      if (!['access-denied', 'unsupported', 'conflict'].includes(toBackendError(e).code)) throw e
     }
   }
-  await saveVersion().catch(e => { if (toBackendError(e).code !== 'access-denied') throw e })
-  await write(file, current !== undefined, attributes)
+  const direct = () => write(file, current !== undefined, attributes)
+  try { return await keepingVersion(direct) } catch (e) {
+    // Versions are refused where the folder does not allow new files.
+    if (toBackendError(e).code !== 'access-denied') throw e
+    return direct()
+  }
 }

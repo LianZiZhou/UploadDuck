@@ -1,55 +1,19 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import net from 'node:net'
 import { Readable } from 'node:stream'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AclEntry, Session } from '../../../src/core/contracts/index.ts'
-import { bufferStream, drain, readAll } from '../../../src/core/util/streams.ts'
+import { describe, expect, it, vi } from 'vitest'
+import type { AclEntry } from '../../../src/core/contracts/index.ts'
+import { drain } from '../../../src/core/util/streams.ts'
 import { protocol } from '../../../src/protocols/irods/index.ts'
 import { conformance, file, folder, listAll } from '../../support/conformance.ts'
-import type { TestContext, TestContextOptions } from '../../support/context.ts'
+import type { TestContextOptions } from '../../support/context.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 import type { MockOptions } from './mock/server.ts'
 import { MockIrods } from './mock/server.ts'
 import { ACCESS } from './mock/store.ts'
+import type { Setup } from './support.ts'
+import { ALICE, cleanup, connect, descriptor, HOME, PAM_PASSWORD, PARALLEL, put, reconnect, sessionFor, start, text, tls } from './support.ts'
 
-const tls = { cert: readFileSync('test/protocols/irods/fixtures/cert.pem', 'utf8'), key: readFileSync('test/protocols/irods/fixtures/key.pem', 'utf8') }
-const PAM_PASSWORD = 'p;a=s\\s word'
-const HOME = '/tempZone/home/alice'
-const descriptor = protocol.descriptors[0]!
-
-interface Setup { server?: MockOptions; host?: Parameters<typeof testHost>[1]; context?: TestContextOptions }
-const cleanup: (() => Promise<unknown>)[] = []
-afterEach(async () => {
-  vi.restoreAllMocks()
-  for (const step of cleanup.splice(0).reverse()) await step()
-})
-
-async function start(options: MockOptions = {}): Promise<MockIrods> {
-  const server = await new MockIrods(options).start()
-  cleanup.push(async () => {
-    // Closing the connection may trail the end of a test by a moment.
-    await vi.waitFor(() => expect(server.descriptors).toEqual([]))
-    expect(server.statements).toBe(0)
-    expect(server.violations).toEqual([])
-    await server.stop()
-  })
-  return server
-}
-function sessionFor(server: { port: number }, setup: Setup = {}): { session: Session; context: TestContext } {
-  const context = createTestContext({ credentials: { username: 'alice', password: 'secret' }, ...setup.context })
-  const session = protocol.createSession(testHost(descriptor, { port: server.port, region: 'tempZone', ...setup.host }), descriptor, context)
-  cleanup.push(() => session.close())
-  return { session, context }
-}
-async function connect(setup: Setup = {}): Promise<{ server: MockIrods; session: Session; context: TestContext }> {
-  const server = await start(setup.server)
-  const { session, context } = sessionFor(server, setup)
-  await session.connect()
-  return { server, session, context }
-}
-const put = (s: Session, path: string, data: string | Buffer, options = {}) => s.features.write!(file(path), bufferStream(data), { size: Buffer.byteLength(data), ...options })
-const text = async (s: Session, path: string, options = {}) => (await readAll(await s.features.read(file(path), options))).toString()
 const seconds = Date.UTC(2020, 1, 29, 12, 34, 56) / 1000
 
 for (const [version, options] of Object.entries<MockOptions>({ '4.3.2': {}, '5.0.2': { strictAccess: true }, '4.2.8': {}, '4.3.4 with TLS': { version: '4.3.4', tls, policy: 'CS_NEG_REQUIRE' } })) {
@@ -57,7 +21,7 @@ for (const [version, options] of Object.entries<MockOptions>({ '4.3.2': {}, '5.0
   conformance(`iRODS ${version}`, {
     connect: async () => {
       server = await new MockIrods({ version, ...options }).start()
-      const session = protocol.createSession(testHost(descriptor, { port: server.port, region: 'tempZone' }), descriptor, createTestContext({ credentials: { username: 'alice', password: 'secret' } }))
+      const session = protocol.createSession(testHost(descriptor, { port: server.port, region: 'tempZone' }), descriptor, createTestContext({ credentials: ALICE }))
       await session.connect()
       return session
     },
@@ -93,13 +57,22 @@ describe('iRODS connection', () => {
     }
     expect(server.calls.filter(c => c === 'GET_MISC_SVR_INFO')).toHaveLength(1)
   })
+  it('prefers the zone of the bookmark to those of the default path and the user name', async () => {
+    const { server, session } = await connect({ host: { region: 'tempZone', defaultPath: '/elsewhere/home/alice' }, context: { credentials: { username: 'carol#otherZone', password: 'carol' } } })
+    expect(server.logins[0]).toMatchObject({ proxyUser: 'carol', proxyRcatZone: 'otherZone' })
+    expect((await session.features.home()).path).toBe('/tempZone/home/carol#otherZone')
+    const alice = sessionFor(server, { host: { region: 'tempZone', defaultPath: '/elsewhere/home/alice' } })
+    await alice.session.connect()
+    expect(server.logins[1]).toMatchObject({ proxyUser: 'alice', proxyRcatZone: 'tempZone' })
+    expect((await alice.session.features.home()).path).toBe(HOME)
+  })
   it('logs in anonymously', async () => {
     const { server, session } = await connect({ context: { credentials: { anonymous: true } } })
     expect(server.logins[0]!.proxyUser).toBe('anonymous')
     expect((await session.features.home()).path).toBe('/tempZone/home/public')
   })
   it('prompts again after a wrong password and keeps secrets out of the transcript', async () => {
-    const { context } = await connect({ context: { credentials: { username: 'alice', password: 'wrong-password' }, answers: [{ username: 'alice', password: 'secret' }] } })
+    const { context } = await connect({ context: { credentials: { username: 'alice', password: 'wrong-password' }, answers: [ALICE] } })
     expect(context.prompts).toHaveLength(1)
     expect(context.prompts[0]!.reason).toContain('not correct')
     expect(JSON.stringify(context.lines)).not.toMatch(/wrong-password|secret|sha2:|[0-9a-f]{32}/)
@@ -118,7 +91,7 @@ describe('iRODS connection', () => {
     cleanup.push(async () => { server.close(); silent.close() })
     await vi.waitFor(() => expect(server.listening && silent.listening).toBe(true))
     await expect(sessionFor(server.address() as net.AddressInfo).session.connect()).rejects.toMatchObject({ code: 'interoperability' })
-    await expect(sessionFor(silent.address() as net.AddressInfo, { context: { credentials: { username: 'alice', password: 'secret' }, options: { 'connection.timeout.seconds': '1' } } }).session.connect()).rejects.toMatchObject({ code: 'connection-timeout' })
+    await expect(sessionFor(silent.address() as net.AddressInfo, { context: { credentials: ALICE, options: { 'connection.timeout.seconds': '1' } } }).session.connect()).rejects.toMatchObject({ code: 'connection-timeout' })
   })
   it('notices a lost connection', async () => {
     const { server, session } = await connect()
@@ -130,7 +103,7 @@ describe('iRODS connection', () => {
 })
 
 describe('iRODS negotiation', () => {
-  const policy = (value?: string): Setup['context'] => ({ credentials: { username: 'alice', password: 'secret' }, options: value ? { 'Client Server Negotiation': value } : {} })
+  const policy = (value?: string): Setup['context'] => ({ credentials: ALICE, options: value ? { 'Client Server Negotiation': value } : {} })
   it.each([
     ['CS_NEG_REQUIRE', 'CS_NEG_REQUIRE', true], ['CS_NEG_REQUIRE', 'CS_NEG_DONT_CARE', true], ['CS_NEG_DONT_CARE', 'CS_NEG_DONT_CARE', true], ['CS_NEG_DONT_CARE', 'CS_NEG_REFUSE', false],
     ['CS_NEG_REFUSE', 'CS_NEG_DONT_CARE', false], [undefined, 'CS_NEG_DONT_CARE', false], [undefined, 'CS_NEG_REQUIRE', true], [undefined, 'CS_NEG_REFUSE', false],
@@ -145,7 +118,7 @@ describe('iRODS negotiation', () => {
   })
   it('rejects untrusted certificates', async () => {
     const mock = await start({ policy: 'CS_NEG_REQUIRE', tls })
-    await expect(sessionFor(mock, { context: { credentials: { username: 'alice', password: 'secret' }, trust: false } }).session.connect()).rejects.toMatchObject({ code: 'certificate-rejected' })
+    await expect(sessionFor(mock, { context: { credentials: ALICE, trust: false } }).session.connect()).rejects.toMatchObject({ code: 'certificate-rejected' })
   })
 })
 
@@ -210,7 +183,7 @@ describe('iRODS catalog', () => {
     const alice = server.store.users.find(u => u.name === 'alice')!
     for (let i = 0; i < 300; i++) {
       const o = server.store.addObject(`${HOME}/f${String(i).padStart(3, '0')}`, alice)
-      const replica = { resource: 'demoResc', checksum: '', created: seconds, content: Buffer.alloc(0) }
+      const replica = { resource: 'demoResc', checksum: '', created: seconds, content: Buffer.alloc(0), stored: 0 }
       o.replicas = [
         { ...replica, number: 0, status: 0, size: 1, modified: seconds + 100 },
         { ...replica, number: 1, status: 1, size: 2, modified: seconds, resource: 'replResc', checksum: `sha2:${createHash('sha256').update('x').digest('base64')}` },
@@ -272,7 +245,7 @@ describe('iRODS transfers', () => {
   })
   it('uploads to the configured resource, and overwrites files where they are', async () => {
     for (const [region, options, resource] of [['tempZone:otherResc', {}, 'otherResc'], ['tempZone:otherResc', { 'Destination Resource': 'replResc' }, 'replResc']] as const) {
-      const { server, session } = await connect({ host: { region }, context: { credentials: { username: 'alice', password: 'secret' }, options } })
+      const { server, session } = await connect({ host: { region }, context: { credentials: ALICE, options } })
       await put(session, `${HOME}/new`, 'x')
       expect(server.store.objects.get(`${HOME}/new`)!.replicas.map(r => r.resource)).toEqual([resource])
       server.store.objects.get(`${HOME}/new`)!.replicas[0]!.resource = 'demoResc'
@@ -293,7 +266,7 @@ describe('iRODS transfers', () => {
     expect(server.file(`${HOME}/part`)!.toString()).toBe('0123456789')
   })
   it.each([['4.3.2', 3], ['4.2.8', 1]])('uploads large files over several connections on version %s', async (version, connections) => {
-    const { server, session } = await connect({ server: { version }, context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Threshold': '1000000', 'Parallel Transfer Buffer Size': '100000' } } })
+    const { server, session } = await connect({ server: { version }, context: { credentials: ALICE, options: { 'Parallel Transfer Threshold': '1000000', 'Parallel Transfer Buffer Size': '100000' } } })
     const data = randomBytes(3_456_789)
     let most = 0
     server.before = api => { if (api === 'DATA_OBJ_WRITE') most = Math.max(most, server.descriptors.length) }
@@ -306,42 +279,41 @@ describe('iRODS transfers', () => {
     expect(session.connected).toBe(true)
   })
   it('uploads over one connection when the others reach a different server', async () => {
-    const { server, session } = await connect({ server: { unknownTokens: true }, context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Threshold': '1000', 'Parallel Transfer Buffer Size': '1000' } } })
+    const { server, session } = await connect({ server: { unknownTokens: true }, context: { credentials: ALICE, options: { 'Parallel Transfer Threshold': '1000', 'Parallel Transfer Buffer Size': '1000' } } })
     const data = randomBytes(5000)
     await put(session, `${HOME}/large`, data)
     expect(server.file(`${HOME}/large`)!.equals(data)).toBe(true)
     await vi.waitFor(() => expect(server.peers.size).toBe(1))
   })
   it('releases the file when the source or a connection fails', async () => {
-    const { server, session } = await connect({ context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Threshold': '1000', 'Parallel Transfer Buffer Size': '1000' } } })
+    const { server, session } = await connect({ context: { credentials: ALICE, options: PARALLEL } })
     const failing = Readable.from((async function* () { yield randomBytes(3000); throw Object.assign(new Error('read error'), { code: 'EIO' }) })(), { objectMode: false })
     await expect(session.features.write!(file(`${HOME}/x`), failing, { size: 9000 })).rejects.toMatchObject({ code: 'local-io' })
-    expect(server.descriptors).toEqual([])
+    // Only a broken connection tells the server that the file is incomplete, so the next operation needs a new one.
+    expect(session.connected).toBe(false)
+    await vi.waitFor(() => expect(server.peers.size).toBe(0))
+    const second = await reconnect(server, PARALLEL)
     let writes = 0
     server.before = api => { if (api === 'DATA_OBJ_WRITE' && ++writes === 4) [...server.peers].at(-1)!.destroy() }
-    await expect(put(session, `${HOME}/y`, randomBytes(9000))).rejects.toMatchObject({ code: 'connection-lost' })
+    await expect(put(second, `${HOME}/y`, randomBytes(9000))).rejects.toMatchObject({ code: 'connection-lost' })
     server.before = undefined
-    await put(session, `${HOME}/y`, 'fine')
-    expect(session.connected).toBe(true)
+    await vi.waitFor(() => expect(server.peers.size).toBe(0))
+    await put(await reconnect(server), `${HOME}/y`, 'fine')
+    expect(server.file(`${HOME}/y`)!.toString()).toBe('fine')
   })
-  it('cancels transfers and keeps the connection', async () => {
-    const { server, session } = await connect({ context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Buffer Size': '1000' } } })
+  it('cancels a download and keeps the connection', async () => {
+    const { server, session } = await connect({ context: { credentials: ALICE, options: { 'Parallel Transfer Buffer Size': '1000' } } })
     await put(session, `${HOME}/x`, randomBytes(100_000))
     const download = new AbortController()
     const stream = await session.features.read(file(`${HOME}/x`), { signal: download.signal })
     stream.once('data', () => download.abort())
     await expect(drain(stream)).rejects.toMatchObject({ code: 'canceled' })
-    const upload = new AbortController()
-    let writes = 0
-    server.before = api => { if (api === 'DATA_OBJ_WRITE' && ++writes === 3) upload.abort() }
-    await expect(put(session, `${HOME}/y`, randomBytes(100_000), { signal: upload.signal })).rejects.toMatchObject({ code: 'canceled' })
-    server.before = undefined
     expect(session.connected).toBe(true)
     expect((await session.features.stat(file(`${HOME}/x`))).attributes.size).toBe(100_000)
     expect(server.logins).toHaveLength(1)
   })
   it('closes all connections of a cancelled parallel upload', async () => {
-    const { server, session } = await connect({ context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Threshold': '1000', 'Parallel Transfer Buffer Size': '1000' } } })
+    const { server, session } = await connect({ context: { credentials: ALICE, options: { 'Parallel Transfer Threshold': '1000', 'Parallel Transfer Buffer Size': '1000' } } })
     const upload = new AbortController()
     let writes = 0
     server.before = api => { if (api === 'DATA_OBJ_WRITE' && ++writes === 5) upload.abort() }
@@ -349,11 +321,11 @@ describe('iRODS transfers', () => {
     const source = new Readable({ read() { if (writes < 5) this.push(randomBytes(500)) } })
     await expect(session.features.write!(file(`${HOME}/x`), source, { size: 1_000_000, signal: upload.signal })).rejects.toMatchObject({ code: 'canceled' })
     expect(source.destroyed).toBe(true)
-    await vi.waitFor(() => expect(server.peers.size).toBe(1))
-    expect(session.connected).toBe(true)
+    await vi.waitFor(() => expect(server.peers.size).toBe(0))
+    expect(session.connected).toBe(false)
   })
   it('interleaves other requests with a download', async () => {
-    const { session } = await connect({ context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Parallel Transfer Buffer Size': '1000' } } })
+    const { session } = await connect({ context: { credentials: ALICE, options: { 'Parallel Transfer Buffer Size': '1000' } } })
     const data = randomBytes(20_000)
     await put(session, `${HOME}/x`, data)
     const parts: Buffer[] = []
@@ -382,17 +354,19 @@ describe('iRODS file management', () => {
     expect([...server.store.objects.keys()].sort()).toEqual([`${trash}/a`, `${trash}/dir/b`])
     await session.features.delete!.run([file(`${trash}/a`), folder(`${trash}/dir`)])
     expect(server.store.objects.size).toBe(0)
+    await put(session, `${HOME}/c`, 'x')
+    await session.features.delete!.trash!([file(`${HOME}/c`)])
+    expect([...server.store.objects.keys()]).toEqual([`${trash}/c`])
   })
   it('deletes permanently and acknowledges the progress of large removals', async () => {
-    const { server, session } = await connect({ context: { credentials: { username: 'alice', password: 'secret' }, options: { 'Delete Objects Permanently': 'yes' } } })
+    const { server, session } = await connect({ context: { credentials: ALICE, options: { 'Delete Objects Permanently': 'yes' } } })
     const alice = server.store.users.find(u => u.name === 'alice')!
     server.store.addCollection(`${HOME}/dir`, alice)
     for (let i = 0; i < 35; i++) server.store.addObject(`${HOME}/dir/${i}`, alice)
     await session.features.delete!.run([folder(`${HOME}/dir`)])
     expect(server.store.objects.size).toBe(0)
-    await put(session, `${HOME}/x`, 'x')
-    await session.features.delete!.trash!([file(`${HOME}/x`)])
-    expect([...server.store.objects.keys()]).toEqual(['/tempZone/trash/home/alice/x'])
+    // The transfer engine and the browser prefer the trash wherever there is one.
+    expect(session.features.delete!.trash).toBeUndefined()
   })
   it.each(['4.3.2', '4.2.8'])('only replaces rename and copy targets on request, version %s', async version => {
     const { server, session } = await connect({ server: { version } })

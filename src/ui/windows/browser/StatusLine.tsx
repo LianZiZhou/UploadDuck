@@ -1,5 +1,5 @@
 import { t, tn } from '../../../shared/i18n.ts'
-import { Icon, ProgressBar, showMessageBox, StatusBar } from '../../kit/index.ts'
+import { Icon, ProgressBar, showMessageBox, StatusBar, visibleText } from '../../kit/index.ts'
 import { formatSize } from '../shared/format.ts'
 import { filterHosts } from './bookmark-list.ts'
 import { useBookmarks, useController, useSession, useWindowState } from './context.ts'
@@ -31,7 +31,7 @@ export function StatusLine() {
     })
   }
   return <StatusBar panels={[
-    { id: 'message', content: hint ?? (message || idle) },
+    { id: 'message', content: visibleText(hint ?? (message || idle)) },
     ...(working ? [{ id: 'activity', width: 92, content: <span className="ub-activity"><ProgressBar width={62} /><button type="button" className="ub-stop" tabIndex={-1} aria-label={t('Stop')} onClick={() => { void run('go.stop') }}><Icon name="stop" title={t('Stop')} /></button></span> }] : []),
     { id: 'count', width: 170, content: count },
     { id: 'secure', width: 40, content: connection && <Icon name={connection.secure ? 'lock' : 'unlock'} title={connection.secure ? t('Encrypted connection') : t('Connection is not encrypted')} />, ...(connection && { onClick: showSecurity }) },

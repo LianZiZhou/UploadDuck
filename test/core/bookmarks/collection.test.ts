@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -12,7 +13,8 @@ import type { PlistDict } from '../../../src/core/plist/index.ts'
 let dir: string
 let open: HostCollection[] = []
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'uduck-bookmarks-')) })
-afterEach(() => { for (const c of open) c.close(); open = []; rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
+// Not synchronous: the watchers release the folder in the event loop.
+afterEach(async () => { for (const c of open) c.close(); open = []; await rm(dir, { recursive: true, force: true, maxRetries: 10 }) })
 const paths = () => createAppPaths({ support: dir })
 const load = async (create: typeof createBookmarks = createBookmarks, options = {}) => { const c = create(paths(), options); open.push(c); await c.load(); return c }
 const host = (nickname: string, more: Partial<Host> = {}): Host => ({ uuid: '', protocol: 'ftp', hostname: `${nickname}.example.net`, port: 21, nickname, ...more })
@@ -76,7 +78,29 @@ describe('bookmarks', () => {
     await c.save({ ...c.get('u1')!, nickname: 'one again' })
     expect([readFileSync(join(folder(), 'u1.duck'), 'utf8'), readFileSync(join(folder(), 'u4.duck'), 'utf8')]).toEqual([DAMAGED, DAMAGED])
     expect(names(await load()).sort()).toEqual(['four', 'one again', 'three', 'two'])
-    expect(damaged.mock.calls).toEqual([[join(folder(), 'u1.duck')], [join(folder(), 'u4.duck')]])
+    await vi.waitFor(() => expect(damaged.mock.calls.flat().sort()).toEqual([join(folder(), 'u1.duck'), join(folder(), 'u4.duck')]), 8000)
+  })
+  it('reports an old damaged file at once', async () => {
+    mkdirSync(folder())
+    writeFileSync(join(folder(), 'old.duck'), 'x')
+    utimesSync(join(folder(), 'old.duck'), new Date(0), new Date(0))
+    const onDamaged = vi.fn()
+    const c = await load(createBookmarks, { onDamaged })
+    expect(onDamaged.mock.calls).toEqual([[join(folder(), 'old.duck')]])
+    await c.save(host('a'))
+    expect(onDamaged).toHaveBeenCalledTimes(1)
+  })
+  it('gives other programs time to finish a file', async () => {
+    const onDamaged = vi.fn()
+    const c = await load(createBookmarks, { onDamaged })
+    const complete = buildPlist({ Protocol: 'ftp', Port: '21', Hostname: 'h', UUID: 'slow', Nickname: 'slow' })
+    writeFileSync(join(folder(), 'slow.duck'), complete.slice(0, 100))
+    await new Promise(r => setTimeout(r, 400))
+    expect(names(c)).toEqual([])
+    writeFileSync(join(folder(), 'slow.duck'), complete)
+    await vi.waitFor(() => expect(names(c)).toEqual(['slow']), 5000)
+    await new Promise(r => setTimeout(r, 1500))
+    expect(onDamaged).not.toHaveBeenCalled()
   })
   it('does not overwrite a file that was damaged in the meantime', async () => {
     const c = await load()

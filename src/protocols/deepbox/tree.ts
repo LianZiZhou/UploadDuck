@@ -98,12 +98,21 @@ export class Tree {
     if (count <= MAX_CACHED_NODES && changes === this.#changes.get(ref.path)) this.#listings.set(ref.path, { until: Date.now() + LISTING_LIFETIME, nodes })
   }
 
+  /**
+   * A remembered id is only taken for granted when the caller names it, too. Otherwise the server is asked whether it still belongs
+   * to the path: the folder may have another name by now or be in the trash, and accepts files nevertheless.
+   */
   async folder(ref: PathRef, signal?: AbortSignal): Promise<Folder> {
     const area = await this.area(ref.path, signal)
     if (depthOf(ref.path) === 3) return area
-    const known = ref.fileId ?? this.#folders.get(ref.path)
-    if (known !== undefined) return { ...area, nodeId: known }
-    const node = (await this.matches(ref.path, signal)).find(n => n.type === 'folder')
+    if (ref.fileId !== undefined) return { ...area, nodeId: ref.fileId }
+    const known = this.#folders.get(ref.path)
+    if (known !== undefined) {
+      if (await this.#current(known, ref.path, signal)) return { ...area, nodeId: known }
+      // The change may concern any folder above.
+      this.forget(ref.path.split('/').slice(0, 5).join('/'))
+    }
+    const node = (await this.matches(ref.path, signal, true)).find(n => n.type === 'folder')
     if (!node) throw new BackendError('not-found', undefined, { path: ref.path })
     this.#folders.set(ref.path, node.nodeId)
     return { ...area, nodeId: node.nodeId }
@@ -116,17 +125,9 @@ export class Tree {
     const listing = this.#listings.get(parent)
     const remembered = listing && listing.until > Date.now() ? listing.nodes.get(name) : undefined
     if (remembered?.length || (listing && listing.until > Date.now() && !fresh)) return remembered ?? []
-    const scan = async () => {
-      const found: Node[] = []
-      for await (const page of this.children({ path: parent, type: 'directory' }, signal)) found.push(...page.filter(n => toSegment(n.displayName) === name))
-      return found
-    }
-    try { return await scan() } catch (e) {
-      // The folder may have been replaced by another one with the same name.
-      if (toBackendError(e).code !== 'not-found' || !this.#folders.has(parent)) throw e
-      this.forget(parent)
-      return scan()
-    }
+    const found: Node[] = []
+    for await (const page of this.children({ path: parent, type: 'directory' }, signal)) found.push(...page.filter(n => toSegment(n.displayName) === name))
+    return found
   }
 
   /**
@@ -135,14 +136,14 @@ export class Tree {
    */
   async node(ref: PathRef, signal?: AbortSignal, any = false): Promise<Node> {
     const { path, fileId } = ref
-    const { area } = await this.area(path, signal)
+    await this.area(path, signal)
     if (depthOf(path) < 4) throw new BackendError('unsupported', 'Boxes and their base folders cannot be changed here', { path })
     // The second attempt reads the folder again after a remembered node turned out to be gone.
     for (let attempt = 0; attempt < 2; attempt++) {
       const nodes = fileId === undefined ? await this.matches(path, signal, true) : []
       if (nodes.length > 1 && !any) throw new BackendError('conflict', `There are ${nodes.length} items named ${basename(path)} in this folder`, { path })
       const id = fileId ?? nodes[0]?.nodeId
-      const node = id === undefined ? undefined : await this.#current(id, path, area, signal)
+      const node = id === undefined ? undefined : await this.#current(id, path, signal)
       if (node) return node
       if (id === undefined) break
       this.forget(path)
@@ -153,11 +154,11 @@ export class Tree {
     throw new BackendError('not-found', undefined, { path })
   }
 
-  /** Undefined when the node was deleted or renamed. */
-  async #current(nodeId: string, path: string, area: AreaName, signal?: AbortSignal): Promise<Node | undefined> {
+  /** Undefined when the node was deleted, renamed or moved. */
+  async #current(nodeId: string, path: string, signal?: AbortSignal): Promise<Node | undefined> {
     try {
-      const { node } = await this.#api.json<{ node: Node }>({ resource: `nodes/${nodeId}/info`, ...(signal && { signal }) })
-      return toSegment(node.displayName) === basename(path) && (!node.deleted || area === 'Trash') ? node : undefined
+      const info = await this.#api.json<{ node: Node; path: NodeContent['path'] }>({ resource: `nodes/${nodeId}/info`, ...(signal && { signal }) })
+      return await this.#isAt(info, path, signal) ? info.node : undefined
     } catch (e) {
       const { code } = toBackendError(e)
       if (code === 'not-found') return undefined
@@ -168,19 +169,36 @@ export class Tree {
     }
   }
 
+  /** Whether the server has a node at `path`. */
+  async #isAt({ node, path: { segments } }: { node: Node; path: NodeContent['path'] }, path: string, signal?: AbortSignal): Promise<boolean> {
+    const area = await this.area(path, signal)
+    if (toSegment(node.displayName) !== basename(path) || (node.deleted && area.area !== 'Trash')) return false
+    const roots = Object.values(area.box.roots)
+    const root = segments.findLastIndex(s => roots.includes(s.nodeId))
+    // Without the base folder in it the path tells nothing.
+    if (root < 0) return true
+    const above = segments.slice(root + 1).filter(s => s.nodeId !== node.nodeId).map(s => toSegment(s.displayName))
+    return above.join('/') === path.split('/').slice(4, -1).join('/') && segments[root]!.nodeId === await this.#rootId(area, signal)
+  }
+
   /** Node id of a folder, also for base folders. */
   async folderId(ref: PathRef, signal?: AbortSignal): Promise<string> {
     const folder = await this.folder(ref, signal)
     if (folder.nodeId !== undefined) return folder.nodeId
-    const address = addressOf(folder)
+    const id = await this.#rootId(folder, signal)
+    if (id === undefined) throw new BackendError('interoperability', 'DeepBox did not report the id of the folder', { path: ref.path })
+    return id
+  }
+
+  async #rootId({ box, area }: Folder, signal?: AbortSignal): Promise<string | undefined> {
+    const address = addressOf({ box, area })
     let id = this.#rootIds.get(address)
     if (id === undefined) {
       const { path } = await this.#api.json<NodeContent>({ resource: address, query: { offset: 0, limit: 1 }, ...(signal && { signal }) })
       // The names of the roots are not documented, but the path of the base folder leads through its own one only.
-      const roots = new Set(Object.values(folder.box.roots))
-      id = path.segments.findLast(s => roots.has(s.nodeId))?.nodeId
-      if (id === undefined) throw new BackendError('interoperability', 'DeepBox did not report the id of the folder', { path: ref.path })
-      this.#rootIds.set(address, id)
+      const roots = Object.values(box.roots)
+      id = path.segments.findLast(s => roots.includes(s.nodeId))?.nodeId
+      if (id !== undefined) this.#rootIds.set(address, id)
     }
     return id
   }

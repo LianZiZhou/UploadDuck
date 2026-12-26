@@ -5,20 +5,21 @@ import type {
 } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
+import { runOnce } from '../../core/util/async.ts'
 import { globToRegExp } from '../../core/util/glob.ts'
 import { isDescendant, isFolder, isRoot, joinPath, makeItem, refOf } from '../../core/util/paths.ts'
 import { emptyStream } from '../../core/util/streams.ts'
 import type { PCloudApi } from './api.ts'
 import type { Answer } from './errors.ts'
 import type { Checksums, Id, Metadata, MetadataAnswer } from './model.ts'
-import { addressOf, bestChecksum, revisionOf, toItem, TRASHED } from './model.ts'
+import { addressOf, bestChecksum, revisionOf, toItem, TRASHED, trashedId } from './model.ts'
 
 type RelocateOptions = OpOptions & { overwrite?: boolean }
 
 export async function* list(api: PCloudApi, directory: PathRef, options: ListOptions = {}): AsyncGenerator<RemoteItem[]> {
   const trashed = directory.versionId === TRASHED
   const { metadata } = await api.call<MetadataAnswer>(trashed ? 'trash_list' : 'listfolder', {
-    ...addressOf(directory), ...(options.versions && !trashed && { showdeleted: 1 }),
+    ...(trashed ? trashedId(directory) : addressOf(directory)), ...(options.versions && !trashed && { showdeleted: 1 }),
   }, { signal: options.signal, path: directory.path })
   yield (metadata.contents ?? []).map(child => toItem(joinPath(directory.path, child.name), child))
 }
@@ -31,12 +32,32 @@ export async function folderId(api: PCloudApi, path: string, options: OpOptions 
   return isRoot(path) ? 0 : (await folderMetadata(api, { path, type: 'directory' }, options)).folderid!
 }
 
-export async function stat(api: PCloudApi, ref: PathRef, options: OpOptions = {}): Promise<RemoteItem> {
-  const { path } = ref
+/** Current metadata of a file or folder that is neither deleted nor of the other kind. */
+async function metadataFor(api: PCloudApi, ref: PathRef, options: OpOptions = {}): Promise<Metadata> {
   const metadata = isFolder(ref) ? await folderMetadata(api, ref, options)
-    : (await api.call<MetadataAnswer>('stat', addressOf(ref), { signal: options.signal, path })).metadata
-  if (metadata.isdeleted || metadata.isfolder !== isFolder(ref)) throw new BackendError('not-found', undefined, { path })
-  return toItem(path, metadata)
+    : (await api.call<MetadataAnswer>('stat', addressOf(ref), { signal: options.signal, path: ref.path })).metadata
+  if (metadata.isdeleted || metadata.isfolder !== isFolder(ref)) throw new BackendError('not-found', undefined, { path: ref.path })
+  return metadata
+}
+
+export async function stat(api: PCloudApi, ref: PathRef, options: OpOptions = {}): Promise<RemoteItem> {
+  return toItem(ref.path, await metadataFor(api, ref, options))
+}
+
+async function find(api: PCloudApi, ref: PathRef, options: OpOptions): Promise<RemoteItem | undefined> {
+  try { return await stat(api, ref, options) } catch (e) {
+    if ((e as BackendError).code === 'not-found') return undefined
+    throw e
+  }
+}
+/** The ref with an id, which stays the same when the item is renamed, by us or by others. */
+async function identified(api: PCloudApi, ref: PathRef, options: OpOptions): Promise<PathRef> {
+  return ref.fileId === undefined ? stat(api, ref, options) : ref
+}
+
+/** For requests that would fail when they are repeated after the server has executed them. */
+export function once<T>(api: PCloudApi, run: () => Promise<T>, check: () => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
+  return runOnce(run, check, { retries: api.retries, ...(signal && { signal }) })
 }
 
 /** Failures of the connection reach the reader as BackendErrors, and a reader that stops closes the connection. */
@@ -77,37 +98,50 @@ export async function mkdir(api: PCloudApi, directory: PathRef, options: OpOptio
   return toItem(path, (await api.call<MetadataAnswer>('createfolder', { path }, { signal: options.signal, path })).metadata)
 }
 
-function assertNotInside(target: PathRef, source: PathRef): void {
-  if (target.path === source.path || isDescendant(target.path, source.path)) {
+function assertApart(source: PathRef, target: PathRef): void {
+  const folder = isFolder(source)
+  if (target.path === source.path || (folder && isDescendant(target.path, source.path))) {
     throw new BackendError('invalid-argument', 'The target is the source itself or inside of it', { path: target.path })
   }
+  if (folder && isDescendant(source.path, target.path)) throw new BackendError('invalid-argument', 'A folder cannot be replaced by something inside of it', { path: target.path })
+}
+
+async function rename(api: PCloudApi, item: PathRef, path: string, signal?: AbortSignal): Promise<RemoteItem> {
+  const run = async () => {
+    const { metadata } = await api.call<MetadataAnswer>(isFolder(item) ? 'renamefolder' : 'renamefile', { ...addressOf(item), topath: path }, { signal, path, retries: 0 })
+    return toItem(path, metadata)
+  }
+  return once(api, run, async () => {
+    const found = await find(api, { path, type: item.type }, signal ? { signal } : {})
+    return found?.fileId === item.fileId ? found : undefined
+  }, signal)
+}
+
+async function removeById(api: PCloudApi, item: PathRef, signal?: AbortSignal): Promise<void> {
+  const run = async () => { await api.call(isFolder(item) ? 'deletefolderrecursive' : 'deletefile', addressOf(item), { signal, path: item.path, retries: 0 }); return true }
+  await once(api, run, async () => await find(api, item, signal ? { signal } : {}) ? undefined : true, signal)
 }
 
 export async function move(api: PCloudApi, source: PathRef, target: PathRef, options: RelocateOptions = {}): Promise<RemoteItem> {
   const { signal, overwrite } = options, { path } = target
-  assertNotInside(target, source)
-  const folder = isFolder(source)
-  // Files replace each other without asking.
-  if (!folder && !overwrite && await exists(api, { path, type: 'file' }, options)) throw new BackendError('conflict', 'A file with this name already exists', { path })
-  const rename = () => api.call<MetadataAnswer>(folder ? 'renamefolder' : 'renamefile', { ...addressOf(source), topath: path }, { signal, path })
-  try { return toItem(path, (await rename()).metadata) } catch (e) {
-    if (!folder || !overwrite || (e as BackendError).code !== 'conflict') throw e
-    await api.call('deletefolderrecursive', { path }, { signal, path })
-    return toItem(path, (await rename()).metadata)
-  }
-}
-
-async function exists(api: PCloudApi, ref: PathRef, options: OpOptions): Promise<boolean> {
-  try { await stat(api, ref, options); return true } catch (e) {
-    if ((e as BackendError).code === 'not-found') return false
-    throw e
-  }
+  assertApart(source, target)
+  const item = await identified(api, source, options)
+  const existing = await find(api, { path, type: isFolder(source) ? 'directory' : 'file' }, options)
+  if (existing?.fileId === item.fileId) return existing! // somebody else was faster
+  if (existing && !overwrite) throw new BackendError('conflict', 'A file with this name already exists', { path })
+  if (!existing || !isFolder(source)) return rename(api, item, path, signal) // files replace each other in one step
+  const aside = `${path.slice(0, path.lastIndexOf('/') + 100)}.${crypto.randomUUID()}`
+  await rename(api, existing, aside, signal)
+  let moved: RemoteItem
+  try { moved = await rename(api, item, path, signal) } catch (e) { await rename(api, existing, path); throw e }
+  await removeById(api, existing, signal)
+  return moved
 }
 
 /** With `overwrite` files are replaced and folders are merged. */
 export async function copy(api: PCloudApi, source: PathRef, target: PathRef, options: RelocateOptions = {}): Promise<RemoteItem> {
   const { signal, overwrite } = options, { path } = target
-  assertNotInside(target, source)
+  assertApart(source, target)
   const o = { signal, path }
   const keep = overwrite ? {} : { noover: 1 }
   if (!isFolder(source)) {
@@ -121,19 +155,15 @@ export async function copy(api: PCloudApi, source: PathRef, target: PathRef, opt
 
 /** The server moves deleted files to the trash. `clearable` tells whether this login may also remove them from there. */
 export function deletion(api: PCloudApi, clearable: boolean): DeleteFeature {
-  const clear = (ref: PathRef, id: Id, signal?: AbortSignal) => api.call('trash_clear', { [isFolder(ref) ? 'folderid' : 'fileid']: id }, { signal, path: ref.path })
+  const clear = (ref: PathRef, signal?: AbortSignal) => api.call('trash_clear', trashedId(ref), { signal, path: ref.path })
   const remove = async (ref: PathRef, permanently: boolean, signal?: AbortSignal) => {
-    const { path } = ref
+    const { path, versionId } = ref
     if (isRoot(ref)) throw new BackendError('unsupported', 'The root folder cannot be deleted', { path })
-    if (ref.versionId === TRASHED && clearable) { await clear(ref, ref.fileId!, signal); return }
-    if (ref.versionId !== undefined) throw new BackendError('unsupported', ref.versionId === TRASHED ? 'pCloud does not allow applications to empty the trash' : 'pCloud cannot delete single revisions', { path })
-    // Only the id finds the item in the trash; the answer for folders does not include it.
-    let id: Id
-    if (isFolder(ref)) {
-      id = ref.fileId ?? await folderId(api, path, signal && { signal })
-      await api.call('deletefolderrecursive', { folderid: id }, { signal, path })
-    } else id = (await api.call<MetadataAnswer>('deletefile', addressOf(ref), { signal, path })).metadata.fileid!
-    if (permanently) await clear(ref, id, signal).catch(e => { if ((e as BackendError).code !== 'not-found') throw e })
+    if (versionId === TRASHED && clearable) { await clear(ref, signal); return }
+    if (versionId !== undefined) throw new BackendError('unsupported', versionId === TRASHED ? 'pCloud does not allow applications to empty the trash' : 'pCloud cannot delete single revisions', { path })
+    const item = await identified(api, ref, signal ? { signal } : {})
+    await removeById(api, item, signal)
+    if (permanently) await clear({ ...refOf(item), versionId: TRASHED }, signal).catch(e => { if ((e as BackendError).code !== 'not-found') throw e })
   }
   const each = (permanently: boolean): DeleteFeature['run'] => async (items, options = {}) => {
     for (const item of items) {
@@ -144,15 +174,18 @@ export function deletion(api: PCloudApi, clearable: boolean): DeleteFeature {
   return { recursive: true, run: each(clearable), trash: each(false) }
 }
 
-/** Dates are set by copying a file onto itself, which changes nothing else. */
+/**
+ * Dates are set by copying a file onto itself, which changes nothing else. The target is given as the server knows it,
+ * because at the old path of a renamed file there may be another one now.
+ */
 export async function setTimes(api: PCloudApi, item: PathRef, times: { modified?: number; created?: number }, options: OpOptions = {}): Promise<void> {
-  const { path } = item
+  const { path } = item, { created } = times
   if (isFolder(item)) throw new BackendError('unsupported', 'pCloud cannot change the dates of folders', { path })
-  const { created } = times
+  if (times.modified === undefined && created === undefined) return
+  const { fileid, parentfolderid, name, modified = 0 } = await metadataFor(api, item, options)
   // The creation date is only accepted together with the modification date.
-  const modified = times.modified ?? (created !== undefined ? (await stat(api, item, options)).attributes.modified : undefined)
-  if (modified === undefined) return
-  await api.call('copyfile', { ...addressOf(item), topath: path, ...dateParams(modified, created) }, { signal: options.signal, path })
+  const dates = dateParams(times.modified ?? modified * 1000, created)
+  await api.call('copyfile', { fileid, tofolderid: parentfolderid, toname: name, ...dates }, { signal: options.signal, path })
 }
 
 export function dateParams(modified?: number, created?: number): { mtime?: number; ctime?: number } {
@@ -187,7 +220,8 @@ export function versioning(api: PCloudApi, readOnly = false): VersioningFeature 
 async function revert(api: PCloudApi, version: PathRef, options: OpOptions = {}): Promise<void> {
   const { path, versionId } = version
   if (versionId === undefined) throw new BackendError('invalid-argument', 'This is the current version', { path })
-  await api.call(versionId === TRASHED ? 'trash_restore' : 'revertrevision', { ...addressOf(version), ...revisionOf(version) }, { signal: options.signal, path })
+  const trashed = versionId === TRASHED
+  await api.call(trashed ? 'trash_restore' : 'revertrevision', trashed ? trashedId(version) : { ...addressOf(version), ...revisionOf(version) }, { signal: options.signal, path })
 }
 
 /** A recursive listing is a single request and cheap for the server, according to the documentation. */

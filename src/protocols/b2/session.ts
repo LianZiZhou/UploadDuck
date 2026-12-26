@@ -33,10 +33,10 @@ export class B2Session extends BaseSession {
     await this.authenticate({
       title: 'Backblaze B2', fields: { username: { label: 'Application Key ID' }, password: { label: 'Application Key', secret: true }, save: true },
     }, c => Boolean(c.username && c.password), c => client.authorize(c.username ?? '', c.password ?? '', signal))
-    const { options } = this.context
+    const { options, login } = this.context
     const buckets = new Buckets(client)
     const files = new Files(client, buckets, Math.min(options.getNumber('b2.listing.chunksize', 1000), 10_000))
-    this.#features = createFeatures({ client, buckets, files, uploader: new Uploader(client), options }, this.host.readOnly === true)
+    this.#features = createFeatures({ client, buckets, files, uploader: new Uploader(client), options, confirm: login.confirm }, this.host.readOnly === true)
   }
 
   protected async shutdown(): Promise<void> { this.#client?.close() }
@@ -60,9 +60,9 @@ function createFeatures(b2: B2Services, readOnly: boolean): SessionFeatures {
     },
     urls: (file, options) => urls(b2, file, options),
     metadata: metadataFeature(b2, change('writeFiles', 'readFiles')),
-    versioning: versioningFeature(b2, { revert: change('writeFiles', 'readFiles'), delete: change('deleteFiles') }),
+    versioning: versioningFeature(b2, { revert: change('writeFiles', 'readFiles'), delete: change('deleteFiles'), configure: change('listBuckets', 'writeBuckets') }),
     ...(can('shareFiles') && { share: shareFeature(b2) }),
-    ...(can('listBuckets') && { acl: aclFeature(b2) }),
+    ...(can('listBuckets') && { acl: aclFeature(b2, change('writeBuckets')) }),
     ...(region && { location: { options: () => [], get: async () => region } }),
     ...((change('writeFiles') || change('writeBuckets')) && { mkdir: (directory, options) => mkdir(b2, directory, options) }),
     ...(change('writeFiles') && {

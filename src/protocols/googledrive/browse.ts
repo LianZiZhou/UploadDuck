@@ -9,7 +9,7 @@ import { corpusOf, DRIVE_FIELDS, EVERYWHERE, inTrash, isFixed, isSharedDrive, MY
 import type { DriveTree } from './tree.ts'
 import { toSegment } from './names.ts'
 import type { DriveFile, SharedDrive } from './types.ts'
-import { getRevision } from './versions.ts'
+import { getRevision, previousVersions } from './versions.ts'
 
 function fixedItem(tree: DriveTree, path: string): RemoteItem {
   if (isRoot(path)) return makeItem(path, 'directory', { writable: false })
@@ -30,6 +30,7 @@ export async function* list(tree: DriveTree, directory: PathRef, options: ListOp
       if (!files.length) continue
       empty = false
       yield await toItems(tree, path, files, signal)
+      if (versions) yield await previousVersions(tree, path, files, signal)
     }
     // A remembered folder that somebody else has deleted looks empty.
     if (empty && !isFixed(path)) await stat(tree, directory, options)
@@ -88,9 +89,12 @@ export async function* search(tree: DriveTree, directory: PathRef, query: string
   }
 }
 
-/** Literal pieces of a pattern that the index can find: those at the beginning of a word. The others are only compared here. */
+/**
+ * Literal pieces of a pattern that the index can find: those at the beginning of a word, which an underscore does not end. The
+ * others are only compared here.
+ */
 function prefixes(pattern: string): string[] {
-  return pattern.split(/[*?]+/).filter((piece, i) => piece.trim() && (i === 0 || /^[^\p{L}\p{N}]/u.test(piece)))
+  return pattern.split(/[*?]+/).filter((piece, i) => piece.trim() && (i === 0 || /^[^\p{L}\p{N}_]/u.test(piece)))
 }
 
 /** Results only name their parent folder. The paths are put together from the folders above, which are fetched level by level. */

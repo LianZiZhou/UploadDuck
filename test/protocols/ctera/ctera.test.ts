@@ -129,6 +129,12 @@ describe.skipIf(missing).each([[false], [true]])(`CTERA Portal${missing ? ` (${m
     await versioning.revert!(second)
     expect(await text(session.features.read(file(path)))).toBe('second one')
     expect(await versioning.versions(file(path))).toHaveLength(3)
+    // The session holds the lock itself, for instance while the file is open in an editor.
+    const token = await session.features.lock?.lock(file(path))
+    await versioning.revert!(versions.at(-1)!)
+    expect(await text(session.features.read(file(path)))).toBe('first')
+    if (token) await session.features.lock!.unlock(file(path), token)
+    await versioning.revert!(second)
     await expect(session.features.delete!.run([second])).rejects.toMatchObject({ code: 'unsupported' })
     expect(await text(session.features.read(file(path)))).toBe('second one')
     await session.close()

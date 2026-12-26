@@ -16,6 +16,7 @@ import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt, uploadRecordPath } from './run.ts'
 import { defaultAttributes } from './settings.ts'
+import { meter } from './streams.ts'
 
 const CHUNK = 256 * 1024
 
@@ -54,50 +55,6 @@ export function localSource(path: string, size: number): UploadSource {
     } catch (e) { throw localError(e, path) } finally { await file.close() }
   }
   return { size, open: (offset, length) => Readable.from(read(offset, length), { objectMode: false, highWaterMark: CHUNK }) }
-}
-
-/** Contents of a file on another server. */
-export function remoteSource(session: Session, file: PathRef, size: number, signal: AbortSignal): UploadSource {
-  async function* read(offset: number, length: number) {
-    const stream = await session.features.read(file, { signal, ...(offset && { offset }), ...(offset + length < size && { length }) })
-    let left = length
-    for await (const chunk of stream as AsyncIterable<Buffer>) { yield left < chunk.length ? chunk.subarray(0, left) : chunk; if ((left -= chunk.length) <= 0) return }
-    if (left > 0 && Number.isFinite(left)) throw new BackendError('connection-lost', 'The connection was closed before the file was complete', { path: file.path })
-  }
-  return { size, open: (offset, length) => Readable.from(read(offset, length), { objectMode: false }) }
-}
-
-/** Applies bandwidth limit and progress to what a session reads for an upload. */
-function meter(run: Run, source: Readable, file: FileProgress, onData?: (data: Uint8Array) => void): { stream: Readable; ready(): Promise<void>; undo(): void } {
-  let sent = 0
-  const chunks = source[Symbol.asyncIterator]() as AsyncIterator<Buffer>
-  let first: IteratorResult<Buffer> | undefined
-  async function* pass() {
-    for (let next = first ?? await chunks.next(); !next.done; next = await chunks.next()) {
-      const chunk = next.value
-      first = undefined
-      for (let rest = chunk; rest.length;) {
-        const piece = rest.subarray(0, run.throttle.up.piece)
-        rest = rest.subarray(piece.length)
-        await run.throttle.up.take(piece.length)
-        onData?.(piece)
-        sent += piece.length
-        file.add(piece.length)
-        yield piece
-      }
-    }
-  }
-  source.on('error', () => undefined)
-  const stream = Readable.from(pass(), { objectMode: false, highWaterMark: CHUNK })
-  // The session reports the failure; without a listener a late one would end the process.
-  stream.on('error', () => undefined)
-  stream.on('close', () => source.destroy())
-  return {
-    stream,
-    // Before the target is touched, the source has to prove that it can be read.
-    ready: async () => { first = await chunks.next() },
-    undo: () => { file.move(-sent); sent = 0 },
-  }
 }
 
 /** State of storing one file that survives repeated attempts. */
@@ -265,19 +222,19 @@ async function writeStream(job: Job): Promise<Stored | undefined> {
       }
       const algorithm = run.up.checksum && !start && !job.hash ? features.checksumAlgorithm ?? unit.source.checksum?.algorithm ?? 'md5' : undefined
       const hasher = algorithm && createHasher(algorithm)
-      const { stream, ready } = meter(run, source.open(start, size === undefined ? Infinity : size - start), file, hasher && (data => hasher.update(data)))
+      const data = meter(source.open(start, size === undefined ? Infinity : size - start), file, { signal: run.signal, throttle: () => run.throttle.up, ...(hasher && { onData: d => hasher.update(d) }) })
       try {
-        await ready()
+        await data.ready()
         if (!start && written === target) await archive(job, session)
         const exists = start > 0 || (written === target && !!unit.existing && !job.archived)
-        result = await features.write(written, stream, { ...options, exists, ...(start && { append: true, offset: start, size: size! - start }) })
+        result = await features.write(written, data.stream, { ...options, exists, ...(start && { append: true, offset: start, size: size! - start }) })
         if (hasher) job.hash = { algorithm, hash: hasher.digest() }
       } catch (e) {
         const next = continuation(toBackendError(e), start)
         if (next === undefined || next === start) throw e
         demanded = next
         refused ||= next === 0
-      } finally { stream.destroy() }
+      } finally { data.close() }
     }
     return { result: await publish(job, session, result, n), final: true }
   }), { position: () => durable })
@@ -335,10 +292,12 @@ async function uploadParts(job: Job): Promise<Stored> {
   await run.workers.split(missing, (number, signal) => attempt(run, () => origin.use(signal, async (session, source) => {
     const offset = (number - 1) * partSize, feature = session.features
     const checksum = run.up.checksum && feature.checksumAlgorithm && origin.local ? await hashFile(origin.local, feature.checksumAlgorithm, signal, offset, length(number)) : undefined
-    const { stream, undo } = meter(run, source.open(offset, length(number)), file)
+    const data = meter(source.open(offset, length(number)), file, { signal, throttle: () => run.throttle.up })
     try {
-      done.set(number, await feature.multipart!.uploadPart(upload, number, stream, { offset, size: length(number), signal, ...(checksum && { checksum }) }))
-    } catch (e) { undo(); throw e } finally { stream.destroy() }
+      await data.ready()
+      done.set(number, await feature.multipart!.uploadPart(upload, number, data.stream, { offset, size: length(number), signal, ...(checksum && { checksum }) }))
+      data.close()
+    } catch (e) { data.close(); file.move(-data.sent); throw e }
     void remember(job, { parts: [...done.values()] })
   }), { signal }), parallel)
   const parts = [...done.values()].sort((a, b) => a.number - b.number)
@@ -387,7 +346,8 @@ async function sameParts({ run, origin, saved }: Job, parts: UploadedPart[], par
   for (const { number, size, checksum, etag } of parts) {
     const own = saved?.parts?.find(p => p.number === number && p.size === size)
     if (own && (checksum && own.checksum ? sameHash(own.checksum, checksum) : own.etag === etag)) continue
-    if (!checksum || !origin.local) continue
+    // Only our own record or a checksum proves what a part contains.
+    if (!checksum || !origin.local) return false
     if (!sameHash(await hashFile(origin.local, checksum.algorithm, run.signal, (number - 1) * partSize, size), checksum)) return false
   }
   return true
@@ -408,7 +368,7 @@ async function complete(job: Job, stored: Stored): Promise<void> {
   const { run, unit, size, origin, target } = job
   const { ref, attributes } = await attempt(run, n => origin.use(run.signal, async session => {
     const result = stored.final ? stored.result : await publish(job, session, stored.result, n)
-    const { permissions, timestamps } = session.features, mode = wantedMode(job), { modified } = unit.source
+    const { permissions, timestamps, acl } = session.features, mode = wantedMode(job), { modified } = unit.source
     const quietly = async (what: string, action: Promise<void> | undefined) => {
       try { await action } catch (e) {
         const error = toBackendError(e)
@@ -417,6 +377,8 @@ async function complete(job: Job, stored: Stored): Promise<void> {
       }
     }
     if (mode !== undefined && result.attributes.mode !== mode) await quietly('permissions', permissions?.set(result.ref, mode, { signal: run.signal }))
+    const canned = !permissions && acl && !defaultAttributes(run.options, session.descriptor.id, session.features).acl ? cannedAcl(run.up.permissions.file) : undefined
+    if (canned) await quietly('access control list', acl!.set(result.ref, { entries: [], canned }, { signal: run.signal }))
     if (modified !== undefined && (run.up.timestamps || run.request.kind === 'sync') && !(Math.abs((result.attributes.modified ?? 0) - modified) < 1000)) {
       await quietly('modification date', timestamps?.set(result.ref, { modified }, { signal: run.signal }))
     }
@@ -430,6 +392,14 @@ async function complete(job: Job, stored: Stored): Promise<void> {
     await forget(job)
     throw new BackendError('checksum-mismatch', 'The checksum of the uploaded file does not match the checksum on the server', { path: ref.path })
   }
+}
+
+/**
+ * Servers with access control lists instead of modes: what everybody may do. Only for permissions that the user has chosen in
+ * the preferences; taking over the mode of a local file would publish most of them.
+ */
+function cannedAcl(mode: number | undefined): string | undefined {
+  return mode === undefined ? undefined : (mode & 0o006) === 0o006 ? 'public-read-write' : mode & 0o004 ? 'public-read' : 'private'
 }
 
 async function matches(job: Job, reported: Checksum): Promise<boolean> {

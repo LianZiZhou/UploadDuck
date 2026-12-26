@@ -59,6 +59,11 @@ describe('.duck files', () => {
     expect(parseDuck({ Protocol: 'ftp', Port: '99999' }).port).toBe(21)
     expect(() => parseDuck({ Hostname: 'h' })).toThrow(expect.objectContaining({ code: 'invalid-argument' }))
   })
+  it('is not confused by names of object members', () => {
+    // A function in the list would make every bookmark inaccessible, because it cannot be copied.
+    const host = parseDuck({ Protocol: 'ftp', Hostname: 'h', Port: '21', 'Transfer Connection': 'constructor', 'FTP Connect Mode': 'toString', Custom: { constructor: 'x' } })
+    expect(structuredClone(host)).toEqual({ uuid: '', protocol: 'ftp', hostname: 'h', port: 21, custom: { constructor: 'x' } })
+  })
   it('never writes undefined members or secrets', () => {
     const dict = buildDuck({ uuid: 'u', protocol: 'ftp', hostname: 'h', port: 21, nickname: undefined, password: 'secret' } as unknown as Host)
     expect(dict).toEqual({ Protocol: 'ftp', UUID: 'u', Hostname: 'h', Port: '21' })

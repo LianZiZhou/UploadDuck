@@ -2,6 +2,7 @@ import { isIP } from 'node:net'
 import type { Host, ProtocolDescriptor } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { encodePath, encodeRfc3986 } from '../../core/util/paths.ts'
+import { partition } from './choices.ts'
 
 /** What the host name of a bookmark says about the service behind it. */
 export interface S3Endpoint {
@@ -12,7 +13,7 @@ export interface S3Endpoint {
   context: string
   /** Amazon Web Services, not a compatible store. */
   aws: boolean
-  /** `amazonaws.com`, or `amazonaws.com.cn` in China. */
+  /** Suffix of the AWS partition: `amazonaws.com`, `amazonaws.com.cn` in China or `amazonaws.eu` in the European Sovereign Cloud. */
   dnsSuffix: string
   /** A public AWS endpoint, for which host names of other regions can be derived. False for access points and VPC endpoints. */
   derivable: boolean
@@ -20,23 +21,40 @@ export interface S3Endpoint {
   /** Bucket named in the host name. */
   bucket?: string | undefined
   fips: boolean
+  /** Service name in signatures. */
+  service: string
+  /** ARN of the access point that takes the place of `bucket`. */
+  arn?: string
 }
 
 const REGION = '[a-z]{2,4}(?:-[a-z]+)+-\\d+'
-const PUBLIC = new RegExp(`^(?:(.+)\\.)?s3(-fips)?(?:-accelerate|-external-1)?(?:\\.dualstack)?(?:[.-](${REGION}))?\\.(amazonaws\\.com(?:\\.cn)?)$`)
-const ACCESS_POINT = new RegExp(`^([^.]+)\\.s3-(?:accesspoint|object-lambda|outposts)(-fips)?(?:\\.dualstack)?\\.(${REGION})\\.(amazonaws\\.com(?:\\.cn)?)$`)
-const VPC = new RegExp(`^(?:(.+)\\.)?(?:bucket|accesspoint)\\.vpce-[^.]+\\.s3\\.(${REGION})\\.vpce\\.(amazonaws\\.com(?:\\.cn)?)$`)
+const SUFFIX = '(amazonaws\\.(?:com(?:\\.cn)?|eu))'
+const PUBLIC = new RegExp(`^(?:(.+)\\.)?s3(-fips)?(?:-accelerate|-external-1)?(?:\\.dualstack)?(?:[.-](${REGION}))?\\.${SUFFIX}$`)
+const ACCESS_POINT = new RegExp(`^([^.]+)(?:\\.(op-[^.]+))?\\.s3-(accesspoint|object-lambda|outposts)(-fips)?(?:\\.dualstack)?\\.(${REGION})\\.${SUFFIX}$`)
+const VPC = new RegExp(`^(?:(.+)\\.)?(bucket|accesspoint)\\.vpce-[^.]+\\.s3\\.(${REGION})\\.vpce\\.${SUFFIX}$`)
+
+/** Access points are named `<name>-<account>` in host names. */
+function arnOf(point: string, region: string, outpost?: string): string | undefined {
+  const m = /^(.+)-(\d{12})$/.exec(point)
+  return m ? `arn:${partition(region)}:${outpost ? 's3-outposts' : 's3'}:${region}:${m[2]}:${outpost ? `outpost/${outpost}` : `accesspoint/${m[1]}`}` : undefined
+}
 
 export function parseEndpoint(host: Host, descriptor: ProtocolDescriptor): S3Endpoint {
   const hostname = (host.hostname || descriptor.defaultHostname || 's3.amazonaws.com').toLowerCase().replace(/\.$/, '')
   const context = descriptor.context ? '/' + descriptor.context.split('/').filter(Boolean).join('/') : ''
-  const base = { hostname, port: host.port || descriptor.defaultPort, secure: descriptor.secure, context: context === '/' ? '' : context }
+  const base = { hostname, port: host.port || descriptor.defaultPort, secure: descriptor.secure, context: context === '/' ? '' : context, service: 's3' }
   let m = PUBLIC.exec(hostname)
   if (m) return { ...base, aws: true, derivable: true, fips: !!m[2], dnsSuffix: m[4]!, ...(m[1] && { bucket: m[1] }), ...(m[3] && { region: m[3] }) }
   m = ACCESS_POINT.exec(hostname)
-  if (m) return { ...base, aws: true, derivable: false, fips: !!m[2], dnsSuffix: m[4]!, bucket: m[1]!, region: m[3]! }
+  if (m) {
+    const arn = m[3] === 'object-lambda' ? undefined : arnOf(m[1]!, m[5]!, m[2])
+    return { ...base, aws: true, derivable: false, fips: !!m[4], dnsSuffix: m[6]!, bucket: m[1]!, region: m[5]!, service: m[3] === 'accesspoint' ? 's3' : `s3-${m[3]}`, ...(arn && { arn }) }
+  }
   m = VPC.exec(hostname)
-  if (m) return { ...base, aws: true, derivable: false, fips: false, dnsSuffix: m[3]!, region: m[2]!, ...(m[1] && { bucket: m[1] }) }
+  if (m) {
+    const arn = m[2] === 'accesspoint' && m[1] ? arnOf(m[1], m[3]!) : undefined
+    return { ...base, aws: true, derivable: false, fips: false, dnsSuffix: m[4]!, region: m[3]!, ...(m[1] && { bucket: m[1] }), ...(arn && { arn }) }
+  }
   return { ...base, aws: false, derivable: false, fips: false, dnsSuffix: 'amazonaws.com', ...(regionOf(hostname) && { region: regionOf(hostname)! }) }
 }
 
@@ -52,7 +70,7 @@ export function regionInHost(hostname: string, regions: string[] = []): string |
 }
 
 /** Region that signs requests without a bucket when nothing else is known. */
-export function homeRegion(endpoint: S3Endpoint): string { return endpoint.dnsSuffix.endsWith('.cn') ? 'cn-north-1' : 'us-east-1' }
+export function homeRegion(endpoint: S3Endpoint): string { return { 'amazonaws.com.cn': 'cn-north-1', 'amazonaws.eu': 'eusc-de-east-1' }[endpoint.dnsSuffix] ?? 'us-east-1' }
 
 /** Names that work as a DNS label sequence, as required by virtual-host style requests. */
 export function isDnsName(bucket: string): boolean {
@@ -70,6 +88,8 @@ function origin(e: S3Endpoint, hostname: string): string {
 
 /** AWS host name for requests to buckets in `region`. */
 function regionalHost(e: S3Endpoint, region: string, dualstack: boolean): string {
+  // Regions are learned from answers and must not lead to other hosts.
+  if (!/^[a-z0-9-]+$/.test(region)) throw new BackendError('interoperability', 'Invalid region name')
   return `s3${e.fips ? '-fips' : ''}${dualstack ? '.dualstack' : ''}.${region}.${e.dnsSuffix}`
 }
 
@@ -91,12 +111,25 @@ export function locate(e: S3Endpoint, bucket: string | undefined, key: string | 
   return { url: build(origin(e, hostname), `${e.context}/${encodeRfc3986(bucket)}${path}`), bucketInHost: false }
 }
 
+/** URLs collapse `.` and `..` segments, so that such keys address another object. */
+export function isAddressable(key: string): boolean { return !key.split('/').some(s => s === '.' || s === '..') }
+
 function build(base: string, path: string): URL {
   const url = new URL(base + path)
-  // URLs collapse `.` and `..` segments, which would silently address another object.
   if (url.pathname !== path) throw new BackendError('invalid-filename', 'Names with “.” or “..” as path segment cannot be addressed with HTTP')
   return url
 }
 
 /** Region in the host name of an `Endpoint` or `Location` answer. */
 export function regionFromHost(hostname: string): string | undefined { return PUBLIC.exec(hostname.toLowerCase())?.[3] }
+
+/** Whether a redirect stays with the service of the connection, which may see signed requests. */
+export function isSameService(e: S3Endpoint, hostname: string): boolean {
+  // Everybody can get other host names below amazonaws.com, for example for a virtual machine.
+  if (e.aws) return e.derivable && PUBLIC.exec(hostname)?.[4] === e.dnsSuffix
+  if (hostname === e.hostname || isIP(e.hostname)) return hostname === e.hostname
+  const parent = e.hostname.slice(e.hostname.indexOf('.') + 1)
+  // `example.com` is one provider, `co.uk` is not.
+  const shared = parent.includes('.') && !/^[a-z]{2,3}\.[a-z]{2}$/.test(parent)
+  return hostname.endsWith('.' + e.hostname) || (shared && hostname.endsWith('.' + parent))
+}

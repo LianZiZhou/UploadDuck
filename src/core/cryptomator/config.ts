@@ -34,7 +34,7 @@ export function parseConfig(data: Uint8Array): { masterkeyFile: string; verify(k
     verify(keys) {
       const algorithm = Object.hasOwn(ALGORITHMS, String(header.alg)) ? ALGORITHMS[header.alg as keyof typeof ALGORITHMS] : undefined
       if (!algorithm) throw new BackendError('unsupported', 'The vault configuration is signed with an unsupported algorithm.')
-      const signature = hmac(algorithm, Buffer.concat([keys.encryption, keys.mac]), Buffer.from(`${parts[0]}.${parts[1]}`))
+      const signature = sign(algorithm, keys, `${parts[0]}.${parts[1]}`)
       if (!equal(signature, Buffer.from(parts[2]!, 'base64url'))) throw vaultFailure('The vault configuration has been tampered with.')
       const { format, cipherCombo, shorteningThreshold = DEFAULT_THRESHOLD } = json(parts[1]!)
       if (format !== 8) throw new BackendError('unsupported', `Vault format ${String(format)} is not supported.`)
@@ -48,5 +48,9 @@ export function parseConfig(data: Uint8Array): { masterkeyFile: string; verify(k
 export function sealConfig(config: VaultConfig, keys: MasterKeys, masterkeyFile: string): Buffer {
   const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
   const content = encode({ kid: KEY_FILE + masterkeyFile, typ: 'JWT', alg: 'HS256' }) + '.' + encode({ format: 8, shorteningThreshold: config.shorteningThreshold, jti: randomUUID(), cipherCombo: config.cipherCombo })
-  return Buffer.from(content + '.' + hmac('sha256', Buffer.concat([keys.encryption, keys.mac]), Buffer.from(content)).toString('base64url'))
+  return Buffer.from(content + '.' + sign('sha256', keys, content).toString('base64url'))
+}
+function sign(algorithm: 'sha256' | 'sha384' | 'sha512', keys: MasterKeys, content: string): Buffer {
+  const key = Buffer.concat([keys.encryption, keys.mac])
+  try { return hmac(algorithm, key, Buffer.from(content)) } finally { key.fill(0) }
 }

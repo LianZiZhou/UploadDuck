@@ -4,15 +4,15 @@ import { collectSites } from './tree.ts'
 import { xmlTree } from './xmltree.ts'
 
 /** AWS secret access keys have a fixed form, which tells them from encrypted values. */
-export function isSecretKey(value: string): boolean { return /^[A-Za-z0-9/+]{40}$/.test(value) }
+function isSecretKey(value: string): boolean { return /^[A-Za-z0-9/+]{40}$/.test(value) }
 
 function explorer(id: string, service: string, fallback: ImportProtocol, folders: string[]): ImporterDefinition {
   return {
     id,
     name: `CloudBerry Explorer for ${service}`,
     locate: env => firstExisting(...folders.map(folder => below(env.localAppData, 'CloudBerryLab', folder, 'settings.list'))),
-    async read(path) {
-      return collectSites(xmlTree(parseXmlFile(await readText(path))), { fallback, password: isSecretKey })
+    async read(path, _env, skip) {
+      return collectSites(xmlTree(parseXmlFile(await readText(path))), { fallback, password: isSecretKey, skip })
     },
   }
 }

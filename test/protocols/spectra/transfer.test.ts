@@ -205,6 +205,44 @@ describe('download', () => {
   })
 })
 
+describe('stalls', () => {
+  /** Sockets that are neither closed nor waiting in the pool of the client. */
+  const quick = async (operation: Promise<unknown>, abort: AbortController) => {
+    const settled = operation.then(() => 'resolved', e => (e as { code: string }).code)
+    await delay(150)
+    const started = Date.now()
+    abort.abort()
+    expect(await settled).toBe('canceled')
+    expect(Date.now() - started).toBeLessThan(1000)
+  }
+  /** Delivers `head` and then nothing. */
+  const stalling = (head: string) => { let sent = false; return new Readable({ read() { if (!sent) { sent = true; this.push(head) } } }) }
+
+  it.each([[false, 10], [true, 10], [false, undefined]] as const)('an abort ends an upload whose source stalls (checksum required: %s, size: %s)', async (required, size) => {
+    Object.assign(server.policies[0]!, { required })
+    const { session } = await connect(server)
+    const abort = new AbortController()
+    const source = stalling('abc')
+    await quick(session.features.write!(file('/b/a'), source, { ...(size !== undefined && { size }), signal: abort.signal }), abort)
+    expect(source.destroyed).toBe(true)
+    expect(server.activeJobs()).toEqual([])
+    expect(await spooled()).toBe(0)
+    await until(() => server.sockets.every(s => s.idle))
+  })
+  it('an abort or the end of the reader ends a download that stalls', async () => {
+    server.put(bucket, 'a', sample(300_000))
+    server.stallAfter = 100_000
+    const { session } = await connect(server)
+    const abort = new AbortController()
+    await quick(readAll(await session.features.read(file('/b/a'), { signal: abort.signal })), abort)
+    const stream = await session.features.read(file('/b/a'))
+    let bytes = 0
+    for await (const chunk of stream) if ((bytes += (chunk as Buffer).length) >= 100_000) break
+    expect(stream.destroyed).toBe(true)
+    await until(() => server.sockets.every(s => s.idle) && !server.activeJobs().length)
+  })
+})
+
 it('closes temporary files that were never read', async () => {
   const copy = await spool(bufferStream('data'), 'MD5')
   const stream = copy.open()
@@ -290,6 +328,25 @@ describe('replacing files', () => {
     expect(context.lines).toContainEqual({ kind: 'info', line: 'Deleted /b/a, because the data policy keeps only one version of a file' })
     // A file that did not exist before was not deleted either.
     await expect(put(session, '/b/new', 'two')).rejects.toMatchObject({ message: 'Out of cache' })
+  })
+  it('replaces the file when the answer to its deletion was lost', async () => {
+    const { session } = await connect(server, { options: { 'connection.retry': '1' } })
+    await put(session, '/b/a', 'one')
+    let lost = 0
+    server.before = call => {
+      if (call.method !== 'DELETE' || call.key !== 'a' || lost++) return undefined
+      bucket.objects.delete('a')
+      return { status: 503, body: '<Error><Code>SERVICE_UNAVAILABLE</Code><Message>busy</Message></Error>' }
+    }
+    await put(session, '/b/a', 'two', { exists: true })
+    expect(lost).toBe(2)
+    expect(server.data(bucket, 'a')!.toString()).toBe('two')
+  })
+  it('does not touch a file that another program is just uploading', async () => {
+    const { session } = await connect(server)
+    server.before = call => call.query.operation === 'start_bulk_put' && call.body.includes('"a"') ? { status: 409, body: '<Error><Code>CONFLICT</Code><Message>a is part of an active job</Message></Error>' } : undefined
+    await expect(put(session, '/b/a', 'two')).rejects.toMatchObject({ code: 'conflict', message: 'a is part of an active job' })
+    expect(server.requests(r => r.method === 'DELETE' && r.path === '/b/a')).toEqual([])
   })
   it('does not replace a folder', async () => {
     const { session } = await connect(server)

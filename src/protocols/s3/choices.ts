@@ -11,10 +11,13 @@ const REGIONS: Record<string, string> = {
   'ap-northeast-1': 'Asia Pacific (Tokyo)', 'ap-northeast-2': 'Asia Pacific (Seoul)', 'ap-northeast-3': 'Asia Pacific (Osaka)',
   'me-south-1': 'Middle East (Bahrain)', 'me-central-1': 'Middle East (UAE)', 'il-central-1': 'Israel (Tel Aviv)', 'af-south-1': 'Africa (Cape Town)',
   'us-gov-east-1': 'AWS GovCloud (US-East)', 'us-gov-west-1': 'AWS GovCloud (US-West)', 'cn-north-1': 'China (Beijing)', 'cn-northwest-1': 'China (Ningxia)',
+  'eusc-de-east-1': 'AWS European Sovereign Cloud (Germany)',
 }
 
-/** Group of regions that share accounts and host names. */
-function partition(region: string): string { return region.startsWith('cn-') ? 'cn' : region.startsWith('us-gov-') ? 'gov' : 'aws' }
+/** Group of regions that share accounts, as named in ARNs. */
+export function partition(region: string): string {
+  return region.startsWith('cn-') ? 'aws-cn' : region.startsWith('us-gov-') ? 'aws-us-gov' : region.startsWith('eusc-') ? 'aws-eusc' : 'aws'
+}
 
 /** Regions of the public AWS partition. */
 export const AWS_REGIONS = Object.keys(REGIONS).filter(r => partition(r) === 'aws')

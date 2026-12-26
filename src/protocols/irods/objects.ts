@@ -51,11 +51,14 @@ export class ObjectHandle {
     return new ObjectHandle(connection, status, path)
   }
 
+  /** False as soon as closing has been requested. */
+  get isOpen(): boolean { return this.#open }
+
   /** At most `size` bytes; an empty buffer at the end of the file. */
   async read(offset: number, size: number, { signal }: Options = {}): Promise<Buffer> {
     await this.#seek(offset, signal)
-    const { stream } = await this.connection.call('DATA_OBJ_READ', this.#input({ len: size }), { signal, path: this.#path })
-    if (stream.length > size) throw new BackendError('interoperability', 'The server sent more data than requested', { path: this.#path })
+    const { status, stream } = await this.connection.call('DATA_OBJ_READ', this.#input({ len: size }), { signal, path: this.#path, expect: size })
+    if (stream.length < status) throw new BackendError('interoperability', `The server sent ${stream.length} of ${status} bytes`, { path: this.#path })
     this.#position += stream.length
     return stream
   }
@@ -71,7 +74,9 @@ export class ObjectHandle {
   async close(options: Options = {}): Promise<void> {
     if (!this.#open) return
     this.#open = false
-    await this.connection.call('DATA_OBJ_CLOSE', this.#input({}), { ...options, path: this.#path, patient: true })
+    const { status } = await this.connection.call('DATA_OBJ_CLOSE', this.#input({}), { ...options, path: this.#path, patient: true })
+    // Since 4.2.9 an unexpected size is no error: the server marks the file as incomplete and answers with the bytes it found.
+    if (status > 0 && this.connection.atLeast(4, 2, 9)) throw new BackendError('checksum-mismatch', `The server only stored ${status} bytes`, { path: this.#path })
   }
 
   /** What other connections need to write to the same replica. */
@@ -108,18 +113,22 @@ export async function createCollection(connection: IrodsConnection, path: string
   await connection.call('COLL_CREATE', pack('CollInpNew_PI', [['collName', checkPath(path)], ['flags', 0], ['oprType', 0], keyValues({})]), { signal, path })
 }
 
-/** Folders go with their contents. Without `permanently` the item is moved to the trash collection. */
+/**
+ * Folders go with their contents; for links and mount points these are the ones of the collection or directory behind them.
+ * Without `permanently` the item is moved to the trash collection.
+ */
 export async function remove(connection: IrodsConnection, path: string, type: ItemType, permanently: boolean, { signal }: Options): Promise<void> {
   const forceFlag = flag(permanently)
   if (type === 'file') await connection.call('DATA_OBJ_UNLINK', pack('DataObjInp_PI', objectInput(path, { keywords: { forceFlag } })), { signal, path, patient: true })
   else await connection.call('RM_COLL', pack('CollInpNew_PI', [['collName', checkPath(path)], ['flags', 0], ['oprType', 0], keyValues({ recursiveOpr: '', forceFlag })]), { signal, path, patient: true })
 }
 
-export async function rename(connection: IrodsConnection, source: string, target: string, type: ItemType, overwrite: boolean, { signal }: Options): Promise<void> {
+/** Fails when the target exists. */
+export async function rename(connection: IrodsConnection, source: string, target: string, type: ItemType, { signal }: Options = {}): Promise<void> {
   const operation = type === 'file' ? RENAME_FILE : RENAME_FOLDER
   await connection.call('DATA_OBJ_RENAME', pack('DataObjCopyInp_PI', [
     ['DataObjInp_PI', objectInput(source, { operation })],
-    ['DataObjInp_PI', objectInput(target, { operation, keywords: { forceFlag: flag(overwrite && type === 'file') } })],
+    ['DataObjInp_PI', objectInput(target, { operation })],
   ]), { signal, path: target, patient: true })
 }
 
@@ -136,9 +145,9 @@ export async function checksumObject(connection: IrodsConnection, path: string, 
   return textOf(body, 'myStr').trim()
 }
 
-/** Sets the modification time in seconds. `replica` selects one of several. */
+/** Sets the modification time in seconds. `replica` selects one of several. Does nothing when the item is gone. */
 export async function touch(connection: IrodsConnection, path: string, seconds: number, replica: number | undefined, { signal }: Options): Promise<void> {
   await connection.callJson('TOUCH', {
-    logical_path: checkPath(path), options: { seconds_since_epoch: seconds, ...(replica !== undefined && { no_create: true, replica_number: replica }) },
+    logical_path: checkPath(path), options: { seconds_since_epoch: seconds, no_create: true, ...(replica !== undefined && { replica_number: replica }) },
   }, { signal, path })
 }

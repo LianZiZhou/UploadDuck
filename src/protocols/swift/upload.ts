@@ -5,7 +5,7 @@ import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HeaderMap, HttpResponse } from '../../core/net/http.ts'
 import { mapLimit } from '../../core/util/async.ts'
 import { metadataHeaders, unquote } from './headers.ts'
-import { createSegmentsContainer, discardSegments, inspectObject, ownSegments, PARALLEL, putManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer } from './segments.ts'
+import { createSegmentsContainer, discardSegments, existingRows, hasSegments, inspectObject, ownSegments, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, uncertain } from './segments.ts'
 import type { ObjectPlace, SwiftStore } from './store.ts'
 import { connect, Splitter, unreadBody, VerifyingStream } from './streams.ts'
 
@@ -66,7 +66,7 @@ export async function write(store: SwiftStore, multipart: MultipartFeature | und
 
 async function writeObject(store: SwiftStore, place: ObjectPlace, file: PathRef, source: Readable, options: WriteOptions, size: number | undefined): Promise<WriteResult> {
   const { signal } = options
-  const stale = options.exists ? await ownSegments(store, place, await inspectObject(store, place, signal), signal) : []
+  const stale = options.exists !== false && await hasSegments(store, place.region, signal) ? await ownSegments(store, place, await inspectObject(store, place, signal), signal) : []
   const { response, content, etag } = await put(store, place, source, size, md5Of(options), uploadHeaders(options), signal)
   await discardSegments(store, stale, signal)
   const modified = Date.parse(response.header('last-modified') ?? ''), version = response.header('x-object-version-id')
@@ -82,7 +82,7 @@ async function writeSegments(store: SwiftStore, multipart: MultipartFeature, pla
   const { maxFileSize } = place.region.capabilities
   const upload = await multipart.create(file, options)
   const parts: UploadedPart[] = []
-  let offset = 0
+  let offset = 0, joining = false
   try {
     while (await splitter.more()) {
       // Segments that double after every tenth of the maximum number leave room for streams of unknown length.
@@ -95,11 +95,26 @@ async function writeSegments(store: SwiftStore, multipart: MultipartFeature, pla
       parts.push({ number, size: content.bytes, ...(etag && { etag }) })
       offset += content.bytes
     }
+    joining = true
     return await multipart.complete(upload, parts, signal && { signal })
   } catch (e) {
-    await multipart.abort(upload, { signal: AbortSignal.timeout(10_000) }).catch(reason => store.log.warn('Segments could not be deleted', { reason: String(reason) }))
+    // After a timeout the server may still be joining the segments. They stay as an upload that can be continued or aborted.
+    if (!joining || !uncertain(e)) await multipart.abort(upload, { signal: AbortSignal.timeout(10_000) }).catch(reason => store.log.warn('Segments could not be deleted', { reason: String(reason) }))
     throw e
   }
+}
+
+/** A gap would silently shorten the file. The size is part of the id, 0 when it was unknown. */
+function requireAllParts(id: string, parts: UploadedPart[]): number {
+  const size = parts.reduce((sum, p) => sum + p.size, 0), expected = Number(/\/(\d+)\/$/.exec(id)?.[1])
+  if (!parts.length || parts.some((p, i) => p.number !== i + 1) || expected && expected !== size) throw new BackendError('interoperability', `Parts of the upload are missing: ${size} bytes in ${parts.length} parts${expected ? ` instead of ${expected} bytes` : ''}`)
+  return size
+}
+
+/** Whether a file is made of the segments of this upload, i.e. the upload has been completed. */
+async function consistsOf(store: SwiftStore, place: ObjectPlace, upload: MultipartUpload, signal?: AbortSignal): Promise<boolean> {
+  const info = await inspectObject(store, place, signal)
+  return info?.large === 'static' && (await readManifest(store, place, info, signal)).segments.some(s => s.container === upload.state!.container && s.key.startsWith(upload.id))
 }
 
 /** Static large objects: segments in `.<container>-segments`, joined by a manifest under the name of the file. */
@@ -110,11 +125,8 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
   const maxParts = Math.min(...supported.map(r => r.capabilities.slo!.maxSegments))
   const maxPartSize = Math.min(...supported.map(r => r.capabilities.maxFileSize))
   const segment = async (upload: MultipartUpload, key: string, signal?: AbortSignal) => ({ region: (await target(store, upload.file, signal)).region, container: upload.state!.container!, key })
-
-  /** Names below `prefix` in the container for segments, which may not exist. */
-  async function* names(place: ObjectPlace, prefix: string, signal?: AbortSignal) {
-    try { for await (const rows of store.rows(place, { prefix }, signal)) yield* rows } catch (e) { if (toBackendError(e).code !== 'not-found') throw e }
-  }
+  const mark = (region: ObjectPlace['region'], { id, state }: Pick<MultipartUpload, 'id' | 'state'>, signal?: AbortSignal) =>
+    store.send({ region, container: state!.container!, key: id + MARKER }, { method: 'PUT', body: state!.headers!, headers: { 'content-type': 'application/json' }, ...(signal && { signal }) })
 
   return {
     threshold: store.options.getNumber('openstack.upload.largeobject.threshold', 2 * 1024 ** 3),
@@ -129,16 +141,16 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
       const container = await createSegmentsContainer(store, place, options.signal)
       const createdAt = Date.now()
       const id = segmentPrefix(place.key, options.size, createdAt)
-      const headers = JSON.stringify(uploadHeaders(options))
-      await store.send({ region: place.region, container, key: id + MARKER }, { method: 'PUT', body: headers, headers: { 'content-type': 'application/json' }, ...(options.signal && { signal: options.signal }) })
-      return { id, file: result(place, file, {}).ref, createdAt, state: { container, headers } }
+      const state = { container, headers: JSON.stringify(uploadHeaders(options)) }
+      await mark(place.region, { id, state }, options.signal)
+      return { id, file: result(place, file, {}).ref, createdAt, state }
     },
     async pending(file, { signal } = {}) {
       const place = await target(store, file, signal)
       const container = segmentsContainer(place.container)
       const prefix = place.key + '/slo/'
       const markers: { id: string; createdAt: number }[] = []
-      for await (const row of names({ region: place.region, container, key: '' }, prefix, signal)) {
+      for await (const row of existingRows(store, { region: place.region, container }, prefix, signal)) {
         const time = /^([\d.]+)\/\d+\/upload\.json$/.exec(row.name?.slice(prefix.length) ?? '')?.[1]
         if (time) markers.push({ id: row.name!.slice(0, -MARKER.length), createdAt: Math.round(Number(time) * 1000) })
       }
@@ -155,7 +167,7 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
     },
     async listParts(upload, { signal } = {}) {
       const parts: UploadedPart[] = []
-      for await (const row of names(await segment(upload, '', signal), upload.id, signal)) {
+      for await (const row of existingRows(store, await segment(upload, '', signal), upload.id, signal)) {
         const number = Number(/^\d{8}$/.exec(row.name?.slice(upload.id.length) ?? '')?.[0])
         if (number) parts.push({ number, size: row.bytes ?? 0, ...(row.hash && { etag: row.hash, checksum: { algorithm: 'md5', hash: row.hash } }) })
       }
@@ -166,27 +178,42 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
       const container = upload.state!.container!
       const headers = JSON.parse(upload.state!.headers ?? '{}') as Record<string, string>
       const sorted = [...parts].sort((a, b) => a.number - b.number)
-      const replaced = await ownSegments(store, place, await inspectObject(store, place, signal), signal)
-      // Repeating a completion that did succeed must not delete the segments it has just joined.
-      const stale = replaced.filter(s => s.container !== container || !s.key.startsWith(upload.id))
+      const size = requireAllParts(upload.id, sorted)
+      const stale = await ownSegments(store, place, await inspectObject(store, place, signal), signal)
       const etags = sorted.map(p => p.etag)
       const joined = etags.every(e => e !== undefined) ? createHash('md5').update(etags.join('')).digest('hex') : undefined
       // The marker goes first: whatever still has one may be aborted, which deletes the segments.
       const [failure] = await removeObjects(store, [{ region: place.region, container, key: upload.id + MARKER }], signal)
       if (failure) throw failure.error
-      const etag = await putManifest(store, place, sorted.map(p => ({ path: `/${container}/${segmentName(upload.id, p.number)}`, size_bytes: p.size, ...(p.etag && { etag: p.etag }) })), { ...headers, etag: joined }, signal)
+      let etag: string | undefined
+      try {
+        etag = await putManifest(store, place, sorted.map(p => ({ path: `/${container}/${segmentName(upload.id, p.number)}`, size_bytes: p.size, ...(p.etag && { etag: p.etag }) })), { ...headers, etag: joined }, signal)
+      } catch (e) {
+        // The answer may have been lost after the server had done its work.
+        if (!uncertain(e) || signal?.aborted || !await consistsOf(store, place, upload, signal).catch(() => false)) {
+          await mark(place.region, upload, AbortSignal.timeout(10_000)).catch(reason => store.log.warn('An unfinished upload could not be marked', { reason: String(reason) }))
+          throw e
+        }
+      }
       await discardSegments(store, stale, signal)
       return result(place, upload.file, {
-        size: sorted.reduce((sum, p) => sum + p.size, 0), modified: Date.now(), ...((etag ?? joined) && { etag: etag ?? joined! }),
+        size, modified: Date.now(), ...((etag ?? joined) && { etag: etag ?? joined! }),
         ...(headers['Content-Type'] && { contentType: headers['Content-Type'] }), custom: { 'swift.largeObject': 'static' },
       })
     },
     async abort(upload, { signal } = {}) {
       const place = await segment(upload, '', signal)
-      const objects: ObjectPlace[] = []
-      for await (const row of names(place, upload.id, signal)) if (row.name) objects.push({ ...place, key: row.name })
-      const [failure] = await removeObjects(store, objects, signal)
-      if (failure) throw failure.error
+      const objects: ObjectPlace[] = [], marker = { ...place, key: upload.id + MARKER }
+      let marked = false
+      for await (const { name } of existingRows(store, place, upload.id, signal)) if (name === marker.key) marked = true; else if (name) objects.push({ ...place, key: name })
+      // Without its marker the upload has been completed, and the file may have another name by now.
+      if (!marked) return
+      const completed = await consistsOf(store, await target(store, upload.file, signal), upload, signal)
+      // The marker goes last, so that an interrupted deletion can be repeated.
+      for (const batch of [completed ? [] : objects, [marker]]) {
+        const [failure] = await removeObjects(store, batch, signal)
+        if (failure) throw failure.error
+      }
     },
   }
 }

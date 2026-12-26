@@ -46,6 +46,10 @@ as `before` and renamed, `overwritten.txt` was written twice, and byte `i` of th
 
 ## Unified Vault Format
 
+`uvf-cryptolib.json.gz` was written on 2026-12-26 with the public API of cryptolib 3.0.0-beta1 (Java 21, Maven Central, verified
+checksums), a pre-release of the library behind Cryptomator. Passphrase: `correct horse` (Argon2id). It has a shortening
+threshold of 220 and two seeds, of which the second one was added before `/after rotation` was created.
+
 `uvf.json.gz` and `uvf-vectors.json` are the official test vectors of specification version 1, commit of 2026-12-09, from
 <https://github.com/encryption-alliance/unified-vault-format/tree/main/test-vectors>. Passphrase: `password`
 

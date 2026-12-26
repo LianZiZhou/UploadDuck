@@ -5,7 +5,7 @@ import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
 import { B2Error, mapError, parseError } from './errors.ts'
 import type { B2Authorization } from './types.ts'
 
-export interface CallOptions { signal?: AbortSignal; timeout?: number }
+export interface CallOptions { signal?: AbortSignal; timeout?: number; retries?: number }
 
 /** Calls of the B2 native API. Account tokens expire after a day at the latest and are renewed on the fly. */
 export class B2Client {

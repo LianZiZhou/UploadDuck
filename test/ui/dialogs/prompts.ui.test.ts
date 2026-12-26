@@ -66,6 +66,51 @@ describe.concurrent('prompts', () => {
     expect(result.mismatch).toEqual([false, true])
     expect(result.answers).toEqual([['c1', { ok: true, suppress: true }], ['c2', { ok: false }], ['t1', { value: 'abc', save: true }], ['t2', { value: '' }], ['t3', null]])
   })
+  it('offers a third answer and a cautious default', async () => {
+    const result = await onPage('prompts', 'confirm-three', async () => {
+      const fallback = () => document.querySelector('button[data-default]')!.textContent
+      const vault = { kind: 'confirm', title: 'Unlocked Vault', message: 'Text', ok: 'Keep Encrypted', other: 'Store Decrypted', cancel: 'Cancel' }
+      await ui.prompt({ id: 'v1', ...vault })
+      const first = fallback()
+      await ui.press('Store Decrypted')
+      await ui.prompt({ id: 'v2', ...vault })
+      await ui.key('Escape')
+      await ui.prompt({ id: 'v3', kind: 'confirm', title: 'Overwrite', message: 'Text', ok: 'Replace', cancel: 'Cancel', cautious: true })
+      const second = fallback()
+      await ui.press('Replace')
+      return { first, second, answers: ui.called('prompt.respond') }
+    })
+    expect(result).toEqual({ first: 'Keep Encrypted', second: 'Cancel', answers: [['v1', { ok: false, other: true }], ['v2', { ok: false }], ['v3', { ok: true }]] })
+  })
+  it('ignores keys that were meant for the window when a question appears', async () => {
+    const result = await onPage('prompts', 'early-keys', async () => {
+      const enter = (repeat: boolean) => { const e = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, repeat }); document.activeElement!.dispatchEvent(e); return e.defaultPrevented }
+      await ui.prompt({ id: 'k', kind: 'host-key', hostname: 'www.example.net', port: 22, type: 'ssh-ed25519', fingerprint: 'SHA256:abc', changed: false })
+      // Chromium presses the focused button unless the event is cancelled.
+      const early = enter(false)
+      await ui.wait(700)
+      const held = enter(true)
+      await ui.wait()
+      const before = ui.called('prompt.respond').length
+      enter(false)
+      await ui.wait()
+      return { early, held, before, answers: ui.called('prompt.respond') }
+    })
+    // The last one is left to the focused button or presses the default one.
+    expect(result).toEqual({ early: true, held: true, before: 0, answers: [['k', { accept: true, always: true }]] })
+  })
+  it('shows what a deceptive name really is', async () => {
+    const text = await onPage('prompts', 'names', async () => {
+      const transfer = { id: 't', kind: 'download', name: 'photo\u202egpj.exe' }
+      await ui.prompt({ id: 'n1', kind: 'exists', transfer, items: [{ id: 'a', name: 'photo\u202egpj.exe', folder: false, create: false }] })
+      const list = document.querySelector('[role=dialog]')!.textContent!
+      await ui.press('Cancel')
+      await ui.prompt({ id: 'n2', kind: 'confirm', title: 'Overwrite', message: 'photo\u202egpj.exe\u2029already exists', ok: 'Replace', cancel: 'Cancel' })
+      return list + document.querySelector('[role=dialog]')!.textContent!
+    })
+    expect(text).toContain('photo\ufffdgpj.exe')
+    expect(text).not.toMatch(/[\u202e\u2029]/)
+  })
   it('verifies host keys; the default button is safe for changed keys', async () => {
     const answers = await onPage('prompts', 'host-key', async () => {
       const key = { kind: 'host-key', hostname: 'www.example.net', port: 2222, type: 'ssh-ed25519', fingerprint: 'SHA256:abc' }

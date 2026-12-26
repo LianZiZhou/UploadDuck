@@ -15,6 +15,8 @@ interface Lane {
   header: string | undefined
   /** The last request carried an answer to a challenge. */
   answered: boolean
+  /** Of the request that uses the lane. */
+  signal: AbortSignal | undefined
 }
 
 export interface NtlmTransportOptions extends Pick<HttpClientOptions, 'tls' | 'mapError' | 'authorize'> {
@@ -39,9 +41,10 @@ export class NtlmTransport {
     const lane = this.#lanes.find(l => !l.busy) ?? this.#open()
     const free = () => { lane.busy = false }
     lane.busy = true
+    lane.signal = request.signal
     try {
       // Uploads that cannot be repeated must not run into a challenge.
-      if (!lane.authenticated || typeof request.body === 'function') await this.#handshake(lane, request.url, request.signal)
+      if (!lane.authenticated || typeof request.body === 'function') await this.#handshake(lane, request.url)
       const response = await lane.client.request(request)
       lane.authenticated = true
       if (response.body.closed) free()
@@ -62,7 +65,7 @@ export class NtlmTransport {
       upgrade: (s, h, o) => context.connector.upgrade(s, h, o),
     }
     const lane: Lane = {
-      busy: false, authenticated: false, header: undefined, answered: false,
+      busy: false, authenticated: false, header: undefined, answered: false, signal: undefined,
       client: new HttpClient({
         context: { ...context, connector }, maxSockets: 1, ...(tls && { tls }), ...(mapError && { mapError }),
         authorize: async request => {
@@ -85,8 +88,9 @@ export class NtlmTransport {
   }
 
   /** Exchanges the first two messages with a harmless request; the third one goes with the actual request. */
-  async #handshake(lane: Lane, url: URL, signal?: AbortSignal): Promise<void> {
+  async #handshake(lane: Lane, url: URL): Promise<void> {
     const { scheme, login } = this.#options
+    const { signal } = lane
     const negotiate = ntlmNegotiate()
     const response = await lane.client.send({
       method: 'PROPFIND', url, headers: { depth: '0', 'content-length': 0, authorization: `${scheme} ${negotiate.toString('base64')}` },

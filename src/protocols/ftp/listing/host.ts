@@ -78,7 +78,7 @@ export function mvsParser({ zone }: ParseContext): LineParser {
   }
 }
 
-const AS400 = /^(\S+)\s+(?:(\d+)\s+)?(?:(\d{1,4})[/.-](\d{1,2})[/.-](\d{1,4})\s+(\d{1,2}):(\d{2}):(\d{2})\s+)?(\*[A-Z0-9]+)\s+(.*\S)\s*$/
+const AS400 = /^(\S+)\s+(?:(\d+)\s+)?(?:(\d{1,4})[/.-](\d{1,2})[/.-](\d{1,4})\s+(\d{1,2}):(\d{2}):(\d{2})\s+)?(\*[A-Z0-9]+)\s+(\S.*)$/s
 /** Database files and libraries contain other objects. */
 const AS400_FOLDERS = new Set(['*DIR', '*DDIR', '*LIB', '*FLR', '*FILE'])
 
@@ -89,10 +89,10 @@ export function as400Parser({ zone, folder }: ParseContext): LineParser {
     if (!m) return undefined
     const [, owner, size, a = '', b = '', c = '', hour, minute, second, kind = '', path = ''] = m
     // Listings of a library also show the members of its files as `FILE.FILE/MEMBER.MBR`.
-    const parts = path.replace(/\/$/, '').split('/')
+    const parts = path.trimEnd().replace(/\/$/, '').split('/')
     const name = parts.pop()!
     if (parts.length && parts.at(-1)!.toUpperCase() !== folder.toUpperCase()) return null
-    const type = AS400_FOLDERS.has(kind) || path.endsWith('/') ? 'directory' : kind === '*SYMLNK' ? 'symlink' : 'file'
+    const type = AS400_FOLDERS.has(kind) || path.trimEnd().endsWith('/') ? 'directory' : kind === '*SYMLNK' ? 'symlink' : 'file'
     // The order depends on the job; year first is the default of the IFS listing.
     const [year, month, day] = [[a, b, c], [c, a, b], [c, b, a]].map(o => [o[0] ? fullYear(o[0]) : 0, Number(o[1]), Number(o[2])] as const).find(o => isDate(...o)) ?? [0, 0, 0]
     return {

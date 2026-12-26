@@ -13,7 +13,7 @@ import { WebDavSession } from '../../../src/protocols/webdav/session.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
 
-export const python = resolve('.venv-test/Scripts/python.exe')
+export const python = resolve(process.platform === 'win32' ? '.venv-test/Scripts/python.exe' : '.venv-test/bin/python')
 export const hasPython = existsSync(python)
 if (!hasPython) console.warn('Skipping WebDAV tests against wsgidav: .venv-test is missing')
 

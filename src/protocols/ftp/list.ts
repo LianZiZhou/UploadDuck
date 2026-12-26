@@ -2,6 +2,7 @@ import type { PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { basename, dirname, joinPath, makeItem } from '../../core/util/paths.ts'
 import type { FtpConnection, Transfer } from './connection.ts'
+import { MAX_LINE } from './control.ts'
 import { DataConnectionError } from './data.ts'
 import { listParser } from './listing/index.ts'
 import { parseFacts } from './listing/mlsx.ts'
@@ -17,8 +18,9 @@ const MAX_RESOLVED_LINKS = 200
 /** Some servers report an empty folder as a failure. */
 const EMPTY = /no (files|members|data ?sets) found/i
 
-type Method = 'MLSD' | 'STAT' | 'LIST -a' | 'LIST'
-const METHODS: [Method, string?][] = [['MLSD', 'ftp.command.mlsd'], ['STAT', 'ftp.command.stat'], ['LIST -a', 'ftp.command.lista'], ['LIST']]
+type Method = 'MLSD' | 'STAT -a' | 'STAT' | 'LIST -a' | 'LIST'
+/** vsftpd, which has no MLSD, only shows hidden files with `-a`. */
+const METHODS: [Method, string?][] = [['MLSD', 'ftp.command.mlsd'], ['STAT -a', 'ftp.command.stat'], ['STAT', 'ftp.command.stat'], ['LIST -a', 'ftp.command.lista'], ['LIST']]
 
 /** Lists a folder with the first command that yields a usable result and passes the items on as they arrive. */
 export async function listDirectory(c: FtpConnection, directory: PathRef, emit: (items: RemoteItem[]) => void): Promise<void> {
@@ -31,10 +33,17 @@ export async function listDirectory(c: FtpConnection, directory: PathRef, emit: 
     // Without FEAT it is worth a try.
     if (method === 'MLSD' && c.capabilities.known && !c.capabilities.has('MLST') && !c.capabilities.has('MLSD')) continue
     // Only STAT works without a data connection.
-    if (method !== 'STAT' && failure instanceof DataConnectionError) continue
+    const status = method === 'STAT' || method === 'STAT -a'
+    // Servers expand patterns, so that other folders would be listed.
+    if (status && /[*?[\]{}]/.test(directory.path)) continue
+    if (!status && failure instanceof DataConnectionError) continue
     const collector = new Collector(c, directory, emit)
     try {
-      if (method === 'STAT' ? await listByStatus(c, directory, collector) : await listByTransfer(c, method, directory, collector)) return await collector.finish()
+      if (status ? await listByStatus(c, method, directory, collector) : await listByTransfer(c, method, directory, collector)) {
+        // The next listing need not try the option again.
+        if (method !== 'STAT -a') c.unusable.add('STAT -a')
+        return await collector.finish()
+      }
       if (method === 'LIST') failure = new BackendError('interoperability', 'The format of the directory listing is not supported', { path: directory.path })
     } catch (e) {
       const error = toBackendError(e)
@@ -97,12 +106,13 @@ function lineParser(c: FtpConnection, directory: PathRef): LineParser {
 }
 
 /** Returns false when the output is not understood or suspiciously empty. */
-async function listByTransfer(c: FtpConnection, method: Exclude<Method, 'STAT'>, directory: PathRef, collector: Collector): Promise<boolean> {
+async function listByTransfer(c: FtpConnection, method: Exclude<Method, 'STAT' | 'STAT -a'>, directory: PathRef, collector: Collector): Promise<boolean> {
   const parse: LineParser = method === 'MLSD'
     ? line => { const entry = parseFacts(line); return entry?.self ? null : entry }
     : lineParser(c, directory)
   // Mainframes convert listings from their own character set.
   await c.type(/VMS|MVS|z\/OS|OS\/400/i.test(c.system) ? 'A' : 'I')
+  let found = 0
   let understood = 0
   let unknown = 0
   try {
@@ -112,7 +122,7 @@ async function listByTransfer(c: FtpConnection, method: Exclude<Method, 'STAT'>,
         const line = c.codec.decode(bytes)
         if (!line.text.trim()) continue
         const entry = parse(line.text)
-        if (entry) collector.add(entry, line)
+        if (entry) { collector.add(entry, line); found++ }
         if (entry === undefined) unknown++
         else understood++
       }
@@ -125,18 +135,20 @@ async function listByTransfer(c: FtpConnection, method: Exclude<Method, 'STAT'>,
     throw e
   }
   if (unknown) c.context.log.debug('Unknown lines in directory listing', { path: directory.path, unknown })
-  // Servers that take `-a` for a file name report nothing.
-  return understood > 0 || (unknown === 0 && method !== 'LIST -a')
+  // Servers that take `-a` for a file name report nothing, others at least the folder itself.
+  return method === 'LIST -a' ? found > 0 : understood > 0 || unknown === 0
 }
 
 /** STAT sends the listing over the control connection. Many servers only support it halfway, so the result has to be convincing. */
-async function listByStatus(c: FtpConnection, directory: PathRef, collector: Collector): Promise<boolean> {
-  const reply = await c.command('STAT', c.path({ path: directory.path, type: 'directory' }))
-  if (isUnsupported(reply)) c.unusable.add('STAT')
+async function listByStatus(c: FtpConnection, method: 'STAT' | 'STAT -a', directory: PathRef, collector: Collector): Promise<boolean> {
+  const reply = await c.command(method, c.path({ path: directory.path, type: 'directory' }))
+  if (isUnsupported(reply)) c.unusable.add(method)
   // Without the original bytes undecodable names would be lost.
   if (reply.code < 211 || reply.code > 213 || reply.guessed) return false
   const parse = lineParser(c, directory)
   const entries = replyBody(reply).map(line => parse(line.replace(/^ (?=\S)/, ''))).filter(e => e !== undefined)
+  // The entry of the folder itself proves that the option was understood.
+  if (method === 'STAT -a' && !entries.some(e => e?.name === '.')) return false
   const [only] = entries
   // Some servers describe the folder, or a link to it, instead of its contents.
   if (!only && entries.length < 2) return only === null
@@ -161,6 +173,7 @@ export async function* readLines(transfer: Transfer, timeout: number): AsyncGene
         yield line.at(-1) === 13 ? line.subarray(0, -1) : line
       }
       partial = Buffer.concat([partial, chunk.subarray(start)])
+      if (partial.length > MAX_LINE) throw new BackendError('interoperability', 'A line of the server is too long')
     }
     if (partial.length) yield partial
   } finally {

@@ -2,7 +2,7 @@ import { BackendError } from '../../core/errors.ts'
 import { slice } from './wire.ts'
 
 /** Kinds of reparse points that are links ([MS-FSCC] 2.1.2.1). Others, such as cloud or DFS placeholders, act like ordinary files. */
-export const ReparseTag = { MOUNT_POINT: 0xa0000003, SYMLINK: 0xa000000c, WSL_SYMLINK: 0xa000001d } as const
+const ReparseTag = { MOUNT_POINT: 0xa0000003, SYMLINK: 0xa000000c, WSL_SYMLINK: 0xa000001d } as const
 export const isLink = (tag: number): boolean => (Object.values(ReparseTag) as number[]).includes(tag)
 const RELATIVE = 1
 

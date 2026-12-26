@@ -7,7 +7,7 @@ import type { TLSSocket } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { conformance, folder, listAll } from '../../support/conformance.ts'
-import { hasPython, multistatus, openSession, python, startMock, startWsgidav, temporary } from './servers.ts'
+import { createSession, hasPython, multistatus, openSession, python, startMock, startWsgidav, temporary } from './servers.ts'
 import type { MockServer, TestServer } from './servers.ts'
 
 describe.skipIf(!hasPython)('TLS', () => {
@@ -81,7 +81,15 @@ describe.skipIf(!hasPython)('TLS', () => {
       const { session, context } = await openSession(mock.port, { secure: true, credentials: { anonymous: true }, answers: [{ clientCertificate: path('client.p12'), clientCertificatePassphrase: 'p12 secret' }] })
       expect(context.prompts.map(p => p.fields.certificate)).toEqual([true])
       await session.close()
-      await expect(openSession(mock.port, { secure: true, credentials: { anonymous: true } })).rejects.toMatchObject({ code: 'login-canceled' })
+    })
+    it('goes on without a certificate when the prompt is canceled, and does not ask again', async () => {
+      const uuid = `declined-${version}`
+      const made = createSession(mock.port, { secure: true, host: { uuid }, credentials: { anonymous: true } })
+      for (let i = 0; i < 2; i++) await expect(made.session.connect()).rejects.toMatchObject({ code: 'ssl-failure' })
+      expect(made.context.prompts).toHaveLength(1)
+      // Choosing one in the bookmark still works.
+      const { session } = await openSession(mock.port, { secure: true, host: { uuid, clientCertificate: path('client.p12') }, credentials: { anonymous: true, clientCertificatePassphrase: 'p12 secret' } })
+      await session.close()
     })
   })
   it('explains unusable certificate files', async () => {

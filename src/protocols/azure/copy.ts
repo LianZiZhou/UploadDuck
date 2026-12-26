@@ -1,11 +1,12 @@
 import type { PathRef, RemoteItem } from '../../core/contracts/item.ts'
 import { BackendError, isCanceled } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
+import { child, childrenOf, textOf } from '../../core/net/xml.ts'
 import { sleep } from '../../core/util/async.ts'
 import { encodePath, makeItem } from '../../core/util/paths.ts'
-import { blobName, LONG_TIMEOUT, parseRevision } from './client.ts'
+import { blobName, createdSince, LONG_TIMEOUT, parseRevision, revisionQuery } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
-import { isCode } from './errors.ts'
+import { azureCode, isCode } from './errors.ts'
 import { listBlobs } from './list.ts'
 import type { ListQuery } from './list.ts'
 
@@ -15,27 +16,56 @@ const MAX_POLL_DELAY = 10_000
 
 export interface CopyOptions { overwrite?: boolean; signal?: AbortSignal }
 
-/** Server-side copy of a blob, version or snapshot with its properties and metadata. */
+/** Index tags as header. Copies do not get them by themselves. */
+async function tagsOf(client: AzureClient, source: BlobName, properties: HttpResponse, signal?: AbortSignal): Promise<Record<string, string>> {
+  // Only reported to those who may read them.
+  if (!Number(properties.header('x-ms-tag-count') ?? 0)) return {}
+  const tags = await client.xml({ container: source.container, key: source.key, query: { ...revisionQuery(source), comp: 'tags' }, ...(signal && { signal }) })
+  return { 'x-ms-tags': childrenOf(child(tags, 'TagSet'), 'Tag').map(t => `${encodeURIComponent(textOf(t, 'Key') ?? '')}=${encodeURIComponent(textOf(t, 'Value') ?? '')}`).join('&') }
+}
+
+/** Server-side copy of a blob, version or snapshot with its properties, metadata and tags. */
 export async function copyBlob(client: AzureClient, source: BlobName, target: BlobName, o: CopyOptions = {}): Promise<void> {
+  if (source.container === target.container && source.key === target.key && source.versionId === undefined) throw new BackendError('conflict', 'A file cannot be copied onto itself', { path: `/${target.container}/${target.key}` })
   const properties = await client.head(source, o.signal)
-  const tier = properties.header('x-ms-access-tier')
-  const block = properties.header('x-ms-blob-type') === 'BlockBlob'
+  const type = properties.header('x-ms-blob-type') ?? 'BlockBlob', tier = properties.header('x-ms-access-tier')
   const headers = {
-    ...(!o.overwrite && { 'if-none-match': '*' }),
-    // Copies get the default tier of the account unless told otherwise. Copying into the archive would hide the content.
-    ...(block && tier && tier !== 'Archive' && properties.header('x-ms-access-tier-inferred') !== 'true' && { 'x-ms-access-tier': tier }),
+    ...(!o.overwrite && { 'if-none-match': '*' }), ...await tagsOf(client, source, properties, o.signal),
+    // Copies get the default tier of the account unless told otherwise. The service does not copy into the archive.
+    ...(type === 'BlockBlob' && tier && tier !== 'Archive' && properties.header('x-ms-access-tier-inferred') !== 'true' && { 'x-ms-access-tier': tier }),
   }
   const request = { method: 'PUT', container: target.container, key: target.key, ...(o.signal && { signal: o.signal }) }
-  if (block && Number(properties.header('content-length')) <= SYNC_LIMIT) {
+  const run = async () => {
+    if (type === 'BlockBlob' && Number(properties.header('content-length')) <= SYNC_LIMIT && await copyAtOnce()) return
+    const background = { ...request, headers: { ...headers, ...await client.copySource(source, true) } }
+    await waitForCopy(client, target, await client.once(background, copied), o.signal)
+  }
+  /** False when the server has to copy in the background instead. */
+  const copyAtOnce = async () => {
     try {
-      await client.send({ ...request, headers: { ...headers, ...await client.copySource(source, false), 'x-ms-requires-sync': 'true' }, timeout: LONG_TIMEOUT })
-      return
+      await client.once({ ...request, headers: { ...headers, ...await client.copySource(source, false), 'x-ms-requires-sync': 'true' }, timeout: LONG_TIMEOUT }, copied)
+      return true
     } catch (e) {
       // The service reads the source like an anonymous client here, which for example the firewall of the account may refuse.
       if (!isCode(e, 'access-denied', 'login-failure', 'invalid-argument', 'unsupported', 'retriable', 'not-found', 'interoperability')) throw e
+      return false
     }
   }
-  await waitForCopy(client, target, await client.send({ ...request, headers: { ...headers, ...await client.copySource(source, true) } }), o.signal)
+  /** The copy that a request with lost answer has started: new, and from this source. */
+  const copied = async (started: number) => {
+    const found = await client.head(target, o.signal), from = found.header('x-ms-copy-source')
+    if (!createdSince(started, found, 'last-modified') || (from && new URL(from).pathname !== new URL(client.url(source.container, source.key)).pathname)) return undefined
+    const same = ['content-length', 'content-md5'].every(name => found.header(name) === properties.header(name))
+    return same || found.header('x-ms-copy-status') === 'pending' ? found : undefined
+  }
+  try {
+    await run()
+  } catch (e) {
+    if (!o.overwrite || azureCode(e) !== 'InvalidBlobType') throw e
+    // Copies only replace blobs of the same type. The source still has the content if the second attempt fails.
+    await client.send({ ...request, headers: { 'x-ms-blob-type': type, ...(type === 'PageBlob' && { 'x-ms-blob-content-length': '0' }) } })
+    await run()
+  }
 }
 
 /** Waits for an asynchronous copy. Canceling also ends it on the server. */
@@ -56,7 +86,7 @@ async function waitForCopy(client: AzureClient, target: BlobName, started: HttpR
   }
   if (status === 'success' || status === undefined) return
   // Failed copies leave an empty file.
-  await client.send({ method: 'DELETE', container: target.container, key: target.key, ...(signal && { signal }) }).catch(() => undefined)
+  await client.remove({ ...target, ...(signal && { signal }) }).catch(() => undefined)
   throw new BackendError('interoperability', `The server could not copy the file${reason ? `: ${reason}` : ''}`, { path: `/${target.container}/${target.key}` })
 }
 
@@ -101,7 +131,7 @@ export async function revertVersion(client: AzureClient, version: PathRef, signa
   if (source.versionId === undefined) throw new BackendError('invalid-argument', 'No version given', { path: version.path })
   const target = { container: source.container, key: source.key }
   const request = { ...target, method: 'PUT', ...(signal && { signal }) }
-  if (!source.key) {
+  if (source.root) {
     await client.send({
       ...request, query: { restype: 'container', comp: 'undelete' },
       headers: { 'x-ms-deleted-container-name': source.container, 'x-ms-deleted-container-version': source.versionId },

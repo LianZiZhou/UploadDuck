@@ -3,12 +3,12 @@ import type { MultipartFeature, MultipartUpload, OpOptions, PartOptions, PathRef
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { buildXml, childrenOf, textOf } from '../../core/net/xml.ts'
 import { createHasher } from '../../core/util/checksum.ts'
-import { encodeRfc3986 } from '../../core/util/paths.ts'
 import { toAccessControls, xmlAcl } from './acl.ts'
 import { locateObject, objectUrl, withSignal, xmlUrl } from './api.ts'
-import type { StorageApi } from './api.ts'
+import type { Location, StorageApi } from './api.ts'
+import { combinedCrc32c } from './crc.ts'
 import { reasonOf } from './errors.ts'
-import { HEADER_NAMES, objectItem, propertyOf, toBase64 } from './items.ts'
+import { HEADER_NAMES, objectItem, propertyOf, toBase64, toHex } from './items.ts'
 import { getObject } from './list.ts'
 import { checksumFields, hashHeader, uploadSettings } from './upload.ts'
 import { OBJECT_FIELDS } from './types.ts'
@@ -50,9 +50,11 @@ async function create(api: StorageApi, file: PathRef, options: WriteOptions): Pr
   const target = locateObject(file)
   const { settings, acl } = uploadSettings(api, file, options)
   const { headers, patch } = prepare(settings)
+  // An explicit list can only be set on the finished object, which nobody else shall read until then.
   if (acl && !acl.canned && acl.entries.length) patch.acl = toAccessControls(acl)
+  const canned = acl?.canned ?? (patch.acl && 'private')
   const start = (extra: Record<string, string>) => api.request({ method: 'POST', url: `${xmlUrl(target)}?uploads`, headers: { ...headers, ...extra }, buckets: [target.bucket], xml: true, ...withSignal(options.signal) })
-  const response = acl?.canned ? await api.withAcl(target.bucket, () => start({ 'x-goog-acl': xmlAcl(acl.canned!) }), () => start({})) : await start({})
+  const response = canned ? await api.withAcl(target.bucket, () => start({ 'x-goog-acl': xmlAcl(canned) }), () => start({})) : await start({})
   const id = textOf(await response.xml(), 'UploadId')
   if (!id) throw new BackendError('interoperability', 'The server did not return an upload ID')
   return { id, file: { path: file.path, type: 'file' }, createdAt: Date.now(), ...(Object.keys(patch).length && { state: { patch: JSON.stringify(patch) } }) }
@@ -106,29 +108,10 @@ async function listParts(api: StorageApi, upload: MultipartUpload, { signal }: O
   return parts
 }
 
-async function pending(api: StorageApi, file: PathRef, { signal }: OpOptions = {}): Promise<MultipartUpload[]> {
-  const { bucket, key } = locateObject(file)
-  const uploads: MultipartUpload[] = []
-  let markers: { 'key-marker'?: string | undefined; 'upload-id-marker'?: string | undefined } | undefined = {}
-  while (markers) {
-    const response = await api.request({ url: `/${encodeRfc3986(bucket)}?uploads`, query: { prefix: key, ...markers }, buckets: [bucket], xml: true, ...withSignal(signal) })
-    const root = await response.xml()
-    const page = childrenOf(root, 'Upload')
-    for (const u of page) {
-      const id = textOf(u, 'UploadId')
-      const createdAt = Date.parse(textOf(u, 'Initiated') ?? '')
-      if (id && textOf(u, 'Key') === key) uploads.push({ id, file: { path: file.path, type: 'file' }, ...(createdAt && { createdAt }) })
-    }
-    // Uploads are sorted by name, and with this prefix the exact name comes first.
-    const more = textOf(root, 'IsTruncated') === 'true' && page.every(u => textOf(u, 'Key') === key)
-    markers = more ? { 'key-marker': textOf(root, 'NextKeyMarker'), 'upload-id-marker': textOf(root, 'NextUploadIdMarker') } : undefined
-  }
-  return uploads.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
-}
-
 async function complete(api: StorageApi, upload: MultipartUpload, parts: UploadedPart[], { signal }: OpOptions = {}): Promise<WriteResult> {
   const target = locateObject(upload.file)
   const ordered = [...parts].sort((a, b) => a.number - b.number)
+  const checksum = combinedCrc32c(ordered)
   try {
     const response = await api.request({
       method: 'POST', url: xmlUrl(target), query: { uploadId: upload.id }, buckets: [target.bucket], xml: true, timeout: COMPLETE_TIMEOUT, ...withSignal(signal),
@@ -137,8 +120,10 @@ async function complete(api: StorageApi, upload: MultipartUpload, parts: Uploade
     const root = await response.xml()
     // Failures while the parts are assembled are reported after the status line was sent.
     if (root.name === 'Error') throw new BackendError('retriable', textOf(root, 'Message') ?? 'The server could not assemble the parts')
+    const stored = /crc32c=([A-Za-z0-9+/=]+)/.exec(response.header('x-goog-hash') ?? '')?.[1]
+    if (stored && checksum && toHex(stored) !== checksum) throw new BackendError('checksum-mismatch', 'The assembled file differs from what was sent', { path: upload.file.path })
   } catch (e) {
-    if (reasonOf(e) !== 'NoSuchUpload' || !(await isStored(api, upload, ordered, signal))) throw e
+    if (reasonOf(e) !== 'NoSuchUpload' || !checksum || !(await isStored(api, target, checksum, signal))) throw e
   }
   const patch = upload.state?.patch
   let object: ObjectResource | undefined
@@ -148,15 +133,13 @@ async function complete(api: StorageApi, upload: MultipartUpload, parts: Uploade
     object = acl ? await api.withAcl(target.bucket, () => send({ ...settings, acl }), () => send(settings)) : await send(settings)
   }
   object ??= await getObject(api, target.bucket, target.key, undefined, signal)
-  return { ref: { path: upload.file.path, type: 'file' }, attributes: objectItem(target.bucket, object).attributes }
+  return { ref: { path: upload.file.path, type: 'file' }, attributes: objectItem(target.bucket, object, false).attributes }
 }
 
-/** True when an earlier request completed the upload, but its answer got lost. */
-async function isStored(api: StorageApi, upload: MultipartUpload, parts: UploadedPart[], signal?: AbortSignal): Promise<boolean> {
-  const { bucket, key } = locateObject(upload.file)
-  const object = await getObject(api, bucket, key, undefined, signal).catch(() => undefined)
-  return object !== undefined && !object.md5Hash && Number(object.size) === parts.reduce((sum, p) => sum + p.size, 0)
-    && upload.createdAt !== undefined && Date.parse(object.timeCreated ?? '') > upload.createdAt - 60_000
+/** True when an earlier request completed the upload, but its answer got lost. Only the checksum tells the file from that of somebody else. */
+async function isStored(api: StorageApi, { bucket, key }: Location, checksum: string, signal?: AbortSignal): Promise<boolean> {
+  const { crc32c } = await getObject(api, bucket, key, undefined, signal).catch((): Partial<ObjectResource> => ({}))
+  return crc32c !== undefined && toHex(crc32c) === checksum
 }
 
 async function abort(api: StorageApi, upload: MultipartUpload, { signal }: OpOptions = {}): Promise<void> {
@@ -172,7 +155,6 @@ export function multipartFeature(api: StorageApi): MultipartFeature {
     minPartSize: MIN_PART_SIZE, maxParts: MAX_PARTS, parallel: true,
     partSize: size => Math.max(preferred, Math.ceil(size / MAX_PARTS / MIB) * MIB),
     create: (file, o) => create(api, file, o),
-    pending: (file, o) => pending(api, file, o),
     uploadPart: (upload, number, source, part) => uploadPart(api, upload, number, source, part),
     listParts: (upload, o) => listParts(api, upload, o),
     complete: (upload, parts, o) => complete(api, upload, parts, o),

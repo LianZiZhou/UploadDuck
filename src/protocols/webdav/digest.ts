@@ -57,6 +57,7 @@ export class DigestState {
     this.#cnonce = cnonce
   }
 
+  get nonce(): string { return this.#nonce }
   /** The server demands a hash over the request content. */
   get hashesBody(): boolean { return this.#qop === 'auth-int' }
 

@@ -1,5 +1,5 @@
 import { parsePlist, type PlistValue } from '../plist/index.ts'
-import { createSite, parseServer, protocolByName, protocolByPort, toPort, type ImportedSite, type ImportProtocol } from './site.ts'
+import { createSite, NO_PROTOCOL, NO_SERVER, parseServer, pick, protocolByName, protocolByPort, toPort, type ImportedSite, type ImportProtocol, type Skip } from './site.ts'
 
 /**
  * Several applications store their servers in an undocumented tree of dictionaries (property list, JSON, XML). This reader
@@ -14,7 +14,9 @@ export interface TreeOptions {
   /** Protocol of entries that do not tell. */
   fallback?: ImportProtocol
   /** Folders and fields whose content is not a bookmark, e.g. the connection history. */
-  skip?: RegExp
+  ignore?: RegExp
+  /** Learns about entries that look like a bookmark but cannot be used. */
+  skip?: Skip
   /** Passwords are encrypted in most applications and therefore ignored unless this function accepts them. */
   password?(value: string): boolean
 }
@@ -33,6 +35,7 @@ const FIELDS = {
   identityFile: ['privatekey', 'privatekeyfile', 'keyfile', 'identityfile', 'privatekeypath'],
   region: ['region'],
   role: ['assumedrolearn', 'rolearn'],
+  externalId: ['assumedroleexternalid'],
   password: ['awssecretkey', 'secretaccesskey', 'secretkey', 'password'],
 }
 type Field = keyof typeof FIELDS
@@ -54,23 +57,33 @@ function reader(dict: Dictionary, options: TreeOptions): (field: Field) => strin
 
 interface Position { labels: string[]; /** Name of the closest named dictionary around this one. */ title?: string | undefined; /** Protocol named by the field that holds this entry. */ hint?: ImportProtocol | undefined }
 
-function siteOf(dict: Dictionary, { labels, title, hint }: Position, options: TreeOptions): ImportedSite | undefined {
+/** For servers without a known protocol. An unknown one must not become FTP, which would send the password unencrypted. */
+function protocolByServer(hostname: string, port: number | undefined, known: boolean): ImportProtocol | undefined {
+  if (/(^|\.)s3([.-][\w.-]+)?\.amazonaws\.com$/i.test(hostname)) return 's3'
+  if (/^storage\.googleapis\.com$/i.test(hostname)) return 'googlestorage'
+  return known || port === 22 || port === 990 ? protocolByPort(port) : undefined
+}
+
+/** The bookmark, the reason why an entry is none, or undefined for other data. */
+function siteOf(dict: Dictionary, { labels, title, hint }: Position, options: TreeOptions): ImportedSite | string | undefined {
   const get = reader(dict, options)
   const type = get('protocol')
   const url = [get('url'), get('hostname')].find(value => /^[a-z][\w+.-]*:\/\//i.test(value ?? ''))
   const server = parseServer(url ?? get('hostname') ?? '')
   const port = toPort(get('port')) ?? server?.port
-  const byType = type === undefined ? undefined : options.protocols?.[type] ?? protocolByName(type)
+  const byType = type === undefined ? undefined : pick(options.protocols ?? {}, type) ?? protocolByName(type)
   // A web address without a protocol field is a web bookmark, not a server.
   const byScheme = /^https?$/.test(server?.scheme ?? '') && !byType ? options.fallback : protocolByName(server?.scheme)
   let protocol = byType ?? byScheme
   if (protocol === 'dav' && server?.scheme === 'https') protocol = 'davs'
-  if (!protocol && !server?.scheme) protocol = hint ?? options.fallback ?? (server && protocolByPort(port))
+  if (!protocol && !server?.scheme) protocol = hint ?? options.fallback ?? (server && protocolByServer(server.hostname, port, type === undefined))
   const username = get('username')
   const nickname = get('nickname')
   const secret = get('password')
   // Without a server only services with a well-known address are meaningful, and only when an account is given.
-  if (!protocol || !server && !username) return undefined
+  if (!protocol) return server && (nickname || type) ? NO_PROTOCOL : undefined
+  if (!server && !username) return byType && nickname ? NO_SERVER : undefined
+  const externalId = get('externalId')
   return createSite({
     protocol, port,
     username: username ?? server?.username,
@@ -81,7 +94,8 @@ function siteOf(dict: Dictionary, { labels, title, hint }: Position, options: Tr
     defaultPath: get('path') ?? server?.path,
     downloadFolder: get('localPath'), webUrl: get('webUrl'), comment: get('comment'),
     identityFile: get('identityFile'), region: get('region'), role: get('role'),
-  })
+    custom: externalId ? { 's3.assumerole.externalid': externalId } : undefined,
+  }) ?? NO_SERVER
 }
 
 export function collectSites(tree: unknown, options: TreeOptions = {}): ImportedSite[] {
@@ -98,18 +112,20 @@ export function collectSites(tree: unknown, options: TreeOptions = {}): Imported
     if (Array.isArray(node)) { for (const child of node) visit(child, position); return }
     if (!isDictionary(node)) return
     const site = siteOf(node, position, options)
-    if (site) { sites.push(site); return }
+    if (typeof site === 'object') { sites.push(site); return }
+    const before = sites.length
     const { labels, title } = position
     const name = reader(node, options)('nickname')
-    if (name && options.skip?.test(name)) return
+    if (name && options.ignore?.test(name)) return
     const outer = name && title ? [...labels, title] : labels
     for (const [key, child] of Object.entries(node)) {
-      if (options.skip?.test(key)) continue
+      if (options.ignore?.test(key)) continue
       const hint = protocolByName(key) ?? position.hint
       // A list holds the members of a folder, a nested dictionary the details of an entry.
       if (Array.isArray(child)) visit(child, { labels: name ? [...outer, name] : title ? [...labels, title] : labels, hint })
       else visit(child, { labels: outer, title: name ?? title, hint })
     }
+    if (site && sites.length === before) options.skip?.(name ?? title ?? reader(node, options)('hostname'), site)
   }
   visit(tree, { labels: [] })
   return sites

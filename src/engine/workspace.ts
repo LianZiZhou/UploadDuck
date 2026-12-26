@@ -16,6 +16,8 @@ export class Workspace {
   readonly #log: Logger
   readonly #open = new Map<BrowserId, Host>()
   readonly #mutex = new Mutex()
+  /** Files that were read or written here. Others are left alone: a file that cannot be read now may hold a window. */
+  readonly #files = new Set<string>()
   #previous: Promise<Host[]>
   /** The last sessions wait to be restored and must not be overwritten. */
   #restored = false
@@ -31,7 +33,7 @@ export class Workspace {
     const names = (await readdir(this.#directory).catch(() => [])).filter(n => n.endsWith('.duck')).sort()
     const hosts: Host[] = []
     for (const name of names) {
-      try { hosts.push(await readDuckFile(join(this.#directory, name))) } catch (e) { this.#log.warn('Cannot restore a window', { file: name, reason: toBackendError(e).message }) }
+      try { hosts.push(await readDuckFile(join(this.#directory, name))); this.#files.add(name) } catch (e) { this.#log.warn('Cannot restore a window', { file: name, reason: toBackendError(e).message }) }
     }
     return hosts
   }
@@ -71,10 +73,27 @@ export class Workspace {
     await this.#previous
     await this.#mutex.run(async () => {
       await mkdir(this.#directory, { recursive: true })
-      const old = (await readdir(this.#directory)).filter(n => n.endsWith('.duck'))
       const run = randomUUID().slice(0, 8)
-      for (const [i, host] of hosts.entries()) await writeDuckFile(join(this.#directory, `${String(i + 1).padStart(3, '0')}-${run}.duck`), host)
-      for (const name of old) await rm(join(this.#directory, name), { force: true })
+      const old = [...this.#files]
+      const written = hosts.map((_, i) => `${String(i + 1).padStart(3, '0')}-${run}.duck`)
+      try {
+        for (const [i, host] of hosts.entries()) await writeDuckFile(join(this.#directory, written[i]!), host)
+      } catch (e) {
+        // The previous state stays valid; a mixture would open windows twice.
+        await this.#remove(written)
+        throw e
+      }
+      for (const name of written) this.#files.add(name)
+      await this.#remove(old)
     })
+  }
+
+  /** What cannot be deleted now is tried again the next time. */
+  async #remove(names: string[]): Promise<void> {
+    for (const name of names) {
+      try { await rm(join(this.#directory, name), { force: true }); this.#files.delete(name) } catch (e) {
+        this.#log.warn('Cannot delete an old session file', { file: name, reason: toBackendError(e).message })
+      }
+    }
   }
 }

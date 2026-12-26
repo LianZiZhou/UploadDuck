@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { protocol } from '../../../src/protocols/freenet/index.ts'
@@ -46,6 +47,19 @@ describe.skipIf(missing)(`freenet Cloud${missing ? ` (${missing})` : ''}`, () =>
     await expect(session.features.stat(file('/failed.bin'))).rejects.toMatchObject({ code: 'not-found' })
     await session.close()
   })
+
+  it('does not wait for a source that was closed', async () => {
+    const { session } = await open()
+    for (const early of [true, false]) {
+      const source = new Readable({ read() { /* never ends */ } })
+      source.push('partial')
+      if (early) source.destroy()
+      else setTimeout(() => source.destroy(), 50)
+      await expect(session.features.write!(file('/closed.bin'), source, {})).rejects.toMatchObject({ name: 'BackendError' })
+    }
+    await expect(session.features.stat(file('/closed.bin'))).rejects.toMatchObject({ code: 'not-found' })
+    await session.close()
+  }, 10_000)
 
   it('asks again after a wrong password and keeps passwords out of the transcript', async () => {
     const { session, context } = await open({ ...login, password: 'wrong' }, [login])

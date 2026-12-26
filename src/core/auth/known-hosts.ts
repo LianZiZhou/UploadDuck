@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
+import { domainToASCII } from 'node:url'
 import type { HostKeyCallback, Logger, OptionReader } from '../contracts/context.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { Mutex } from '../util/async.ts'
@@ -27,7 +28,8 @@ export function parseKnownHostsLine(line: string): KnownHostEntry | undefined {
 
 /** Name used in the file: the port is only written when it is not 22. */
 export function knownHostsName(hostname: string, port: number): string {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const name = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const host = /[^\x00-\x7f]/.test(name) ? domainToASCII(name) || name : name
   return port === 22 ? host : `[${host}]:${port}`
 }
 

@@ -251,7 +251,7 @@ export class SmbSession extends BaseSession {
       }
     } catch (e) {
       source.destroy()
-      throw e
+      throw toBackendError(e, { fallback: 'interoperability', path: file.path })
     }
   }
 
@@ -495,7 +495,7 @@ const WRITING = {
 const sizeError = (expected: number, actual: number, path: string) => new BackendError('interoperability', `Expected ${expected} bytes, got ${actual}`, { path })
 
 /** `DOMAIN\\user`, `user@domain` or a plain name in the default domain. */
-export function parseUser(name: string, password: string, defaultDomain: string): Identity {
+function parseUser(name: string, password: string, defaultDomain: string): Identity {
   const slash = name.indexOf('\\')
   if (slash >= 0) return { domain: name.slice(0, slash), user: name.slice(slash + 1), password }
   // The server knows the domain of a principal name.

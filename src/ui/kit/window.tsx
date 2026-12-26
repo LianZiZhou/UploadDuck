@@ -7,6 +7,7 @@ import { cx, root, trackPointer } from './dom.ts'
 import { Glyph } from './glyph.tsx'
 import type { GlyphName } from './glyph.tsx'
 import { MenuTree } from './menu.tsx'
+import { visibleText } from './text.ts'
 import type { Anchor } from './menu.tsx'
 import { modals, registerSystemMenu, windowActive } from './runtime.ts'
 import type { MenuItem, StatusBarProps, WindowFrameProps } from './types.ts'
@@ -18,7 +19,7 @@ interface CaptionProps { id?: string; text: string; icon?: string; active: boole
 export function Caption(p: CaptionProps) {
   return <div className={cx('k-caption', !p.active && 'k-inactive')} onPointerDown={p.onPointerDown}>
     {p.icon && <span ref={p.iconRef} className="k-caption-icon" onMouseDown={e => { if (e.button === 0) p.onIconPress?.() }} onDoubleClick={p.onIconDoubleClick}><Icon name={p.icon} /></span>}
-    <span id={p.id} className="k-caption-text">{p.text}</span>
+    <span id={p.id} className="k-caption-text">{visibleText(p.text)}</span>
     <span className="k-caption-buttons" onPointerDown={e => e.stopPropagation()}>
       {p.buttons.map(b => <button key={b.glyph} type="button" tabIndex={-1} className={`k-cap k-cap-${b.glyph}`} disabled={b.disabled} aria-label={b.label} onMouseDown={e => e.preventDefault()} onClick={b.onClick}><Glyph name={b.glyph} /></button>)}
     </span>
@@ -32,7 +33,7 @@ export function WindowFrame(p: WindowFrameProps) {
   const [menu, setMenu] = useState<{ anchor: Anchor; owner: Element | null }>()
   const icon = useRef<HTMLSpanElement>(null)
   useEffect(() => window.duck?.shell.on('window.state', s => { setState({ maximized: s.maximized, fullscreen: s.fullscreen }); windowActive.set(s.focused) }), [])
-  useEffect(() => { void window.duck?.shell.call('window.setTitle', p.caption) }, [p.caption])
+  useEffect(() => { void window.duck?.shell.call('window.setTitle', visibleText(p.caption)) }, [p.caption])
   const has = { minimize: true, maximize: true, close: true, ...p.buttons }
   const sizable = p.resizable !== false
   const close = p.onClose ?? (() => control('close'))

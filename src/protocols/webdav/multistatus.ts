@@ -64,6 +64,8 @@ function propertyElements(names: PropertyName[], content: (index: number) => str
 const HEAD = '<?xml version="1.0" encoding="utf-8"?>\n'
 /** Characters of one `response` element; far more than all properties of an item need. */
 const MAX_ELEMENT = 8 * 1024 * 1024
+/** Items of answers that are not handled as a stream. */
+const MAX_COLLECTED = 100_000
 
 /** Body of a PROPFIND; undefined asks for all properties. */
 export function propfindBody(names?: PropertyName[]): string {
@@ -206,9 +208,12 @@ export async function* readMultistatus(response: HttpResponse, signal?: AbortSig
   }
 }
 
-/** Collects a multistatus response of limited size. */
-export async function collectMultistatus(response: HttpResponse, signal?: AbortSignal): Promise<DavResource[]> {
-  const all: DavResource[] = []
-  for await (const chunk of readMultistatus(response, signal)) all.push(...chunk)
+/** Collects the items of an answer that is known to be small. */
+export async function collect<T>(chunks: AsyncIterable<T[]>): Promise<T[]> {
+  const all: T[] = []
+  for await (const chunk of chunks) {
+    all.push(...chunk)
+    if (all.length > MAX_COLLECTED) throw new BackendError('interoperability', 'The server sent more items than expected')
+  }
   return all
 }

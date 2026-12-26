@@ -87,10 +87,10 @@ function inList(list: net.BlockList, host: string): boolean {
 }
 
 /** Decision of the usual variables; `undefined` when none is set for this kind of connection. Lower case names win, as in curl. */
-export function environmentProxy(target: Target, env: Record<string, string | undefined>): ProxySettings | 'direct' | undefined {
+export function environmentProxy(target: Target, env: Record<string, string | undefined>): ProxySettings | 'direct' | 'invalid' | undefined {
   const read = (name: string) => env[name] || env[name.toUpperCase()] || undefined
   const scheme = target.port === 80 ? 'http' : target.port === 21 ? 'ftp' : 'https'
   const url = read(`${scheme}_proxy`) ?? read('all_proxy') ?? (scheme === 'ftp' ? read('https_proxy') : undefined)
   if (!url) return undefined
-  return isBypassed(target, (read('no_proxy') ?? '').split(/[\s,;]+/)) ? 'direct' : parseProxyUrl(url)
+  return isBypassed(target, (read('no_proxy') ?? '').split(/[\s,;]+/)) ? 'direct' : parseProxyUrl(url) ?? 'invalid'
 }

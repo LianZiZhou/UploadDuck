@@ -58,12 +58,16 @@ export class GoogleStorage {
   readonly denied = new Set<string>()
   /** Largest page of a listing. */
   pageSize = 1000
+  /** Sends the same page token forever. */
+  sameToken = false
   /** Bytes copied by one rewrite call. */
   rewriteSize = Infinity
   /** Whether `objects.move` exists. */
   moveSupported = true
   /** Called for every request, including the calls in a batch. Return a fault, or `reset` to cut the connection. */
   before: ((request: Logged) => Fault | 'reset' | undefined) | undefined
+  /** Called for every request; true executes it and then cuts the connection instead of answering. */
+  lose: ((request: Logged) => boolean) | undefined
   /** Bytes of the next chunk of a session that are stored before the connection breaks. */
   breakAfter: number | undefined
   /** Changes content on its way into the store. */
@@ -120,6 +124,7 @@ export class GoogleStorage {
       s.end(xml ? `<?xml version='1.0' encoding='UTF-8'?><Error><Code>${e.reason}</Code><Message>${escape(e.message)}</Message></Error>` : errorBody(e))
     }
     try {
+      if (this.lose?.(request)) { s.writeHead = () => s; s.write = () => true; s.end = () => { q.socket.destroy(); return s } }
       const fault = this.before?.(request)
       if (fault === 'reset') { q.socket.destroy(); return }
       if (fault) throw new ApiError(fault.status, fault.reason ?? (fault.status < 500 ? 'invalid' : 'backendError'), fault.message ?? 'Injected', fault.headers)
@@ -348,6 +353,7 @@ export class GoogleStorage {
 
   #list(bucket: Bucket, query: Record<string, string>): any {
     const { prefix = '', delimiter, startOffset, endOffset } = query
+    if (this.sameToken) return { kind: 'storage#objects', nextPageToken: 'same' }
     const after = query.pageToken ? JSON.parse(Buffer.from(query.pageToken, 'base64url').toString()) as { name: string; generation?: string } : undefined
     const items: any[] = [], prefixes: string[] = []
     const limit = Math.min(Number(query.maxResults ?? 1000), this.pageSize)
@@ -389,6 +395,7 @@ export class GoogleStorage {
       }
       case 'objects.patch': {
         const version = this.#version(bucket, key, query.generation)
+        this.#precondition(bucket, key, query)
         if (query.ifMetagenerationMatch !== undefined && query.ifMetagenerationMatch !== version.meta.metageneration) throw new ApiError(412, 'conditionNotMet', 'Precondition failed')
         const { acl, ...rest } = body
         for (const k of Object.keys(rest)) if (!SETTABLE.includes(k) || k === 'storageClass') throw new Violation(`${k} cannot be patched`)
@@ -407,6 +414,7 @@ export class GoogleStorage {
         if (!this.moveSupported) throw notFound('Not Found')
         const version = this.#version(bucket, key, undefined)
         this.#precondition(bucket, params.destinationObject!, query)
+        if (query.ifSourceGenerationMatch !== undefined && query.ifSourceGenerationMatch !== version.meta.generation) throw new ApiError(412, 'conditionNotMet', 'Precondition failed')
         if (key === params.destinationObject) throw new ApiError(400, 'invalid', 'The source and destination must have different names')
         const moved = this.#store(bucket.meta.name, { ...version.meta, md5Hash: undefined, crc32c: undefined, name: params.destinationObject }, version.data, { parts: version.meta.componentCount })
         moved.acl = version.acl

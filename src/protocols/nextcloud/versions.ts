@@ -1,4 +1,5 @@
 import type { RemoteItem, VersioningFeature } from '../../core/contracts/index.ts'
+import { BackendError } from '../../core/errors.ts'
 import { basename, encodeRfc3986, makeItem } from '../../core/util/paths.ts'
 import { dav as davName, isCollection, propertyDate, propertyNumber } from '../webdav/multistatus.ts'
 import { propfind } from './dav.ts'
@@ -41,8 +42,11 @@ export class Versions {
       },
       revert: async (version, options = {}) => {
         const nextcloud = flavor === 'nextcloud'
+        const current = nextcloud && version.fileId ? undefined : await this.#dav.stat({ path: version.path, type: 'file' }, options)
+        // The others copy the version to a path, where another file may be by now.
+        if (current && version.fileId && current.fileId !== version.fileId) throw new BackendError('conflict', 'The file was renamed or replaced since the version was listed', { path: version.path })
         const destination = nextcloud ? `${origin}${this.#collections.versions}/restore/target` : this.#dav.urlFor({ path: version.path, type: 'file' }).href
-        const url = this.#dav.urlFor(version.fileId ? version : { ...version, fileId: (await this.#dav.stat({ path: version.path, type: 'file' }, options)).fileId! })
+        const url = this.#dav.urlFor({ ...current && { fileId: current.fileId! }, ...version })
         await this.#dav.send({
           method: nextcloud ? 'MOVE' : 'COPY', url, headers: { destination, overwrite: 'T' },
           ...(options.signal && { signal: options.signal }),

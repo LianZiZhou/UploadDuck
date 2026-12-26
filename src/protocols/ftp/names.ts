@@ -39,17 +39,20 @@ export class NameCodec {
   }
 
   encode(text: string): Buffer {
+    if (!text.isWellFormed()) throw new BackendError('invalid-filename', `${text.toWellFormed()} contains characters that cannot be sent`)
     if (this.utf8) return Buffer.from(text)
     const bytes = iconv.encode(text, this.#charset)
     if (iconv.decode(bytes, this.#charset) !== text) throw new BackendError('invalid-filename', `${text} cannot be written in the character set ${this.#charset}`)
     return bytes
   }
 
-  /** Keeps the original bytes of a name found in a guessed line. */
+  /** Keeps the original bytes of a listed name when its line had to be guessed. */
   remember(path: string, name: string, line: DecodedLine): void {
-    const at = line.raw ? line.text.lastIndexOf(name) : -1
+    // The file may have been renamed since the last listing.
+    if (!line.raw) { this.#raw.delete(path); return }
+    const at = line.text.lastIndexOf(name)
     if (at < 0) return
-    const bytes = Buffer.from(line.raw!.subarray(at, at + name.length))
+    const bytes = Buffer.from(line.raw.subarray(at, at + name.length))
     if (bytes.every(b => b < 128)) return
     if (this.#raw.size >= MAX_REMEMBERED) this.#raw.delete(this.#raw.keys().next().value!)
     this.#raw.set(path, bytes)

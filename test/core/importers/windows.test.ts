@@ -128,6 +128,18 @@ describe('WinSCP', () => {
   })
 })
 
+describe('FTP over TLS', () => {
+  it('keeps the kind when the port does not tell', async () => {
+    const machine = await fakeMachine()
+    const server = (protocol: number, port?: number) => `<Server><Host>h</Host><Protocol>${protocol}</Protocol>${port ? `<Port>${port}</Port>` : ''}</Server>`
+    const fz = await machine.file('a.xml', `<FileZilla3><Servers>${server(3)}${server(3, 2990)}${server(4)}${server(4, 990)}</Servers></FileZilla3>`)
+    const kinds = async (id: string, path: string) => (await machine.importer(id).read(path)).map(s => [s.host.port, s.host.custom?.['ftp.tls.implicit']])
+    expect(await kinds('filezilla', fz)).toEqual([[990, undefined], [2990, 'true'], [21, undefined], [990, 'false']])
+    const session = (name: string, ftps: number, port: number) => lines(`[Sessions\\${name}]`, 'HostName=h', 'FSProtocol=5', `Ftps=${ftps}`, `PortNumber=${port}`)
+    expect(await kinds('winscp', await machine.file('a.ini', lines(session('a', 1, 990), session('b', 1, 2121), session('c', 3, 990))))).toEqual([[990, undefined], [2121, 'true'], [990, 'false']])
+  })
+})
+
 describe('PuTTY', () => {
   const key = `${HKCU}\\SimonTatham\\PuTTY\\Sessions`
   it('reads SSH sessions of the registry', async () => {
@@ -222,28 +234,16 @@ describe('WS_FTP', () => {
   })
 })
 
-describe('S3 Browser', () => {
-  it('reads accounts without encrypted keys', async () => {
-    const machine = await fakeMachine()
-    await machine.file('AppData/Roaming/S3Browser/settings.ini', lines('[general]', 'name=x', '[account_0]', 'name = Production', 'access_key = AKIAEXAMPLE', 'secret_key = AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA', '[account_1]', 'name = MinIO', 'access_key = minio', `secret_key = ${'k'.repeat(40)}`, 'endpoint = minio.example.com:9000'))
-    expect(await machine.importer('s3browser').read()).toMatchObject([
-      { host: { protocol: 's3', hostname: 's3.amazonaws.com', username: 'AKIAEXAMPLE', nickname: 'Production' } },
-      { host: { hostname: 'minio.example.com', port: 9000, nickname: 'MinIO' }, password: 'k'.repeat(40) },
-    ])
-    expect((await machine.importer('s3browser').read())[0]!.password).toBeUndefined()
-  })
-})
-
 describe('CloudBerry Explorer', () => {
   const settings = (body: string) => `<?xml version="1.0"?><ConnectionSettings xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Connections>${body}</Connections></ConnectionSettings>`
   it('reads accounts of the three editions', async () => {
     const machine = await fakeMachine()
     const base = 'AppData/Local/CloudBerryLab'
-    await machine.file(`${base}/CloudBerry Explorer for Amazon S3/settings.list`, settings('<Settings xsi:type="S3Settings"><Name>Prod</Name><AWSKey>AKIAEXAMPLE</AWSKey><AWSSecretKey>encrypted==</AWSSecretKey><AssumedRoleARN>arn:aws:iam::1:role/r</AssumedRoleARN></Settings>'))
+    await machine.file(`${base}/CloudBerry Explorer for Amazon S3/settings.list`, settings('<Settings xsi:type="S3Settings"><Name>Prod</Name><AWSKey>AKIAEXAMPLE</AWSKey><AWSSecretKey>encrypted==</AWSSecretKey><AssumedRoleARN>arn:aws:iam::1:role/r</AssumedRoleARN><AssumedRoleExternalId>12345</AssumedRoleExternalId></Settings>'))
     await machine.file(`${base}/CloudBerry Explorer for Google Storage/settings.list`, settings('<Settings xsi:type="GoogleSettings"><Name>G</Name><AWSKey>GOOG1</AWSKey></Settings>'))
     await machine.file(`${base}/CloudBerry Explorer for Azure Blob Storage/settings.list`, settings('<Settings xsi:type="AzureSettings"><Name>A</Name><AccountName>myaccount</AccountName></Settings>'))
     const read = async (id: string) => (await machine.importer(id).read()).map(s => ({ ...s.host, password: s.password }))
-    expect(await read('cloudberry-s3')).toMatchObject([{ protocol: 's3', hostname: 's3.amazonaws.com', username: 'AKIAEXAMPLE', nickname: 'Prod', role: 'arn:aws:iam::1:role/r', password: undefined }])
+    expect(await read('cloudberry-s3')).toMatchObject([{ protocol: 's3', hostname: 's3.amazonaws.com', username: 'AKIAEXAMPLE', nickname: 'Prod', role: 'arn:aws:iam::1:role/r', custom: { 's3.assumerole.externalid': '12345' }, password: undefined }])
     expect(await read('cloudberry-google')).toMatchObject([{ protocol: 'googlestorage', username: 'GOOG1' }])
     expect(await read('cloudberry-azure')).toMatchObject([{ protocol: 'azure', hostname: 'myaccount.blob.core.windows.net', username: 'myaccount' }])
   })

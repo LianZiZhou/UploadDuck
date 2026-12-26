@@ -15,7 +15,7 @@ const codeOf = (e: unknown) => (e as NodeJS.ErrnoException).code ?? ''
 /** Windows refuses access while a virus scanner, the indexer or another process has the file open. */
 const isBusy = (e: unknown) => WINDOWS && ['EPERM', 'EACCES', 'EBUSY'].includes(codeOf(e))
 
-async function patiently<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
+export async function patiently<T>(attempts: number, fn: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try { return await fn() } catch (e) { if (attempt === attempts || !isBusy(e)) throw e }
     await sleep(10 * attempt)

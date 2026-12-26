@@ -1,5 +1,7 @@
 import type { Quota } from '../../core/contracts/index.ts'
+import { BackendError } from '../../core/errors.ts'
 import { encodePath, normalizePath } from '../../core/util/paths.ts'
+import { parseHref } from '../webdav/href.ts'
 import type { DavHttp } from './dav.ts'
 
 interface Drive {
@@ -29,7 +31,8 @@ export const SHARES = 'Shares'
 export async function loadSpaces(http: DavHttp, base: string, signal?: AbortSignal): Promise<Spaces> {
   const drives: Drive[] = []
   let url: string | undefined = `${encodePath(base)}/graph/v1.0/me/drives`
-  while (url) {
+  for (let pages = 0; url; pages++) {
+    if (pages === 1000) throw new BackendError('interoperability', 'The server sent an endless list of storage spaces')
     const page: DriveList = await (await http.request({ url, headers: { accept: 'application/json' }, ...(signal && { signal }) })).json<DriveList>()
     drives.push(...page.value ?? [])
     url = page['@odata.nextLink']
@@ -45,10 +48,10 @@ export async function loadSpaces(http: DavHttp, base: string, signal?: AbortSign
 
 function toSpace(drive: Drive): Space | undefined {
   const { id, name, quota } = drive
-  if (!id || !name || name.includes('/')) return undefined
+  if (!id || !name || /\/|^\.{1,2}$/.test(name)) return undefined
   // The advertised URL names the public host; only its path is used so that requests stay on the configured server.
   const advertised = drive.root?.webDavUrl && URL.parse(drive.root.webDavUrl)?.pathname
-  const root = normalizePath(advertised ? decodeURIComponent(advertised) : `/dav/spaces/${id}`)
+  const root = advertised ? parseHref(advertised, new URL(drive.root!.webDavUrl!)).path : normalizePath(`/dav/spaces/${id}`)
   return {
     id, name, root,
     ...(quota?.used !== undefined && { quota: { used: quota.used, ...(quota.total && quota.remaining !== undefined && { available: quota.remaining }) } }),

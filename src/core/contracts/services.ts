@@ -142,6 +142,8 @@ export interface VaultService {
   find(path: string): VaultInfo | undefined
   /** The session without the decoration: shows vaults as they are stored, even while they are unlocked. */
   unwrap(session: Session): Session
+  /** The folder was moved or deleted through an undecorated session: all vaults at or below it are unknown again. */
+  forget(path: string): void
 }
 
 // ---- src/core/transfer
@@ -259,6 +261,8 @@ export interface PlatformServices {
   /** PAC/system proxy lookup: returns e.g. `PROXY host:port`, `SOCKS5 host:port` or `DIRECT`. */
   resolveSystemProxy(url: string): Promise<string>
   setProgress(fraction: number | undefined, activeTransfers: number): void
+  /** Moves a local file or folder to the trash. Rejects when that is impossible; the caller must not delete it instead. */
+  trash?(path: string): Promise<void>
   /** Encryption with the OS user key, used when no OS credential store is available. */
   encrypt?(plain: string): Promise<string>
   decrypt?(cipher: string): Promise<string>

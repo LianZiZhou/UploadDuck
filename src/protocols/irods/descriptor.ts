@@ -12,6 +12,7 @@ export const descriptors: ProtocolDescriptor[] = [defineProtocol({
   defaultPort: 1247,
   authorization: 'native',
   anonymousConfigurable: true,
+  regionLabel: 'Zone',
   usernamePlaceholder: 'user or user#zone',
   help: 'https://docs.cyberduck.io/protocols/irods/',
 })]

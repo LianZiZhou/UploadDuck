@@ -109,7 +109,7 @@ describe('uploads', () => {
     f.since()
     const modified = Date.UTC(2020, 1, 2, 3, 4, 5), created = Date.UTC(2019, 1, 2)
     const result = await put('/My Drive/page.html', '<p>\u00fc</p>', { size: 9, modified, created, metadata: { key: 'v\u00e4lue' }, checksum: { algorithm: 'md5', hash: md5(Buffer.from('<p>\u00fc</p>')) } })
-    expect(f.since().map(r => r.name)).toEqual(['files.list', 'files.create'])
+    expect(f.since().map(r => r.name)).toEqual(['files.list', 'files.generateIds', 'files.create'])
     const node = f.server.child('page.html')!
     expect(node).toMatchObject({ mimeType: 'text/html', modifiedTime: new Date(modified).toISOString(), createdTime: new Date(created).toISOString(), properties: { key: 'v\u00e4lue' } })
     expect(result).toMatchObject({ ref: { path: '/My Drive/page.html', type: 'file', fileId: node.id }, attributes: { size: 9, modified, created } })
@@ -131,7 +131,7 @@ describe('uploads', () => {
       expect(md5(stored('large.bin'))).toBe(md5(data))
       const ranges = f.since().filter(r => r.method === 'PUT').map(r => r.headers['content-range'])
       const total = (last: boolean) => last ? size : '*'
-      expect(ranges).toEqual(size === 8 * MIB ? [] : [0, 8 * MIB, 16 * MIB].filter(o => o < size).map((o, i, all) => `bytes ${o}-${Math.min(o + 8 * MIB, size) - 1}/${total(i === all.length - 1)}`))
+      expect(ranges).toEqual([0, 8 * MIB, 16 * MIB].filter(o => o < size).map((o, i, all) => `bytes ${o}-${Math.min(o + 8 * MIB, size) - 1}/${total(i === all.length - 1)}`))
     }
   })
   it('does not send credentials to or reveal the session URI', async () => {

@@ -1,5 +1,6 @@
 import { execFileSync, fork, spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,7 +9,7 @@ import { jsonFile, readSmallFile, writeFileAtomic } from '../../../src/core/pref
 
 let dir: string
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'uduck-files-')) })
-afterEach(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+afterEach(() => rm(dir, { recursive: true, force: true, maxRetries: 10 }))
 const windows = process.platform === 'win32'
 const MODULE = pathToFileURL(join(import.meta.dirname, '../../../src/core/preferences/files.ts')).href
 

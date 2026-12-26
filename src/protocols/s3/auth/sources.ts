@@ -43,9 +43,10 @@ export async function roleCredentials(env: AuthEnv, credentials: AwsCredentials,
   if (serial) return { credentials: await withMfa(env, { serial }, CODE_REASON, mfa => assumeRole(env, credentials, role, mfa, options)) }
   try { return { credentials: await assumeRole(env, credentials, role, undefined, options) } } catch (denied) {
     if (awsCodeOf(denied) !== 'AccessDenied') throw denied
-    const suggestion = await suggestMfaDevice(env, credentials, options)
+    const suggestion = await suggestMfaDevice(env, credentials, options).catch(() => undefined)
+    if (signal.aborted) throw new BackendError('canceled')
     try {
-      return { credentials: await withMfa(env, { ...(suggestion && { suggestion }) }, `${(denied as Error).message}\nThe role may require multi-factor authentication.`, mfa => assumeRole(env, credentials, role, mfa, options)) }
+      return { credentials: await withMfa(env, { ...(suggestion && { suggestion }) }, `The role may require multi-factor authentication: ${(denied as Error).message}`, mfa => assumeRole(env, credentials, role, mfa, options)) }
     } catch (e) { throw isCanceled(e) && !signal.aborted ? denied : e }
   }
 }
@@ -138,7 +139,7 @@ export async function identityCenterCredentials(env: AuthEnv, signal: AbortSigna
   }
   if (!session) {
     const startUrl = saved.startUrl ?? await askFor(env, SSO_TITLE, 'Enter the AWS access portal URL or issuer URL of your organization.', 'SSO Start URL')
-    if (!/^https?:\/\//.test(startUrl)) throw new BackendError('invalid-argument', 'The SSO start URL must begin with https://.')
+    if (!startUrl.startsWith('https://')) throw new BackendError('invalid-argument', 'The SSO start URL must begin with https://.')
     const guess = /\.portal\.([a-z0-9-]+)\.app\.aws/.exec(startUrl)?.[1] ?? 'us-east-1'
     session = { startUrl, scopes: saved.scopes, region: saved.region ?? await askFor(env, SSO_TITLE, 'Enter the region IAM Identity Center is enabled in.', 'SSO Region', { value: guess }) }
   }
@@ -171,6 +172,8 @@ export async function profileCredentials(env: AuthEnv, name: string, signal: Abo
     if (!profile) throw new BackendError('login-failure', `The profile ${name} does not exist in the AWS configuration files.`)
     if (seen.includes(name)) throw new BackendError('login-failure', `The AWS profile ${name} refers to itself through source_profile.`)
     const keys = staticKeys(profile)
+    // The AWS CLI prefers the keys of a source profile to its role.
+    if (keys && seen.length) return keys
     if (profile.role_arn) return assume(name, profile, keys, [...seen, name])
     if (keys) return keys
     const portal = portalOf(config, name)

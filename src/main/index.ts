@@ -1,5 +1,5 @@
 import { app, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { SerializedError } from '../core/errors.ts'
 import { toBackendError } from '../core/errors.ts'
@@ -54,6 +54,10 @@ app.on('open-url', (e, url) => { e.preventDefault(); openTargets([urlTarget(url,
 
 if (app.requestSingleInstanceLock({ args: userArguments() })) void app.whenReady().then(run)
 else app.quit()
+
+function hasFiles(folder: string): boolean {
+  try { return readdirSync(folder).length > 0 } catch { return false }
+}
 
 function run(): void {
   const stored = createPreferences(paths)
@@ -188,7 +192,8 @@ function run(): void {
   const targets = [...queue!, ...argumentTargets(userArguments(), process.cwd(), oauthSchemes)]
   queue = undefined
   // A window for the target takes the place of the initial one.
-  const initial = process.platform !== 'darwin' || prefs.getBoolean('browser.open.untitled', true) || prefs.getBoolean('browser.serialize', true)
+  // Only macOS programs can be used without a window.
+  const initial = process.platform !== 'darwin' || prefs.getBoolean('browser.open.untitled', true) || (prefs.getBoolean('browser.serialize', true) && hasFiles(paths.sessions))
   if (!targets.some(x => x.kind === 'url' || x.kind === 'bookmark') && initial) windows.open('browser')
   if (targets.length) openTargets(targets)
   updates.schedule(version => { void platform.notify(t('Update available'), t('UploadDuck {0} can be installed in the preferences.', version)) })

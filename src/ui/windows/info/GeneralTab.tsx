@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { dirname, isFolder, isRoot, refOf } from '../../../core/util/paths.ts'
 import { t } from '../../../shared/i18n.ts'
-import { Button, Field, Icon, Separator, TextBox } from '../../kit/index.ts'
+import { Button, Field, Icon, Separator, TextBox, visibleText } from '../../kit/index.ts'
 import { showError } from '../shared/errors.ts'
 import { formatDateLong, formatKind, formatNumber, formatSizeExact, itemIcon, UNKNOWN } from '../shared/format.ts'
 import { formatPermissions } from '../shared/permissions.ts'
@@ -43,7 +43,7 @@ export function GeneralTab({ browser, items: refs, data, info, onItems }: TabPro
     if (!item || !name.trim()) return
     void info.run(async () => { const renamed = await engine.call('files.rename', browser.id, refOf(item), name); onItems([refOf(renamed)]) })
   }
-  const row = (label: string, value: string | undefined) => value !== undefined && <Field label={label} labelWidth={LABEL}><span className="ud-text">{value}</span></Field>
+  const row = (label: string, value: string | undefined) => value !== undefined && <Field label={label} labelWidth={LABEL}><span className="ud-text">{visibleText(value)}</span></Field>
 
   return (
     <div className="ud-stack">
@@ -90,6 +90,9 @@ export function GeneralTab({ browser, items: refs, data, info, onItems }: TabPro
           ? <CommitBox value={group ?? ''} epoch={info.epoch} placeholder={group === undefined ? mixed(undefined, 'group') : undefined} onCommit={v => { if (v.trim()) void info.run(() => engine.call('info.setOwner', browser.id, refs, undefined, v.trim())) }} />
           : <span className="ud-text">{mixed(group, 'group')}</span>}
       </Field>
+      {(capabilities.owner || capabilities.group) && items.some(isFolder) && (
+        <div className="ud-row"><Button label={t('Apply owner and group &recursively')} disabled={info.busy || (owner === undefined && group === undefined)} onClick={() => void info.run(() => engine.call('info.setOwner', browser.id, refs, capabilities.owner ? owner : undefined, capabilities.group ? group : undefined, true))} /></div>
+      )}
       {(mode !== undefined || items.some(i => i.attributes.mode !== undefined)) && row(t('Permissions:'), mode === undefined ? t('(Multiple values)') : formatPermissions(mode))}
       {checksum && <Field label={t('Checksum:')} labelWidth={LABEL}><span className="ud-mono">{checksum.algorithm.toUpperCase()} {checksum.hash}</span></Field>}
       {item?.versionId && row(t('Version:'), item.versionId)}

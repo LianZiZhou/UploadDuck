@@ -27,7 +27,7 @@ export async function postForm(context: SessionContext, url: string, parameters:
     if (!response.ok) {
       const code = [400, 401, 403].includes(response.status) ? 'login-failure' : httpStatusToCode(response.status)
       const seconds = Number(response.header('retry-after') ?? NaN)
-      throw new BackendError(code, `The sign-in server answered with ${response.status} ${response.statusText}`.trim(), { status: response.status, ...(Number.isFinite(seconds) && { retryAfter: seconds * 1000 }) })
+      throw new BackendError(code, `The sign-in server answered with ${response.status} ${response.statusText}`.trim(), { status: response.status, ...(Number.isFinite(seconds) && { retryAfter: Math.min(seconds * 1000, 120_000) }) })
     }
     if (!answer) throw new BackendError('interoperability', 'The sign-in server sent an unexpected answer', { status: response.status })
     return answer

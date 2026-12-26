@@ -28,9 +28,8 @@ describe.skipIf(!hasPython)('uploads in parts against moto', () => {
     const data = randomBytes(11 * 1024 * 1024)
     const upload = await mp.create(target, { size: data.length, contentType: 'text/x-test' })
     const cancelled = await mp.create(target, {})
-    expect((await mp.pending!(target)).map(u => u.id).sort()).toEqual([upload.id, cancelled.id].sort())
     await mp.abort(cancelled)
-    expect((await mp.pending!(target)).map(u => u.id)).toEqual([upload.id])
+    await expect(mp.listParts!(cancelled)).rejects.toMatchObject({ code: 'not-found' })
     const sizes = [5 * 1024 * 1024 + 3, 5 * 1024 * 1024 + 1]
     sizes.push(data.length - sizes[0]! - sizes[1]!)
     const parts: UploadedPart[] = []

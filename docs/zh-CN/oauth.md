@@ -4,7 +4,7 @@
 
 有些服务不接受 UploadDuck 直接提交的用户名和密码，而是让您在它们的网站上登录，然后发给 UploadDuck 一个令牌。为此，服务需要知道是哪个应用在请求访问：应用必须有一个**客户端 ID**（client ID），有些服务还要求**客户端密钥**（client secret）。
 
-UploadDuck 不内置任何客户端 ID，也不使用其他程序的客户端 ID。对于您使用的每个服务，您需要自己注册一次客户端。本页说明具体做法。
+UploadDuck 不内置任何客户端 ID，也不使用其他程序的客户端 ID。对于您使用的每个服务，您需要自己注册一次客户端。本页说明具体做法。**没有客户端就不能使用 Google Drive、OneDrive、SharePoint、Dropbox、Box、Storegate、DeepBox、ownCloud Infinite Scale、OpenCloud，以及通过 Microsoft Entra ID 登录的 Azure。** 这一点与自带客户端的 Cyberduck 不同。
 
 > **验证程度。** 本页的步骤、重定向地址和权限范围已于 2026 年 12 月与 UploadDuck 的源代码以及各厂商的公开文档核对。目前还没有人用 UploadDuck 登录过这些真实服务。厂商文档没有说明的地方，相应章节会明确指出。
 
@@ -15,17 +15,17 @@ UploadDuck 不内置任何客户端 ID，也不使用其他程序的客户端 ID
 | [Google Drive](#google-drive-与-google-cloud-storage) | `googledrive` | 无 | 需要 | 您自己 |
 | [Google Cloud Storage](#google-drive-与-google-cloud-storage) | `googlestorage` | 无 | 需要 | 您自己 |
 | [Microsoft OneDrive](#microsoft-onedrive-与-sharepoint) | `onedrive` | `http://localhost/callback` | 不需要 | 您自己 |
-| [Microsoft SharePoint](#microsoft-onedrive-与-sharepoint) | `sharepoint` | `http://localhost/callback` | 不需要 | 您自己，但须经管理员同意 |
+| [Microsoft SharePoint](#microsoft-onedrive-与-sharepoint) | `sharepoint` | `http://localhost/callback` | 不需要 | 您自己 |
 | [Microsoft SharePoint Site](#microsoft-onedrive-与-sharepoint) | `sharepoint-site` | `http://localhost/callback` | 不需要 | 您自己 |
-| [Azure Blob Storage（Entra ID 登录）](#使用-microsoft-entra-id-登录-azure-blob-storage) | `azure` | `http://localhost/callback` | 不需要 | 您自己 |
+| [Azure Blob Storage（Entra ID 登录）](#使用-microsoft-entra-id-登录-azure-blob-storage) | `azure-entra` | `http://localhost/callback` | 不需要 | 您自己 |
 | [Dropbox](#dropbox) | `dropbox` | `http://localhost:38927/callback` | 不需要 | 您自己 |
 | [Box](#box) | `box` | `http://127.0.0.1/callback` | 需要 | 您自己 |
 | [DRACOON](#dracoon) | `dracoon` | `x-uploadduck-action:oauth` | 以注册时为准 | 服务器的配置管理员 |
 | [pCloud](#pcloud) | `pcloud` | `http://127.0.0.1:38927/callback` | 需要 | 您自己 |
 | [Storegate](#storegate) | `storegate` | `http://localhost:38927/callback` | 以发放时为准 | Storegate |
 | [DeepBox](#deepbox) | `deepbox` | `http://localhost/callback` | 以发放时为准 | DeepCloud |
-| [ownCloud Infinite Scale](#owncloud-infinite-scale-与-opencloud) | `owncloud` | `http://127.0.0.1/` | 不需要 | 服务器管理员 |
-| [OpenCloud](#owncloud-infinite-scale-与-opencloud) | `owncloud` | `http://127.0.0.1/` | 不需要 | 服务器管理员 |
+| [ownCloud Infinite Scale](#owncloud-infinite-scale-与-opencloud) | `owncloud-ocis` | `http://127.0.0.1/` | 不需要 | 服务器管理员 |
+| [OpenCloud](#owncloud-infinite-scale-与-opencloud) | `owncloud-opencloud` | `http://127.0.0.1/` | 不需要 | 服务器管理员 |
 | [Amazon S3（OpenID Connect 登录）](#使用-openid-connect-登录-amazon-s3) | `s3-s3-oidc-entra`、`s3-s3-oidc-google` | 取决于身份提供方 | 取决于身份提供方 | 您自己，另需 AWS 账户管理员 |
 
 以下情况不需要客户端：FTP、SFTP、WebDAV、SMB、iRODS、Nextcloud 与 ownCloud 10（使用应用密码）、Backblaze B2、OpenStack Swift、Files.com、使用访问密钥的 S3，以及 AWS 的 *IAM Identity Center* 和 *AWS Console Sign-In* 登录。上表中有三个服务还提供不需要客户端的登录方式：[Google Cloud Storage](#用服务帐号代替客户端)（服务帐号）、[DRACOON](#dracoon) 和 [pCloud](#pcloud)（密码）。
@@ -33,14 +33,14 @@ UploadDuck 不内置任何客户端 ID，也不使用其他程序的客户端 ID
 ## 在 UploadDuck 中填写客户端
 
 1. 打开**编辑 > 首选项**（Edit > Preferences），选择 **OAuth 客户端**（OAuth Clients）页面。
-2. 选中服务。页面会显示重定向地址，以及打开厂商注册页面的按钮。
+2. 选中服务。页面会显示重定向地址、简短说明，以及打开厂商注册页面的按钮。来自连接配置文件的服务，要先在**配置文件**（Profiles）页面启用才会出现在这里。
 3. 粘贴客户端 ID；如果上表注明需要客户端密钥，再粘贴密钥，否则留空。
 
 如果没有事先填写就直接连接，UploadDuck 会询问客户端 ID 和密钥，并可以保存它们。
 
 这些值是普通的首选项：`<前缀>.oauth.clientid` 和 `<前缀>.oauth.clientsecret`，例如 `dropbox.oauth.clientid`。它们**未经加密**保存在[应用程序文件夹](installation.md#文件与文件夹)的 `preferences.json` 中。登录后得到的令牌则保存在操作系统的凭据存储里。
 
-连接配置文件可以有自己的客户端，其前缀为 `<协议>-<厂商>`，例如 `azure-entra` 或 `owncloud-opencloud`。UploadDuck 先查找这个前缀，再查找协议本身的前缀。这类键可以在**高级**（Advanced）页面用**新建**（New）创建。
+连接配置文件的前缀为 `<协议>-<厂商>`，例如 `owncloud-opencloud`。如果这个前缀下没有客户端，UploadDuck 会使用协议本身的客户端，在这里就是 `owncloud`。
 
 命令行客户端使用同样的首选项。只想对某一次运行生效时，可以设置与首选项同名的环境变量，参见[命令行](cli.md#首选项)。
 
@@ -78,7 +78,7 @@ Google Cloud Storage 也接受服务帐号。在 Google Cloud 控制台的 **IAM
 
 ## Microsoft OneDrive 与 SharePoint
 
-同一个注册可以用于 OneDrive、SharePoint、SharePoint Site 和 Azure Blob Storage。请在每一项下都填写它的 ID。
+同一个注册可以用于 OneDrive、SharePoint、SharePoint Site 和 Azure Blob Storage。请在每一项下都填写它的 ID。*SharePoint Site* 是一个配置文件，用于 SharePoint 没有列出的站点，需要在**配置文件**（Profiles）页面启用。
 
 1. 登录 [Microsoft Entra 管理中心](https://entra.microsoft.com/)，打开 **Entra ID > App registrations > New registration**。
 2. 输入名称。在 **Supported account types** 中选择 **Any Entra ID Tenant + Personal Microsoft accounts**。UploadDuck 使用所有帐户共用的登录地址，而 Microsoft 在那里会拒绝只限单个租户的注册。
@@ -89,12 +89,13 @@ Google Cloud Storage 也接受服务帐号。在 Google Cloud 控制台的 **IAM
    | --- | --- | --- | --- |
    | `Files.ReadWrite.All` | 是 | 是 | 是 |
    | `Sites.ReadWrite.All` | | 是 | 是 |
-   | `GroupMember.Read.All` | | 是 | |
+   | `GroupMember.Read.All` | | 仅用于组，见下文 | |
    | `User.Read` | 是 | 是 | 是 |
    | `offline_access` | 是 | 是 | 是 |
 
-5. `GroupMember.Read.All` 需要租户管理员同意：**Grant admin consent**。没有这项同意，SharePoint 登录会失败。如果没有人能够授予，请改用 *Microsoft SharePoint Site* 配置文件，它可以在**首选项 > 配置文件**（Preferences > Profiles）中启用。
-6. 从概述页面复制 **Application (client) ID**。不要创建客户端密钥，并在 UploadDuck 中把密钥留空：Microsoft 不接受桌面应用提交密钥。
+5. 从概述页面复制 **Application (client) ID**。不要创建客户端密钥，并在 UploadDuck 中把密钥留空：Microsoft 不接受桌面应用提交密钥。
+
+**组：** SharePoint 还可以显示您所属的 Microsoft 365 组的文档库。请在**高级**（Advanced）页面把选项 `sharepoint.groups.enable` 设为 `true`。之后 UploadDuck 会请求权限 `GroupMember.Read.All`，它需要租户管理员用 **Grant admin consent** 同意。
 
 如果要使用只限单个租户的注册，请用您的租户地址[创建一个连接配置文件](#使用其他地址的连接配置文件)。
 
@@ -109,7 +110,7 @@ Google Cloud Storage 也接受服务帐号。在 Google Cloud 控制台的 **IAM
 1. 按照 [OneDrive](#microsoft-onedrive-与-sharepoint) 一节注册应用，重定向地址同样是 `http://localhost/callback`。如果存储帐户属于注册应用所在的租户，这里只限单个租户的注册就够了，因为 UploadDuck 会向存储帐户查询它所属的租户。
 2. 在 **API permissions** 中添加 **Azure Storage > Delegated permissions > user_impersonation**。UploadDuck 请求的权限范围是 `https://storage.azure.com/user_impersonation` 和 `offline_access`。
 3. 在存储帐户的 **Access Control (IAM)** 中为您的用户分配数据角色：读写用 *Storage Blob Data Contributor*，只读用 *Storage Blob Data Reader*。仅仅是帐户的所有者还不够。
-4. 在 **Azure** 下填写客户端 ID，密钥留空。
+4. 在 *Microsoft Azure Blob Storage (Microsoft Entra ID)* 下填写客户端 ID，密钥留空。
 
 资料来源：[使用 Microsoft Entra ID 授权](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)、[Blob 数据的角色](https://learn.microsoft.com/en-us/azure/storage/blobs/assign-azure-role-data-access)
 
@@ -217,7 +218,7 @@ idp:
 
 使用 Keycloak 等其他身份提供方时，请创建一个公共客户端，采用带 PKCE 的授权码流程，重定向地址为 `http://127.0.0.1/`。UploadDuck 请求的权限范围是 `openid`、`offline_access`、`email` 和 `profile`，各个地址从服务器读取。
 
-用户在 **ownCloud** 下填写客户端 ID（上例中为 `UploadDuck`）。这一项对两种服务器都有效。如果两种服务器使用不同的客户端，请在**高级**（Advanced）页面创建键 `owncloud-ocis.oauth.clientid` 和 `owncloud-opencloud.oauth.clientid`。
+用户在 **OAuth 客户端**（OAuth Clients）页面填写客户端 ID（上例中为 `UploadDuck`）。两个配置文件启用后，在那里各有一项。
 
 ## 使用 OpenID Connect 登录 Amazon S3
 
@@ -230,7 +231,7 @@ UploadDuck 可以在 OpenID Connect 身份提供方登录，再用令牌换取�
 | *AWS S3+STS (Google OpenID Connect)* | [Google](#google-drive-与-google-cloud-storage)，类型 *Desktop app*，不需要启用 API | 无 | `openid`、`email`、`profile` | `s3-s3-oidc-google` |
 | *AWS S3+STS (Microsoft Entra ID)* | [Microsoft](#microsoft-onedrive-与-sharepoint)，平台 *Mobile and desktop applications*，不能只限单个租户 | `http://localhost/callback` | `openid`、`profile`、`offline_access` | `s3-s3-oidc-entra` |
 
-*OAuth 客户端*页面对所有 S3 配置文件只有一项。如果两个都要使用，请在**高级**（Advanced）页面用上面的前缀创建四个键。
+每个配置文件启用后，在 **OAuth 客户端**（OAuth Clients）页面各有一项。
 
 **AWS 账户。** 管理员在 IAM 控制台中完成以下操作：
 

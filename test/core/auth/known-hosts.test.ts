@@ -114,6 +114,15 @@ describe('host key verification', () => {
     expect(prompts.asked).toMatchObject([{ changed: false }])
     expect((await fs.readFile(file)).subarray(0, before.length).equals(before)).toBe(true)
   })
+  it('files international names in their ASCII form', async () => {
+    const { verify } = open()
+    for (const name of ['bücher.test', '例え.test', '例え.test']) expect(await verify(name, 22, key)).toBe(true)
+    expect(prompts.asked).toHaveLength(2)
+    expect(await open().verify('xn--bcher-kva.test', 22, key)).toBe(true)
+    expect(await open().verify('例え.test', 22, key)).toBe(true)
+    expect(prompts.asked).toHaveLength(2)
+    expect(await fs.readFile(file, 'latin1')).toMatch(/^[\x20-\x7e\n]*$/)
+  })
   it('does not write names that would become other entries', async () => {
     for (const name of ['a.test\ngithub.com', 'a.test,github.com', '*', 'a.test b']) await expect(open().verify(name, 22, key), name).rejects.toMatchObject({ code: 'invalid-argument' })
     expect(existsSync(file)).toBe(false)

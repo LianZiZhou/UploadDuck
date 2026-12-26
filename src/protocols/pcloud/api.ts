@@ -49,6 +49,9 @@ export class PCloudApi {
     })
   }
 
+  /** How often temporary failures are repeated. */
+  get retries(): number { return this.#context.options.getNumber('connection.retry', 1) }
+
   /** Calls a method of the HTTP JSON protocol and returns its successful answer. */
   async call<T extends object = Answer>(method: string, params: Params, options: CallOptions = {}): Promise<T> {
     return this.check(await this.request<T & Answer>(method, params, options), options.path)
@@ -69,7 +72,7 @@ export class PCloudApi {
   async request<T extends Answer>(method: string, params: Params, options: CallOptions = {}): Promise<T> {
     const { signal, path, body } = options
     const once = body !== undefined && !(body instanceof Uint8Array)
-    const retries = once ? 0 : options.retries ?? this.#context.options.getNumber('connection.retry', 1)
+    const retries = once ? 0 : options.retries ?? this.retries
     return retry(async () => {
       const answer = await this.#send(method, params, options)
       const failure = answer.result ? apiError(answer, path) : undefined

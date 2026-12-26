@@ -1,5 +1,6 @@
 /** Parts that Storegate and DeepBox have in common: bearer tokens, private URLs and ranges. */
-import { Readable } from 'node:stream'
+import { Transform } from 'node:stream'
+import type { Readable } from 'node:stream'
 import type { Host, OAuthTokens, ProtocolDescriptor, SessionContext } from '../../core/contracts/index.ts'
 import { BackendError, httpStatusToCode, toBackendError } from '../../core/errors.ts'
 import type { HttpResponse, OutgoingRequest } from '../../core/net/http.ts'
@@ -72,31 +73,64 @@ export function hideRequestPath(line: string): string {
   return line.replace(/^([A-Z]+) \S+ (HTTP\/[\d.]+)$/, '$1 /******** $2').replace(/^(location: https?:\/\/[^/\s]+).*/i, '$1/********')
 }
 
+/** Checks an address named by the server. File contents and tokens go there, so it must be encrypted when the connection is. */
+export function checkedUrl(value: unknown, secure: boolean, service: string): URL {
+  const url = typeof value === 'string' ? URL.parse(value) : null
+  if (!url || !(url.protocol === 'https:' || (url.protocol === 'http:' && !secure))) throw new BackendError('interoperability', `${service} reported an invalid server address`)
+  return url
+}
+
+/** What a download has to deliver. `size` is that of the whole file, if known. */
+export interface ExpectedContent { offset: number; length?: number | undefined; size?: number | undefined; signal?: AbortSignal | undefined }
+
 /**
- * Content of a download that asked for `offset` and `length`. Cuts the range out of the complete file when the server
- * ignored the `Range` header.
+ * Content of a download that asked for a range. Cuts it out of the complete file when the server ignored the `Range` header,
+ * and fails when the server delivers something else than the range or the file.
  */
-export async function rangeOf(response: HttpResponse, offset: number, length: number | undefined, signal?: AbortSignal): Promise<Readable> {
+export async function rangeOf(response: HttpResponse, { offset, length, size, signal }: ExpectedContent): Promise<Readable> {
   const { body, status } = response
-  if (status === 416) { await response.discard(); return emptyStream() }
-  let skip = status === 206 ? 0 : offset
-  let left = status === 206 ? Infinity : length ?? Infinity
-  async function* read(): AsyncGenerator<Buffer> {
-    try {
-      for await (const chunk of body as AsyncIterable<Buffer>) {
-        const part = chunk.subarray(Math.min(skip, chunk.length)).subarray(0, left)
-        skip -= Math.min(skip, chunk.length)
-        left -= part.length
-        if (part.length) yield part
-        if (left === 0) return
-      }
-    } catch (e) {
-      throw signal?.aborted ? new BackendError('canceled') : toBackendError(e, { fallback: 'connection-lost' })
-    }
+  const wrong = (what: string) => new BackendError('interoperability', `The server delivered other content than the file has: ${what}`, { status })
+  const refuse = (what: string): never => { body.destroy(); throw wrong(what) }
+  if (status === 416) {
+    await response.discard()
+    if (size !== undefined && offset < size) throw wrong('no range')
+    return emptyStream()
   }
-  const out = Readable.from(read(), { objectMode: false })
-  out.once('close', () => body.destroy())
-  return out
+  let skip = offset, left = length ?? Infinity, delivered = 0
+  if (status === 206) {
+    const [, start, total] = /^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(response.header('content-range') ?? '') ?? []
+    if (Number(start) !== offset) refuse('another range')
+    if (size !== undefined && total !== '*' && Number(total) !== size) refuse(`${total} instead of ${size} bytes`)
+    skip = 0
+  } else {
+    const total = response.header('content-length')
+    if (size !== undefined && total !== undefined && Number(total) !== size) refuse(`${total} instead of ${size} bytes`)
+  }
+  const expected = size === undefined ? undefined : Math.max(0, Math.min(length ?? Infinity, size - offset))
+  const out = new Transform({
+    transform(chunk: Buffer, _encoding, done) {
+      const part = chunk.subarray(Math.min(skip, chunk.length)).subarray(0, left)
+      skip -= Math.min(skip, chunk.length)
+      left -= part.length
+      delivered += part.length
+      if (part.length) this.push(part)
+      // The rest is not needed.
+      if (left === 0) { body.unpipe(this); this.end() }
+      done()
+    },
+    flush(done) { done(expected !== undefined && delivered !== expected ? wrong(`${delivered} instead of ${expected} bytes`) : null) },
+  })
+  // A cancellation may come before the caller listens; it still sees the error when it reads.
+  out.on('error', () => undefined).once('close', () => body.destroy())
+  body.on('error', e => out.destroy(signal?.aborted ? new BackendError('canceled') : toBackendError(e, { fallback: 'connection-lost' })))
+  return body.pipe(out)
+}
+
+/** Waits only a moment for a cleanup, because a cancellation must not hang on a server that does not answer. */
+export async function briefly(cleanup: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([cleanup.catch(() => undefined), new Promise(resolve => { timer = setTimeout(resolve, 500) })])
+  clearTimeout(timer)
 }
 
 /**

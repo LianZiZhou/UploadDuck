@@ -8,6 +8,8 @@ export interface HostMemory {
   /** Data connections of this kind have worked. */
   dataMode?: DataMode | undefined
   answers: Map<string, Promise<boolean>>
+  /** The server has confirmed an append that went wrong. */
+  appendBroken?: boolean
 }
 
 const memories = new Map<string, HostMemory>()

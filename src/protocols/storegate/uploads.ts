@@ -5,12 +5,13 @@ import path from 'node:path'
 import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { MultipartFeature, PathRef, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
-import { basename } from '../../core/util/paths.ts'
-import { chunked, readAll } from '../../core/util/streams.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
+import { basename, refOf } from '../../core/util/paths.ts'
+import { abortable, chunked, readAll } from '../../core/util/streams.ts'
 import type { StoregateApi } from './api.ts'
-import { withPath } from './shared.ts'
+import { briefly, parseFields, withPath } from './shared.ts'
 import { CONFLICT, LOCKED } from './types.ts'
+import { toItem } from './items.ts'
 import type { StoregateFile } from './types.ts'
 
 /** Storegate's own client sends larger files in parts of exactly this size. Nothing is known about other sizes. */
@@ -24,8 +25,8 @@ export interface UploadTarget {
   parentId(file: PathRef, signal?: AbortSignal): Promise<string>
   /** Id of the lock on `file`; empty when there is none. */
   lockId(file: PathRef, signal?: AbortSignal): Promise<string>
-  /** Builds the result from the answer to the last part, or asks the server when there is none. */
-  result(file: PathRef, stored: StoregateFile | undefined, signal?: AbortSignal): Promise<WriteResult>
+  /** Current state of the stored file. */
+  stored(id: string, signal?: AbortSignal): Promise<StoregateFile>
 }
 
 /** Announces a file. The answer is the URL that takes its content. Existing files get a new version. */
@@ -43,14 +44,23 @@ async function createSession({ api, parentId, lockId }: UploadTarget, file: Path
   return url
 }
 
+/** Resolves with the stored file after the last part. Any other answer to that one means that the outcome is unknown. */
 async function sendPart(api: StoregateApi, url: string, data: Buffer, offset: number, total: number, signal?: AbortSignal): Promise<StoregateFile | undefined> {
   const response = await api.request({
     method: 'PUT', resource: url, body: data, headers: { 'content-type': 'application/octet-stream' }, redirect: 'manual', allow: [308],
     query: { offset, total }, ...(signal && { signal }),
   })
-  const text = await response.text()
-  if (offset + data.length < total || !text.startsWith('{')) return undefined
-  return JSON.parse(text) as StoregateFile
+  const stored = parseFields(await response.buffer()) as Partial<StoregateFile>
+  if (offset + data.length < total) return undefined
+  if (response.status === 308 || !stored.id || (stored.size ?? total) !== total) throw new BackendError('interoperability', 'Storegate did not confirm that the file is complete', { status: response.status })
+  return stored as StoregateFile
+}
+
+async function resultOf({ stored }: UploadTarget, file: PathRef, answer: Pick<StoregateFile, 'id'> & Partial<StoregateFile>, size: number, signal?: AbortSignal): Promise<WriteResult> {
+  const current = answer.size === undefined ? await stored(String(answer.id), signal) : answer as StoregateFile
+  if ((current.size ?? 0) !== size) throw new BackendError('interoperability', `Storegate stored ${current.size ?? 0} of ${size} bytes`, { path: file.path })
+  const item = toItem(file.path, current)
+  return { ref: refOf(item), attributes: item.attributes }
 }
 
 async function cancelSession(api: StoregateApi, url: string, signal: AbortSignal): Promise<void> {
@@ -65,24 +75,28 @@ export async function upload(target: UploadTarget, file: PathRef, source: Readab
     const wrongSize = (actual: string) => new BackendError('interoperability', `Expected ${size} bytes, got ${actual}`)
     const url = await createSession(target, file, size, options)
     let stored: StoregateFile | undefined
+    let offset = 0
     try {
-      let offset = 0
-      for await (const part of chunked(source, PART_SIZE)) {
+      for await (const part of chunked(abortable(source, signal), PART_SIZE)) {
         const end = offset + part.length
         if (end > size) throw wrongSize('more')
         // Only the last part may be short.
         if (part.length < PART_SIZE && end < size) throw wrongSize(String(end))
-        stored = await sendPart(api, url, part, offset, size, signal)
+        const start = offset
         offset = end
+        stored = await sendPart(api, url, part, start, size, signal)
       }
       if (offset < size) throw wrongSize(String(offset))
       if (size === 0) stored = await sendPart(api, url, Buffer.alloc(0), 0, 0, signal)
     } catch (e) {
+      // The file may be complete already when only the answer to the last part is missing or unclear.
+      const { code, retriable } = toBackendError(e)
+      const unclear = offset === size && (retriable || code === 'interoperability')
       // Independent of `signal`, which may be the reason for getting here.
-      await cancelSession(api, url, AbortSignal.timeout(10_000)).catch(() => undefined)
+      if (!unclear) await briefly(cancelSession(api, url, AbortSignal.timeout(10_000)))
       throw e
     }
-    return await target.result(file, stored, signal)
+    return await resultOf(target, file, stored!, size, signal)
   } catch (e) {
     source.destroy()
     throw options.signal?.aborted ? new BackendError('canceled') : withPath(e, file.path)
@@ -112,10 +126,11 @@ export function multipartFeature(target: UploadTarget): MultipartFeature {
     },
     async uploadPart(session, number, source, { offset, size, signal }) {
       try {
-        const data = await readAll(source, PART_SIZE)
+        const data = await readAll(abortable(source, signal), PART_SIZE)
         if (data.length !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${data.length}`, { path: session.file.path })
-        await sendPart(api, session.id, data, offset, sizeOf(session.state), signal)
-        return { number, size }
+        const stored = await sendPart(api, session.id, data, offset, sizeOf(session.state), signal)
+        // Only the answer to the last part names the file.
+        return { number, size, ...(stored && { etag: String(stored.id) }) }
       } catch (e) {
         source.destroy()
         throw signal?.aborted ? new BackendError('canceled') : withPath(e, session.file.path)
@@ -125,7 +140,9 @@ export function multipartFeature(target: UploadTarget): MultipartFeature {
     async complete({ file, state }, parts, options) {
       const sent = parts.reduce((sum, part) => sum + part.size, 0)
       if (sent !== sizeOf(state)) throw new BackendError('interoperability', `Expected ${state?.size} bytes, got ${sent}`, { path: file.path })
-      return target.result(file, undefined, options?.signal)
+      const id = parts.find(part => part.etag)?.etag
+      if (!id) throw new BackendError('interoperability', 'Storegate did not confirm that the file is complete', { path: file.path })
+      try { return await resultOf(target, file, { id }, sent, options?.signal) } catch (e) { throw withPath(e, file.path) }
     },
     abort: ({ id }, options) => cancelSession(api, id, options?.signal ?? AbortSignal.timeout(10_000)),
   }

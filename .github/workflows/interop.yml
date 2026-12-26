@@ -1,0 +1,45 @@
+# Runs the protocols against real servers: packages of the distribution, and containers pinned by digest.
+# The scripts are in .github/interop. Nothing here needs a secret or an account.
+name: Interoperability
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  server:
+    name: ${{ matrix.server }}
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [openssh, vsftpd, proftpd, samba, apache, nginx, nextcloud, ocis, swift, irods, azurite, fake-gcs-server, garage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install packages
+        run: npm ci
+      - name: Start the server
+        run: bash .github/interop/start.sh ${{ matrix.server }}
+      - name: Test
+        run: |
+          test -n "$INTEROP_TARGETS"
+          npx vitest run test/interop/external.test.ts
+      - name: Show the logs of the server
+        if: failure()
+        run: |
+          for name in $(docker ps --all --format "{{.Names}}"); do echo "::group::$name"; docker logs --tail 300 "$name"; echo "::endgroup::"; done
+          for log in $(sudo find /srv/interop /var/log/vsftpd.log /var/lib/irods/log -name "*.log" 2>/dev/null); do echo "::group::$log"; sudo tail -n 300 "$log"; echo "::endgroup::"; done

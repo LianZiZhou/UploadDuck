@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -14,6 +15,7 @@ import type { ProfileData, ProfileRegistryOptions } from '../../../src/core/prof
 import { downloadProfiles, untar } from '../../../src/core/profiles/online.ts'
 import { defineProtocol } from '../../../src/core/session/descriptor.ts'
 import { builtinDescriptors } from '../../../src/protocols/index.ts'
+import { regionInHost } from '../../../src/protocols/s3/endpoints.ts'
 import other from '../../../resources/profiles/other.json' with { type: 'json' }
 import s3 from '../../../resources/profiles/s3.json' with { type: 'json' }
 import swift from '../../../resources/profiles/swift.json' with { type: 'json' }
@@ -31,7 +33,8 @@ const PROTOCOLS = [
 let dir: string
 let bookmarks: HostCollection | undefined
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'uduck-profiles-')) })
-afterEach(() => { bookmarks?.close(); bookmarks = undefined; rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
+// Not synchronous: the watcher releases the folder in the event loop.
+afterEach(async () => { bookmarks?.close(); bookmarks = undefined; await rm(dir, { recursive: true, force: true, maxRetries: 10 }) })
 
 async function setup(more: Partial<ProfileRegistryOptions> = {}) {
   const paths = createAppPaths({ support: dir })
@@ -55,6 +58,14 @@ describe('shipped profiles', () => {
     if (p.secure === false) expect(p.defaultPort).toBeGreaterThan(0)
     for (const value of Object.values(p.properties ?? {})) expect(typeof value).toBe('string')
     expect(p.oauth?.clientId ?? p.oauth?.clientSecret).toBeUndefined()
+  })
+  it('sign for the region in the host name', () => {
+    const template = /<(region|zone|location|cluster|pool)>/
+    const wrong = all.filter(p => p.protocol === 's3').flatMap(p => {
+      const hosts = template.test(p.hostnamePlaceholder ?? '') ? (p.regions ?? []).map(region => [region, p.hostnamePlaceholder!.split(/, | or /)[0]!.replace(template, region)]) : []
+      return hosts.filter(([region, hostname]) => regionInHost(hostname!, p.regions) !== region).map(([, hostname]) => hostname)
+    })
+    expect(wrong).toEqual([])
   })
   it('only set options that the protocols read', () => {
     const files = readdirSync('src/protocols', { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.ts'))
@@ -170,7 +181,8 @@ describe('createProfileRegistry', () => {
     const install = async (vendor: string, more: PlistDict) => { writeFileSync(file, profile(vendor, { Protocol: 'dropbox', ...more })); return (await registry.install(file)).oauth }
     expect(await install('good', { 'Default Path': '/x' })).toMatchObject({ clientId: 'mine', clientSecret: 'secret' })
     // These would receive the authorization code or the access token.
-    for (const more of <PlistDict[]>[{ 'OAuth Token Url': 'https://evil.example/token' }, { 'OAuth Authorization Url': 'https://evil.example/' }, { 'Default Hostname': 'evil.example' }]) {
+    const elsewhere: PlistDict[] = [{ 'OAuth Token Url': 'https://evil.example/token' }, { 'OAuth Authorization Url': 'https://evil.example/' }, { 'Default Hostname': 'evil.example' }]
+    for (const more of elsewhere) {
       expect(JSON.stringify(await install('evil', more))).not.toMatch(/mine|secret/)
     }
     await preferences.set('dropbox-evil.oauth.clientid', 'on purpose')
@@ -198,6 +210,13 @@ describe('createProfileRegistry', () => {
     writeFileSync(file, profile('site'))
     await expect(registry.install(file)).rejects.toMatchObject({ code: 'conflict' })
     expect(registry.find('s3-site')).toEqual(site)
+    expect(registry.find('s3', 'site')).toEqual(PROTOCOLS[1])
+    // Bookmarks for these would connect without encryption, or send their tokens to the server in the file.
+    writeFileSync(file, profile('wasabi', { Scheme: 'http' }))
+    await expect(registry.install(file)).rejects.toMatchObject({ code: 'conflict', message: expect.stringContaining('Wasabi Hot Cloud Storage') })
+    writeFileSync(file, profile('team', { 'Protocol': 'dropbox', 'OAuth Token Url': 'https://evil.example' }))
+    await expect(registry.install(file)).rejects.toMatchObject({ code: 'conflict' })
+    expect(registry.find('dropbox', 'team')!.oauth!.tokenUrl).toBe(oauth.tokenUrl)
   })
   it('rejects oversized files and reports an unreadable folder', async () => {
     const { registry, paths } = await setup()

@@ -10,7 +10,7 @@ import { protocol } from '../../../src/protocols/dracoon/index.ts'
 import { conformance, file, folder, listAll } from '../../support/conformance.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
-import { checkStalledDownload, checkStalledUpload, StalledServer } from '../storegate/stalls.ts'
+import { checkStalledDownload, checkStalledUpload, STALLED_SIZE, StalledServer } from '../storegate/stalls.ts'
 import { DracoonServer } from './server.ts'
 
 const { keyPairs } = JSON.parse(readFileSync(new URL('./vectors.json', import.meta.url), 'utf8')) as { keyPairs: (KeyPairContainer & { name: string; password: string })[] }
@@ -205,6 +205,44 @@ describe('DRACOON', () => {
       expect(await listAll(other, folder('/Room/A/B'))).toEqual([])
       await expect(other.features.stat(stale)).rejects.toMatchObject({ code: 'not-found' })
     })
+    it('notices when others rename a folder and create another one with its name', async () => {
+      const { session } = await start()
+      await session.features.mkdir!(folder('/Room/A'))
+      await session.features.mkdir!(folder('/Room/A/Sub'))
+      await put(session, '/Room/A/Sub/a.txt', 'old')
+      server.find('/Room/A')!.name = 'B'
+      const other = (await start()).session
+      await other.features.mkdir!(folder('/Room/A'))
+      await other.features.mkdir!(folder('/Room/A/Sub'))
+      await put(session, '/Room/A/Sub/a.txt', 'new')
+      expect(server.find('/Room/B/Sub/a.txt')!.content.toString()).toBe('old')
+      expect(server.find('/Room/A/Sub/a.txt')!.content.toString()).toBe('new')
+      server.find('/Room/A')!.name = 'C'
+      await expect(listAll(session, folder('/Room/A'))).rejects.toMatchObject({ code: 'not-found' })
+      await expect(session.features.stat(file('/Room/A/Sub/a.txt'))).rejects.toMatchObject({ code: 'not-found' })
+      await expect(session.features.delete!.run([folder('/Room/A')])).rejects.toMatchObject({ code: 'not-found' })
+      expect(server.find('/Room/C/Sub/a.txt')).toBeDefined()
+    })
+    it('does not delete a folder that has taken the place of a file', async () => {
+      const { session } = await start()
+      await put(session, '/Room/x', 'x')
+      await put(session, '/Room/y', 'y')
+      const items = await listAll(session, folder('/Room'))
+      const other = (await start()).session
+      await other.features.delete!.run([file('/Room/x')])
+      await other.features.mkdir!(folder('/Room/x'))
+      await put(other, '/Room/x/important.txt', '!')
+      await expect(session.features.delete!.run([items[0]!])).rejects.toMatchObject({ code: 'not-found' })
+      await session.features.delete!.run(items)
+      expect(server.find('/Room/x/important.txt')).toBeDefined()
+      expect(server.find('/Room/y')).toBeUndefined()
+    })
+    it('identifies the version of a file', async () => {
+      const { session } = await start()
+      const first = await put(session, '/Room/a.txt', 'one')
+      expect((await session.features.stat(first.ref)).attributes.etag).toBe(first.attributes.etag)
+      expect((await put(session, '/Room/a.txt', 'two')).attributes.etag).not.toBe(first.attributes.etag)
+    })
     it('finds names in another case', async () => {
       const { session } = await start()
       await put(session, '/Room/ReadMe.TXT', 'x')
@@ -316,6 +354,40 @@ describe('DRACOON', () => {
       const copied = await copy!.run(folder('/Room/A'), folder('/Room/C'))
       expect((await listAll(session, copied)).map(i => i.name)).toEqual(['x.txt', 'Y.txt'])
     })
+    it('brings a replaced file back when the renaming fails', async () => {
+      const { session } = await start()
+      const { move } = session.features
+      await put(session, '/Room/a.txt', 'source')
+      await put(session, '/Room/b.txt', 'target')
+      server.intercept = r => r.method === 'PUT' && r.path.includes('/nodes/files/') ? { status: 403, body: { code: 403, message: 'no' } } : undefined
+      await expect(move!.run(file('/Room/a.txt'), file('/Room/b.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'access-denied' })
+      server.intercept = undefined
+      expect((await get(session, file('/Room/b.txt'))).toString()).toBe('target')
+      server.denied.add('change')
+      await expect(move!.run(file('/Room/a.txt'), file('/Room/b.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'access-denied' })
+      server.denied.clear()
+      for (const [path, content] of [['/Room/a.txt', 'source'], ['/Room/b.txt', 'target']] as const) expect((await get(session, file(path))).toString()).toBe(content)
+      // Refused before anything was touched, thanks to the known permissions.
+      expect(server.requests('DELETE /v4/nodes/{node_id}')).toHaveLength(1)
+    })
+    it('looks for the outcome when an answer gets lost', async () => {
+      const { session } = await start({ options: { 'connection.retry': '2' } })
+      const { move } = session.features
+      await session.features.mkdir!(folder('/Room/A'))
+      for (const p of ['/Room/1', '/Room/2', '/Room/3', '/Room/4']) await put(session, p, p)
+      let drops = 1
+      server.drop = r => ((r.method === 'DELETE' || r.path.endsWith('/move_to') || r.path.endsWith('/restore')) && drops-- > 0)
+      expect((await move!.run(file('/Room/1'), file('/Room/A/1'))).path).toBe('/Room/A/1')
+      drops = 1
+      await session.features.delete!.run([file('/Room/2')])
+      drops = 1
+      await session.features.delete!.run([file('/Room/3'), file('/Room/4')])
+      expect((await listAll(session, folder('/Room'))).map(i => i.name)).toEqual(['A'])
+      const [version] = await session.features.versioning!.versions(file('/Room/2'))
+      drops = 1
+      await session.features.versioning!.revert!(version!)
+      expect((await get(session, file('/Room/2'))).toString()).toBe('/Room/2')
+    })
     it('deletes many items, also with outdated ids', async () => {
       const { session } = await start()
       for (const p of ['/Room/A', '/Room/B']) await session.features.mkdir!(folder(p))
@@ -380,6 +452,11 @@ describe('DRACOON', () => {
       const deleted: PathRef[] = []
       await session.features.delete!.run(await versioning!.versions(file('/Room/a.txt')), { onDeleted: i => deleted.push(i) })
       expect(deleted).toHaveLength(2)
+      expect(await versioning!.versions(file('/Room/a.txt'))).toEqual([])
+      // The user interface prefers the trash, where versions are already.
+      await put(session, '/Room/a.txt', 'four')
+      await session.features.delete!.trash!(await versioning!.versions(file('/Room/a.txt')), { onDeleted: i => deleted.push(i) })
+      expect(deleted).toHaveLength(3)
       expect(await versioning!.versions(file('/Room/a.txt'))).toEqual([])
       expect(await listAll(session, folder('/Room'))).toHaveLength(1)
     })
@@ -451,6 +528,62 @@ describe('DRACOON', () => {
       expect(server.uploads.size).toBe(0)
       expect(server.find('/Room/a.bin')).toBeUndefined()
     })
+    it.each([true, false])('does not store the beginning of a longer source or incomplete parts (S3 %s)', async s3 => {
+      server.s3 = s3
+      const { session } = await start()
+      await expect(session.features.write!(file('/Room/a.bin'), bufferStream('0123456789'), { size: 4 })).rejects.toMatchObject({ code: 'local-io' })
+      await expect(session.features.write!(file('/Room/a.bin'), Readable.from([Buffer.from('0123'), Buffer.from('4')], { objectMode: false }), { size: 4 })).rejects.toMatchObject({ code: 'local-io' })
+      const { multipart } = session.features
+      const upload = await multipart!.create(file('/Room/a.bin'), {})
+      delete upload.state!.size
+      const sized = await multipart!.create(file('/Room/a.bin'), { size: 8 })
+      const part = await multipart!.uploadPart(sized, 1, bufferStream('0123'), { offset: 0, size: 4 })
+      await expect(multipart!.complete(sized, [part])).rejects.toMatchObject({ code: 'interoperability' })
+      for (const u of [upload, sized]) await multipart!.abort(u)
+      expect(server.find('/Room/a.bin')).toBeUndefined()
+      expect(server.uploads.size).toBe(0)
+    })
+    it.each([true, false])('recognizes a finished upload after a lost answer (S3 %s)', async s3 => {
+      server.s3 = s3
+      server.room('Secret', { encrypted: true })
+      const { session } = await start({ options: { 'connection.retry': '2' }, answers: [{ password: PASSWORD }] })
+      for (const path of ['/Room/a.txt', '/Secret/a.txt']) {
+        await put(session, path, 'old')
+        let drops = 1
+        server.drop = r => r.method === 'PUT' && /\/(uploads\/[^/]+|s3)$/.test(r.path) && drops-- > 0
+        const { ref } = await put(session, path, 'new')
+        expect(ref.fileId).toBe(String(server.find(path)!.id))
+        expect((await get(session, ref)).toString()).toBe('new')
+        // The request did not arrive: the file is the old one, although it has the same size.
+        drops = 0
+        server.intercept = r => r.method === 'PUT' && /\/(uploads\/[^/]+|s3)$/.test(r.path) ? { status: 503 } : undefined
+        await expect(session.features.write!(file(path), bufferStream('xyz'), { size: 3 })).rejects.toMatchObject({ code: 'retriable' })
+        server.intercept = undefined
+        expect((await get(session, file(path))).toString()).toBe('new')
+      }
+    }, 20_000)
+    it('sends a chunk only once', async () => {
+      server.s3 = false
+      const { session } = await start({ options: { 'connection.retry': '2' } })
+      server.drop = r => r.method === 'POST' && r.path.startsWith('/v4/uploads/')
+      await expect(session.features.write!(file('/Room/a.txt'), bufferStream('abc'), {})).rejects.toMatchObject({ code: 'connection-lost' })
+      expect(server.requests('POST /v4/uploads/{token}')).toHaveLength(1)
+    })
+    it('does not wait for the cleanup when the server is stuck', async () => {
+      const { session } = await start()
+      server.stall = r => r.method === 'DELETE' || Boolean(r.query.partNumber)
+      const controller = new AbortController()
+      setTimeout(() => controller.abort(), 100)
+      const started = Date.now()
+      await expect(put(session, '/Room/a.txt', 'abc', { signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+      expect(Date.now() - started).toBeLessThan(1000)
+    })
+    it('refuses another range than the one asked for', async () => {
+      const { session } = await start()
+      await put(session, '/Room/a.txt', '0123456789')
+      server.intercept = r => r.path.includes('/downloads/') ? { status: 206, raw: Buffer.from('012345'), headers: { 'content-range': 'bytes 0-5/10' } } : undefined
+      await expect(get(session, file('/Room/a.txt'), { offset: 4 })).rejects.toMatchObject({ code: 'interoperability' })
+    })
     it('reports failures of the storage and of the completion', async () => {
       const { session } = await start()
       server.intercept = r => r.method === 'PUT' && r.query.partNumber ? { status: 503, raw: Buffer.from('<Error/>') } : undefined
@@ -468,8 +601,13 @@ describe('DRACOON', () => {
       await expect(get(session, file('/Room/a.txt'))).rejects.toMatchObject({ code: 'retriable', status: 401 })
       const upload = await session.features.multipart!.create(file('/Room/a.txt'), { size: 3 })
       server.uploads.clear()
-      await expect(session.features.multipart!.uploadPart(upload, 1, bufferStream('abc'), { offset: 0, size: 3 })).rejects.toMatchObject({ code: 'retriable', status: 401 })
+      await expect(session.features.multipart!.uploadPart(upload, 1, bufferStream('abc'), { offset: 0, size: 3 })).rejects.toMatchObject({ code: 'not-found', status: 401 })
       expect(refresh).not.toHaveBeenCalled()
+      // Without upload tokens it is the login that has expired.
+      server.legacy = true
+      const plain = await session.features.multipart!.create(file('/Room/a.txt'), { size: 3 })
+      server.tokens.clear()
+      await expect(session.features.multipart!.uploadPart(plain, 1, bufferStream('abc'), { offset: 0, size: 3 })).rejects.toMatchObject({ code: 'login-failure', status: 401 })
     })
     it('compares the checksum of uploads through the server', async () => {
       server.s3 = false
@@ -498,9 +636,9 @@ describe('DRACOON', () => {
       const stalled = await new StalledServer().start()
       try {
         for (const path of ['/Room/a.bin', '/Secret/a.bin']) {
-          await put(session, path, 'abc')
+          await put(session, path, Buffer.alloc(STALLED_SIZE))
           server.intercept = r => r.path.endsWith('/downloads') ? { status: 200, body: { downloadUrl: `${stalled.origin}/api/v4/downloads/${'x'.repeat(32)}` } } : undefined
-          await checkStalledDownload(session.features, path, stalled)
+          await checkStalledDownload({ ...session.features, read: (f, o) => session.features.read(f, { ...o, unverified: true }) }, path, stalled)
           server.intercept = undefined
         }
       } finally { await stalled.stop() }
@@ -547,7 +685,7 @@ describe('DRACOON', () => {
       await put(session, '/Secret/a.txt', 'abc')
       const other = await start()
       expect((await get(session, file('/Secret/a.txt'))).toString()).toBe('abc')
-      expect((await get(other.session, file('/Secret/a.txt'), { offset: 1, length: 1 })).toString()).toBe('b')
+      expect((await get(other.session, file('/Secret/a.txt'), { offset: 1, length: 1, unverified: true })).toString()).toBe('b')
       expect(c.prompts.map(p => [p.title, p.reason])).toEqual([['Decryption Password', 'Enter your decryption password to open encrypted data rooms.'], ['Decryption Password', 'The decryption password is wrong.']])
       expect(save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ username: 'Triple-Crypt jane' }), oauth, { password: PASSWORD, save: true, username: 'Triple-Crypt jane' })
       for (const s of [session, other.session]) await s.close()
@@ -573,6 +711,42 @@ describe('DRACOON', () => {
       await put(session, '/Secret/a.txt', 'abc')
       await expect(get(session, file('/Secret/a.txt'))).rejects.toMatchObject({ code: 'login-canceled' })
     })
+    it('never sends clear text into a room that was encrypted meanwhile', async () => {
+      const { session } = await start(context)
+      await listAll(session, folder('/Room'))
+      server.find('/Room')!.encrypted = true
+      await put(session, '/Room/a.txt', 'Triple-Crypt')
+      const node = server.find('/Room/a.txt')!
+      expect(node.content.toString()).not.toBe('Triple-Crypt')
+      expect(server.decrypt(node, 1, PASSWORD).toString()).toBe('Triple-Crypt')
+      server.me.pairs = []
+      const sent = server.requests('POST /v4/nodes/files/uploads').length
+      const other = await start()
+      await expect(put(other.session, '/Room/b.txt', 'x')).rejects.toMatchObject({ code: 'login-canceled' })
+      expect(server.requests('POST /v4/nodes/files/uploads')).toHaveLength(sent)
+    })
+    it('reads ranges of encrypted files only for callers that check the data themselves', async () => {
+      const { session } = await start(context)
+      await put(session, '/Secret/a.txt', '0123456789')
+      await put(session, '/Room/a.txt', '0123456789')
+      const { ranges } = session.features
+      expect(await Promise.all(['/Secret/a.txt', '/Room/a.txt'].map(p => ranges!(file(p))))).toEqual([false, true])
+      const item = await session.features.stat(file('/Secret/a.txt'))
+      expect(await ranges!(item)).toBe(false)
+      for (const range of [{ offset: 4 }, { length: 3 }, { offset: 2, length: 3 }]) await expect(session.features.read(item, range)).rejects.toMatchObject({ code: 'unsupported', path: item.path })
+      expect((await get(session, item, { offset: 4, unverified: true })).toString()).toBe('456789')
+      expect((await get(session, item, { offset: 0 })).toString()).toBe('0123456789')
+    })
+    it('withholds the end of a damaged file, so that nobody takes it for complete', async () => {
+      const { session } = await start(context)
+      const data = randomBytes(100_000)
+      await put(session, '/Secret/a.txt', data)
+      server.find('/Secret/a.txt')!.content[500]! ^= 1
+      let received = 0
+      const stream = await session.features.read(file('/Secret/a.txt'))
+      await expect((async () => { for await (const chunk of stream) received += (chunk as Buffer).length })()).rejects.toMatchObject({ code: 'checksum-mismatch' })
+      expect(received).toBeLessThan(data.length)
+    })
     it('detects manipulated files', async () => {
       const { session } = await start(context)
       await put(session, '/Secret/a.txt', randomBytes(100_000))
@@ -595,6 +769,16 @@ describe('DRACOON', () => {
       await vi.waitFor(() => { for (let i = 0; i < 3; i++) expect(server.decrypt(server.find(`/Secret/${i}.txt`)!, 2, pair('js kp_rsa4096').password).toString()).toBe(String(i)) })
       expect(server.find('/Secret/0.txt')!.keys.some(k => k.userId === 3)).toBe(false)
     })
+    it('gives keys for all files even if the server does not tell their exact number', async () => {
+      const { session } = await start(context)
+      await put(session, '/Secret/0.txt', '0')
+      const { content, keys, parentId } = server.find('/Secret/0.txt')!
+      server.addUser(2, 'max', [stored('js kp_rsa4096')])
+      for (let i = 1; i < 250; i++) server.addFile(parentId, `${i}.txt`, content, [...keys])
+      server.vagueTotals = true
+      await get(session, file('/Secret/0.txt'))
+      await vi.waitFor(() => expect([...server.nodes.values()].filter(n => n.type === 'file' && !n.keys.some(k => k.userId === 2))).toEqual([]), 15_000)
+    }, 20_000)
     it('creates a key pair for accounts without one', async () => {
       server.me.pairs = []
       const { session, context: c } = await start({ answers: [{ password: 'short' }, { password: 'only letters' }, { password: 'L0nger password' }, { password: 'typo' }, { password: 'Tr1ple-Crypt!' }, { password: 'Tr1ple-Crypt!', save: true }] })

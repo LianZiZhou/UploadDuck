@@ -16,9 +16,11 @@ export interface Slot {
   path: string
   /** Remote folder that stands for the entry and holds `path`. */
   container?: string
-  /** Shortened names only: file with the full encrypted name. */
-  long?: { path: string; name: string }
+  /** Shortened names only: file with the full encrypted name. `beside`: next to the entry, not in its container or a folder for all names. */
+  long?: { path: string; name: string; beside?: boolean }
 }
+/** Remote file or folder that stands for the entry in the listing of its parent. */
+export function entryPath(slot: Slot): string { return slot.container ?? slot.path }
 
 /** One item of an encrypted listing, before its name has been decrypted. */
 export interface Encoded {
@@ -47,6 +49,8 @@ export interface Layout {
   openFolder(data: Buffer): Folder
   /** Copy of the id inside the folder, for recovery. */
   backup?(folder: Folder): { path: string; data: Buffer }
+  /** Overwrites the keys. Nothing can be encrypted or decrypted correctly afterwards. */
+  destroy(): void
 }
 
 /** Names that would break or escape the clear-text tree. */
@@ -83,6 +87,7 @@ function sivNames(vault: string, keys: MasterKeys) {
     },
     newFolder: () => folder(Buffer.from(randomUUID())),
     sealFolder: (f: Folder) => f.id,
+    destroy() { for (const k of [key, keys.encryption, keys.mac]) k.fill(0) },
     openFolder(id: Buffer): Folder {
       // An empty id is the id of the root: accepting it would create a cycle.
       if (!id.length || id.length > 1000) throw vaultFailure('The id of an encrypted folder is damaged.')
@@ -115,6 +120,8 @@ export function layout7(vault: string, keys: MasterKeys, config: VaultConfig, fo
       const path = joinPath(parent.path, item.name)
       const isFile = item.type === 'file'
       if (item.name.endsWith('.c9s') && !isFile) return { container: path, long: { path: joinPath(path, 'name.c9s'), matches: name => shorten(name) === item.name } }
+      // A file with the ending of a folder cannot be decoded, but must not go unnoticed.
+      if (item.name.endsWith('.c9s')) return { name: item.name }
       if (!item.name.endsWith('.c9r') || item.name === 'dirid.c9r') return undefined
       return isFile ? { name: item.name } : { name: item.name, container: path }
     },
@@ -145,7 +152,8 @@ export function layout6(vault: string, keys: MasterKeys): Layout {
     parse(_parent, item) {
       if (item.type !== 'file') return undefined
       if (/^[A-Z2-7]{32}\.lng$/.test(item.name)) return { long: { path: longPath(item.name), matches: name => shorten(name) === item.name } }
-      return /^(0|1S)?[A-Z2-7]+=*$/.test(item.name) ? { name: item.name } : undefined
+      // No encrypted name is shorter. What follows may have been added by other software, which makes the name unreadable.
+      return /^(0|1S)?[A-Z2-7]{28}/.test(item.name) ? { name: item.name } : undefined
     },
     decode(parent, name) {
       const type = name.startsWith('0') ? 'directory' : name.startsWith('1S') ? 'symlink' : 'file'

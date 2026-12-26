@@ -1,5 +1,5 @@
 """SSH test server. Usage: server.py <JSON configuration>. Prints one JSON object per line: {"port": n}, then events."""
-import asyncio, json, os, shutil, sys
+import asyncio, json, os, re, shutil, sys, time
 import asyncssh
 import asyncssh.stream
 
@@ -146,11 +146,24 @@ class Files(asyncssh.SFTPServer):
         super().__init__(channel, chroot=root.encode())
     # The file system uses UTF-8, clients another character set.
     def map_path(self, path):
+        # Any bytes, which the file system of Windows cannot store.
+        if config.get('raw'):
+            return super().map_path(re.sub(rb'[\x80-\xff]', lambda m: b'=%02X' % m[0][0], path))
         return super().map_path(path.decode(charset).encode())
     async def scandir(self, path):
         async for name in super().scandir(path):
-            name.filename = name.filename.decode().encode(charset)
+            name.filename = re.sub(rb'=([0-9A-F]{2})', lambda m: bytes([int(m[1], 16)]), name.filename) if config.get('raw') else name.filename.decode().encode(charset)
             yield name
+        for name in config.get('names', []):
+            yield asyncssh.SFTPName(name.encode('latin1'), attrs=asyncssh.SFTPAttrs(permissions=0o100644, size=1))
+    def rename(self, oldpath, newpath):
+        time.sleep(config.get('renameDelay', 0))
+        super().rename(oldpath, newpath)
+    def write(self, file_obj, offset, data):
+        if offset == config.get('failWrite'):
+            config['failWrite'] = None
+            raise asyncssh.SFTPFailure('Disk error')
+        return super().write(file_obj, offset, data)
     def setstat(self, path, attrs):
         super().setstat(path, attrs)
         if attrs.permissions is not None:
@@ -158,6 +171,8 @@ class Files(asyncssh.SFTPServer):
     def read(self, file_obj, offset, size):
         return super().read(file_obj, offset, min(size, config.get('longestRead', size)))
     def lstat(self, path):
+        if path.endswith(b'close-channel'):
+            self.channel.close()
         attrs = super().lstat(path)
         if os.name == 'nt' and path in self.modes:
             attrs = asyncssh.SFTPAttrs.from_local(attrs)

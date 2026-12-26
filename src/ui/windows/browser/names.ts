@@ -32,7 +32,8 @@ function stamp(time: number): string {
 
 // ---- local paths; the UI has no access to node:path
 export type Platform = 'win32' | 'darwin' | 'linux'
-export function localBasename(path: string): string { return path.replace(/[\\/]+$/, '').split(path.includes('\\') ? /[\\/]/ : '/').pop() ?? path }
+/** Only Windows separates folders with a backslash; elsewhere it can be part of a name. */
+export function localBasename(path: string, platform: Platform): string { return (platform === 'win32' ? path.replace(/[\\/]+$/, '').split(/[\\/]/) : path.replace(/\/+$/, '').split('/')).pop() || path }
 export function localJoin(folder: string, name: string, platform: Platform): string {
   const separator = platform === 'win32' ? '\\' : '/'
   return folder.replace(platform === 'win32' ? /[\\/]+$/ : /\/+$/, '') + separator + localName(name, platform)

@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import type { SessionFeatures } from '../../../src/core/contracts/index.ts'
+import type { Session, SessionFeatures } from '../../../src/core/contracts/index.ts'
 import { createVaultService } from '../../../src/core/cryptomator/index.ts'
 import { layout7 } from '../../../src/core/cryptomator/layout.ts'
 import { openMasterkey } from '../../../src/core/cryptomator/masterkey.ts'
@@ -17,6 +17,13 @@ import type { Opened } from './support.ts'
 
 const LONG = 'a very long name '.repeat(12) + '.txt'
 const names = async (o: Opened, path = '/vault') => (await listAll(o.session, folder(path))).map(i => i.name).sort()
+/** The same for a folder with entries that cannot be read. */
+async function readable(session: Session): Promise<{ names: string[]; unreadable: number }> {
+  const found: string[] = []
+  let unreadable = 0
+  for await (const items of session.features.list(folder('/vault'), { onUnreadable: () => { unreadable++ } })) found.push(...items.map(i => i.name))
+  return { names: found.sort(), unreadable }
+}
 /** Remote files below the vault that hold contents. */
 const stored = (o: Opened) => [...o.server.nodes].filter(([p, n]) => p.startsWith('/vault/d/') && n.type === 'file')
 const failure = (path?: string) => ({ name: 'BackendError', code: 'vault-failure', ...(path && { path }) })
@@ -219,7 +226,7 @@ describe('damage', () => {
     o.server.put(`${root(o)}/AAAAAAAAAAAAAAAAAAAAAAAAAAAA.c9r`, 'x')
     o.server.put(`${root(o)}/desktop.ini`, 'x')
     o.server.dir(`${root(o)}/AAAAAAAAAAAAAAAAAAAAAAAAAAAA.c9s`)
-    expect(await names(o)).toEqual(['ok', 'sub'])
+    expect(await readable(o.session)).toEqual({ names: ['ok', 'sub'], unreadable: 3 })
   })
   it('does not accept a changed long name', async () => {
     const o = await newVault()
@@ -228,7 +235,7 @@ describe('damage', () => {
     await again.unlock(o.raw, folder('/vault'), PASSPHRASE)
     const mapping = [...o.server.nodes].find(([p]) => p.endsWith('/name.c9s'))![1]
     mapping.data = Buffer.from('AAAA.c9r')
-    expect(await listAll(again.wrap(o.raw), folder('/vault'))).toEqual([])
+    expect(await readable(again.wrap(o.raw))).toEqual({ names: [], unreadable: 1 })
   })
   it('reports a missing folder with the contents of the vault', async () => {
     const o = await newVault()

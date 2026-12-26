@@ -11,15 +11,17 @@ import { BackendError } from '../../src/core/errors.ts'
 import { bufferStream } from '../../src/core/util/streams.ts'
 import { createTestContext } from '../support/context.ts'
 
-let server: http.Server, proxy: http.Server, base: string, tunnels = 0, flaky = 0, resets = 0
+let server: http.Server, proxy: http.Server, base: string, tunnels = 0, flaky = 0, resets = 0, received = 0
 beforeAll(async () => {
   server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = []
     if (req.url === '/cut') return void req.on('error', () => {}).once('data', () => req.socket.destroy())
+    if (req.url === '/hasty') return void res.end('Welcome')
     if (req.url === '/large') return void res.end(Buffer.alloc(8e6))
     if (req.url === '/stuck') return void res.writeHead(200, { 'content-length': '9000000' }).write(Buffer.alloc(8e6))
     if (req.url!.startsWith('/deny')) { res.writeHead(403).end('no'); return }
     try { for await (const c of req) chunks.push(c as Buffer) } catch { return } // The client gave up.
+    if (req.url === '/store') received++
     if (req.url === '/redirect') return void res.writeHead(307, { location: '/echo' }).end()
     if (req.url === '/flaky' && flaky++ < 1) return void res.writeHead(503, { 'retry-after': '0' }).end()
     if (req.url === '/reset' && resets++ < 1) return void req.socket.destroy()
@@ -27,7 +29,7 @@ beforeAll(async () => {
     if (req.url === '/slow') return
     res.end(JSON.stringify({ method: req.method, body: Buffer.concat(chunks).toString(), headers: req.headers }))
   }).listen(0, '127.0.0.1')
-  server.on('checkContinue', (req, res) => { if (req.url === '/deny') { res.writeHead(403).write('Access'); setTimeout(() => res.end('Denied'), 30) } else { res.writeContinue(); server.emit('request', req, res) } })
+  server.on('checkContinue', (req, res) => { if (req.url === '/deny') { res.writeHead(403).write('Access'); setTimeout(() => res.end('Denied'), 30) } else if (req.url === '/hasty') res.end('Welcome'); else { res.writeContinue(); server.emit('request', req, res) } })
   await new Promise(r => server.once('listening', r))
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   proxy = http.createServer().listen(0, '127.0.0.1')
@@ -78,6 +80,28 @@ describe('HttpClient', () => {
     // The other way round, the connection is to blame, although the pipeline destroys the body with the same error.
     await expect(c.request({ method: 'PUT', url: '/cut', contentLength: 1e7, body: Readable.from((function* () { for (let i = 0; i < 100; i++) yield Buffer.alloc(1e5) })()) })).rejects.toMatchObject({ code: 'connection-lost' })
     await expect(put(new Readable({ read() {} }), { signal: AbortSignal.timeout(30) })).rejects.toMatchObject({ code: 'canceled' })
+    c.close()
+  })
+  it('does not believe a success that comes before the content', async () => {
+    const c = make()
+    const slow = () => Readable.from((async function* () { yield Buffer.alloc(1000); await new Promise(r => setTimeout(r, 200)); yield Buffer.alloc(1000) })())
+    for (const more of [{}, { expectContinue: true }]) {
+      await expect(c.request({ method: 'PUT', url: '/hasty', body: slow(), contentLength: 2000, ...more })).rejects.toMatchObject({ code: 'interoperability' })
+      await expect(c.request({ method: 'PUT', url: '/hasty', body: slow(), ...more })).rejects.toMatchObject({ code: 'interoperability' })
+    }
+    await expect(c.request({ method: 'PUT', url: '/hasty', body: 'text', expectContinue: true })).rejects.toMatchObject({ code: 'interoperability' })
+    for (const n of [1, 70_000, 3e6]) expect((await c.json({ method: 'PUT', url: '/echo', body: bufferStream(Buffer.alloc(n, 97)), contentLength: n })).body.length).toBe(n)
+    c.close()
+  })
+  it('never sends more or less than announced', async () => {
+    const c = make()
+    const before = received
+    for (const chunks of [['abcdefghij'], ['abcde', 'f'], ['ab', 'cdef'], ['abc'], []]) {
+      await expect(c.request({ method: 'PUT', url: '/store', body: Readable.from(chunks.map(x => Buffer.from(x)), { objectMode: false }), contentLength: 5 })).rejects.toMatchObject({ code: 'local-io' })
+    }
+    expect(received).toBe(before)
+    await c.send({ method: 'PUT', url: '/store', body: Readable.from([Buffer.from('ab'), Buffer.from('cde'), Buffer.alloc(0)], { objectMode: false }), contentLength: 5 })
+    expect(received).toBe(before + 1)
     c.close()
   })
   it('tells pauses of our own side from a silent server', async () => {
@@ -135,6 +159,12 @@ describe('HttpClient', () => {
 it('masks signatures that Azure and S3 quote', () => {
   expect(redact('<Code>SignatureDoesNotMatch</Code><SignatureProvided>1b/G+M=</SignatureProvided>')).toBe('<Code>SignatureDoesNotMatch</Code><SignatureProvided>********</SignatureProvided>')
   expect(redact("The MAC signature found in the HTTP request 'q1+w/2=' is not the same as any computed signature.")).toBe("The MAC signature found in the HTTP request '********' is not the same as any computed signature.")
+})
+it('masks tokens in quoted headers and JSON, but not the reason of a failure', () => {
+  expect(redact('host:sts.amazonaws.com\nx-amz-date:20261226T000000Z\nx-amz-security-token:FwoGZXIvYXdz//topsecret==\n\nhost')).toBe('host:sts.amazonaws.com\nx-amz-date:20261226T000000Z\nx-amz-security-token:********\n\nhost')
+  expect(redact('authorization: Bearer topsecret')).toBe('authorization: Bearer ********')
+  expect(redact('{"access_token": "topsecret","expires_in":3600,"password":"topsecret"}')).toBe('{"access_token": "********","expires_in":3600,"password":"********"}')
+  for (const text of ['Code: 403', 'Invalid password: too short', '{"code":"token_expired","message":"The token is not valid"}']) expect(redact(text)).toBe(text)
 })
 it('resolves XML namespaces and entities', () => {
   const n = parseXml('<?xml version="1.0"?><d:a xmlns:d="DAV:"><d:b x="1"> a &amp; b&#10;</d:b><c xmlns="urn:x"/></d:a>')

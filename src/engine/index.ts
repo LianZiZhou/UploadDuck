@@ -36,6 +36,7 @@ function platformServices(port: MessagePortMain): PlatformServices {
     notify: (title, body, options) => ignore(main.call('notify', title, body, options)),
     resolveSystemProxy: url => main.call('resolveSystemProxy', url),
     setProgress: (fraction, active) => ignore(main.call('setProgress', fraction, active)),
+    trash: path => main.call('trash', path),
     encrypt: plain => main.call('encrypt', plain),
     decrypt: cipher => main.call('decrypt', cipher),
   }

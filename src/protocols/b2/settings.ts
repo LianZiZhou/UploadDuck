@@ -12,8 +12,8 @@ import { requestedEncryption } from './upload.ts'
 const EVERYONE = { kind: 'group', identifier: 'AllUsers' } as const
 
 /** Access is controlled per bucket: public buckets let everyone download, private ones nobody without a token. */
-export function aclFeature(b2: B2Services): AclFeature {
-  const editable = (item: PathRef) => item.type === 'volume' && b2.client.can('writeBuckets')
+export function aclFeature(b2: B2Services, writable: boolean): AclFeature {
+  const editable = (item: PathRef) => item.type === 'volume' && writable
   return {
     async get(item, { signal }: OpOptions = {}) {
       throwIfAborted(signal)
@@ -23,6 +23,7 @@ export function aclFeature(b2: B2Services): AclFeature {
     async set(item, acl, { signal }: OpOptions = {}) {
       throwIfAborted(signal)
       if (item.type !== 'volume') throw new BackendError('unsupported', 'Access can only be changed for the whole bucket', { path: item.path })
+      if (!writable) throw new BackendError('access-denied', 'The connection does not allow changing buckets', { path: item.path })
       const readable = acl.entries.some(e => e.kind === EVERYONE.kind && e.identifier === EVERYONE.identifier && e.role === 'READ')
       await b2.buckets.update(volumeOf(item.path)!, { bucketType: readable ? 'allPublic' : 'allPrivate' }, signal)
     },
@@ -62,6 +63,17 @@ function bucketRule(rules: B2LifecycleRule[] = []): Days {
   }
 }
 
+/** Changes the rule for all files of the bucket and leaves those for certain prefixes alone. */
+async function changeRule(b2: B2Services, volume: PathRef, days: Partial<Days>, signal?: AbortSignal): Promise<void> {
+  const name = volumeOf(volume.path)!
+  const { lifecycleRules = [], revision } = await b2.buckets.read(name, signal)
+  const rule = { ...bucketRule(lifecycleRules), ...days }
+  const rules = lifecycleRules.filter(r => r.fileNamePrefix !== '')
+  // Rules without any effect are refused.
+  if (Object.values(rule).some(value => value !== null)) rules.push({ fileNamePrefix: '', ...rule })
+  await b2.buckets.update(name, { lifecycleRules: rules, ...(revision !== undefined && { ifRevisionIs: revision }) }, signal)
+}
+
 /** `transition` hides files some days after uploading, `expiration` deletes them some days after they were hidden or replaced. */
 export function lifecycleFeature(b2: B2Services): LifecycleFeature {
   const HIDDEN = 'hidden'
@@ -81,25 +93,35 @@ export function lifecycleFeature(b2: B2Services): LifecycleFeature {
     },
     async set(volume, { transitionDays, expirationDays }, { signal }: OpOptions = {}) {
       throwIfAborted(signal)
-      const days = { daysFromUploadingToHiding: valid(transitionDays), daysFromHidingToDeleting: valid(expirationDays) }
-      const name = volumeOf(volume.path)!
-      const { lifecycleRules = [], revision } = await b2.buckets.read(name, signal)
-      const rule = { ...bucketRule(lifecycleRules), ...days }
-      // Rules for certain prefixes are left alone.
-      const rules = lifecycleRules.filter(r => r.fileNamePrefix !== '')
-      // Rules without any effect are refused.
-      if (Object.values(rule).some(value => value !== null)) rules.push({ fileNamePrefix: '', ...rule })
-      await b2.buckets.update(name, { lifecycleRules: rules, ...(revision !== undefined && { ifRevisionIs: revision }) }, signal)
+      await changeRule(b2, volume, { daysFromUploadingToHiding: valid(transitionDays), daysFromHidingToDeleting: valid(expirationDays) }, signal)
     },
   }
 }
 
 /**
- * There is nothing to configure: B2 always keeps old versions. "Keep only the last version" of its web console is the
- * lifecycle rule that deletes files one day after they were hidden or replaced.
+ * B2 always keeps old versions. The nearest to turning that off is "Keep only the last version" of its web console, a
+ * lifecycle rule that deletes them after one day. Unlike with S3 this also affects the existing ones, so the user is asked.
  */
-export function versioningFeature(b2: B2Services, can: { revert: boolean; delete: boolean }): VersioningFeature {
+function versioningConfig(b2: B2Services): NonNullable<VersioningFeature['config']> {
+  const get = async (volume: PathRef, { signal }: OpOptions = {}) => {
+    throwIfAborted(signal)
+    const { daysFromHidingToDeleting } = bucketRule((await b2.buckets.read(volumeOf(volume.path)!, signal)).lifecycleRules)
+    return { enabled: daysFromHidingToDeleting !== 1 }
+  }
   return {
+    get,
+    async set(volume, { enabled }, { signal }: OpOptions = {}) {
+      if ((await get(volume, { ...(signal && { signal }) })).enabled === enabled) return
+      const message = 'B2 will delete all previous versions and deleted files in this bucket for good, one day after they were replaced or deleted. This includes the existing ones.'
+      if (!enabled && !await b2.confirm('Keep only the last version', message)) throw new BackendError('canceled')
+      await changeRule(b2, volume, { daysFromHidingToDeleting: enabled ? null : 1 }, signal)
+    },
+  }
+}
+
+export function versioningFeature(b2: B2Services, can: { revert: boolean; delete: boolean; configure: boolean }): VersioningFeature {
+  return {
+    ...(can.configure && { config: versioningConfig(b2) }),
     async versions(file, { signal }: OpOptions = {}) {
       throwIfAborted(signal)
       const items: RemoteItem[] = []

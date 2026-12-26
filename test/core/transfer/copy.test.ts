@@ -52,6 +52,27 @@ describe('copies between servers', () => {
     expect(h.servers.b!.text('/a.txt')).toBe('old')
   })
 
+  it('stores an encrypted file only after it was read completely', async () => {
+    for (const damaged of [true, false]) {
+      const h = two({ features: (f, s) => s.host.hostname === 'b' ? f : { ...f, ranges: async () => false, read: async (p, o) => {
+        const { Readable } = await import('node:stream'), stream = await f.read(p, o)
+        return Readable.from((async function* () { for await (const c of stream) yield c; if (damaged) throw new BackendError('vault-failure') })(), { objectMode: false })
+      } } })
+      h.servers.a!.put('/big.bin', randomBytes(3 * MiB)); h.servers.b!.multipart = { minPartSize: MiB, threshold: MiB }
+      expect((await h.run({ ...copy('/big.bin', '/big.bin', 'file'), targetHost: h.host('b') })).state).toBe(damaged ? 'failed' : 'complete')
+      expect([h.servers.b!.nodes.has('/big.bin'), h.servers.b!.uploads.size]).toEqual([!damaged, 0])
+      expect(readdirSync(h.paths.temp)).toEqual([])
+    }
+  })
+
+  it('keeps files apart that have the same name, as Google Drive allows', async () => {
+    const h = two({ features: (f, s) => s.host.hostname === 'b' ? f : { ...f, list: async function* (p, o) { for await (const c of f.list(p, o)) yield c.map(i => i.type === 'file' ? { ...i, path: '/src/same.txt', name: 'same.txt', fileId: i.name } : i) }, read: (p, o) => f.read({ ...p, path: `/src/${p.fileId}` }, o) } })
+    h.servers.a!.put('/src/one', '1'); h.servers.a!.put('/src/two', '2')
+    const t = await h.run({ ...copy('/src', '/dst'), targetHost: h.host('b') })
+    expect(t.files.done).toBe(2)
+    expect(remoteTree(h.servers.b!, '/dst')).toEqual({ 'same (2).txt': '2', 'same.txt': '1' })
+  })
+
   it('keeps names apart on a server that ignores case', async () => {
     const h = two({ descriptor: { caseSensitive: false } })
     h.servers.a!.put('/src/A.txt', 'upper'); h.servers.a!.put('/src/a.txt', 'lower'); h.servers.b!.put('/dst/other', '')

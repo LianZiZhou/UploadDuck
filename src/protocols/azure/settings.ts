@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { AclFeature, Choice, LoggingFeature, MetadataFeature, PathRef, RestoreFeature, StorageClassFeature, TimestampFeature } from '../../core/contracts/index.ts'
 import type { Acl } from '../../core/contracts/item.ts'
 import { BackendError } from '../../core/errors.ts'
@@ -5,7 +6,7 @@ import type { HttpResponse } from '../../core/net/http.ts'
 import { child, escapeXml, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { isFolder } from '../../core/util/paths.ts'
-import { blobName, revisionQuery } from './client.ts'
+import { blobName, createdSince, revisionQuery } from './client.ts'
 import type { AzureClient, AzureRequest, BlobName } from './client.ts'
 import { getPosixAcl, POSIX_ROLES, setPosixAcl } from './datalake.ts'
 import { findFolder } from './list.ts'
@@ -28,15 +29,15 @@ export function aclFeature(client: AzureClient, hierarchical: boolean): AclFeatu
   return {
     async get(item, o): Promise<Acl> {
       const name = blobName(item)
-      if (name.key && hierarchical) return getPosixAcl(client, name, o?.signal)
+      if (!name.root && hierarchical) return getPosixAcl(client, name, o?.signal)
       const { access } = await containerAcl(client, name.container, o?.signal)
       // The setting applies to all files, so it is only changed where that is obvious.
-      return { entries: access ? [{ ...EVERYONE, displayName: 'Everyone', role: access === 'container' ? LIST : READ, ...(name.key && { editable: false }) }] : [] }
+      return { entries: access ? [{ ...EVERYONE, displayName: 'Everyone', role: access === 'container' ? LIST : READ, ...(!name.root && { editable: false }) }] : [] }
     },
     async set(item, acl, o) {
       const name = blobName(item)
-      if (name.key && hierarchical) return setPosixAcl(client, name, acl, o?.signal)
-      if (name.key) throw new BackendError('unsupported', 'Public access can only be changed for the whole container', { path: item.path })
+      if (!name.root && hierarchical) return setPosixAcl(client, name, acl, o?.signal)
+      if (!name.root) throw new BackendError('unsupported', 'Public access can only be changed for the whole container', { path: item.path })
       const unknown = acl.entries.find(e => e.identifier !== EVERYONE.identifier || (e.role !== READ && e.role !== LIST))
       if (unknown) throw new BackendError('invalid-argument', `Containers cannot grant ${unknown.role} to ${unknown.displayName ?? unknown.identifier}`, { path: item.path })
       const access = acl.entries.some(e => e.role === LIST) ? 'container' : acl.entries.length ? 'blob' : undefined
@@ -68,7 +69,7 @@ interface MetadataTarget { request: AzureRequest; response: HttpResponse; folder
 /** Reads the blob or container that holds the metadata of `item`. */
 async function metadataTarget(client: AzureClient, item: PathRef, hierarchical: boolean, signal?: AbortSignal): Promise<MetadataTarget> {
   let name: BlobName = blobName(item)
-  const volume = !name.key, options = signal && { signal }
+  const volume = name.root ?? false, options = signal && { signal }
   if (volume) {
     const query = { restype: 'container' }
     return { request: { container: name.container, query, ...options }, response: await client.send({ method: 'HEAD', container: name.container, query, ...options }), folder: false, volume }
@@ -91,8 +92,21 @@ async function changeTarget(client: AzureClient, item: PathRef, hierarchical: bo
   return target
 }
 
-async function replaceMetadata(client: AzureClient, { request, folder }: MetadataTarget, custom: Record<string, string>): Promise<void> {
-  await client.send({ ...request, method: 'PUT', query: { ...request.query, comp: 'metadata' }, headers: metadataHeaders({ ...custom, ...(folder && { [FOLDER_MARKER]: 'true' }) }) })
+/** Changes a blob, unless it was replaced since `etag` was read. `applied` recognises the change after a lost answer. */
+function change(client: AzureClient, { request }: MetadataTarget, comp: string, headers: Record<string, string | undefined>, etag: string | undefined, applied: (response: HttpResponse) => boolean): Promise<HttpResponse> {
+  const change = { ...request, method: 'PUT', query: { ...request.query, comp }, headers: { ...headers, 'if-match': etag } }
+  return client.once(change, async started => {
+    const found = await client.send({ ...request, method: 'HEAD' })
+    return createdSince(started, found, 'last-modified') && applied(found) ? found : undefined
+  })
+}
+
+async function replaceMetadata(client: AzureClient, target: MetadataTarget, custom: Record<string, string>, etag = target.response.header('etag')): Promise<void> {
+  const metadata = { ...custom, ...(target.folder && { [FOLDER_MARKER]: 'true' }) }, headers = metadataHeaders(metadata)
+  // Containers do not support the condition.
+  if (target.volume) return void await client.send({ ...target.request, method: 'PUT', query: { ...target.request.query, comp: 'metadata' }, headers })
+  const fold = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k.toLowerCase(), v]))
+  await change(client, target, 'metadata', headers, etag, found => isDeepStrictEqual(fold(responseMetadata(found)), fold(metadata)))
 }
 
 export function metadataFeature(client: AzureClient, hierarchical: boolean): MetadataFeature {
@@ -106,13 +120,12 @@ export function metadataFeature(client: AzureClient, hierarchical: boolean): Met
       const { content, custom } = splitMetadata(metadata)
       const target = await changeTarget(client, item, hierarchical, o?.signal)
       const current = splitMetadata(editableMetadata(target.response))
-      const changed = CONTENT_HEADERS.some(name => (content[name] ?? '') !== (current.content[name] ?? ''))
-      if (changed && !target.volume && !target.folder) {
-        // Replaces all properties, including the checksum.
-        const headers = { ...contentHeaders(content), 'x-ms-blob-content-md5': target.response.header('content-md5') }
-        await client.send({ ...target.request, method: 'PUT', query: { ...target.request.query, comp: 'properties' }, headers })
-      }
-      await replaceMetadata(client, target, custom)
+      const wanted = (actual: Record<string, string>) => CONTENT_HEADERS.every(name => (content[name] ?? '') === (actual[name] ?? ''))
+      if (wanted(current.content) || target.volume || target.folder) return replaceMetadata(client, target, custom)
+      // Replaces all properties, including the checksum.
+      const headers = { ...contentHeaders(content), 'x-ms-blob-content-md5': target.response.header('content-md5') }
+      const response = await change(client, target, 'properties', headers, target.response.header('etag'), found => wanted(splitMetadata(editableMetadata(found)).content))
+      await replaceMetadata(client, target, custom, response.header('etag'))
     },
     suggestions: CONTENT_HEADERS,
   }
@@ -134,7 +147,7 @@ export const TIERS: Choice[] = ['Hot', 'Cool', 'Cold', 'Archive'].map(id => ({ i
 
 async function setTier(client: AzureClient, item: PathRef, tier: string, signal?: AbortSignal): Promise<void> {
   const name = blobName(item)
-  if (!name.key || isFolder(item)) throw new BackendError('unsupported', 'Only files have an access tier', { path: item.path })
+  if (name.root || isFolder(item)) throw new BackendError('unsupported', 'Only files have an access tier', { path: item.path })
   await client.send({
     method: 'PUT', container: name.container, key: name.key, query: { ...revisionQuery(name), comp: 'tier' }, headers: { 'x-ms-access-tier': tier }, ...(signal && { signal }),
   })

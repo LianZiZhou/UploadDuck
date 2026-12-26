@@ -40,7 +40,7 @@ function onMove(e: MouseEvent) {
     if (!target.isConnected) return
     const text = target.getAttribute('data-tip')
     if (text) show(text, clientX, clientY)
-    else if (target.hasAttribute('data-tip-clipped') && target.scrollWidth > target.clientWidth) show(target.textContent ?? '', clientX, clientY, target.getBoundingClientRect())
+    else if (target.hasAttribute('data-tip-clipped') && [target, ...target.querySelectorAll('.k-name')].some(e => e.scrollWidth > e.clientWidth)) show(target.textContent ?? '', clientX, clientY, target.getBoundingClientRect())
   }, performance.now() - hiddenAt < 300 ? 60 : DELAY)
 }
 

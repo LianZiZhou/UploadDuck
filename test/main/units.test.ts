@@ -102,7 +102,7 @@ test('window positions survive a restart and damaged entries are ignored', async
 describe('macOS menu', () => {
   const host = { uuid: 'u', protocol: 'ftp', hostname: 'h', port: 21 }
   const ran: unknown[][] = []
-  const build = () => macMenu({ hosts: { bookmarks: [{ ...host, nickname: 'Mirror' }], history: [host], bonjour: [] }, windows: [{ title: 'W', focused: true, focus() {} }] }, { run: (...a) => { ran.push(a) }, connect: h => { ran.push(['connect', h.uuid]) } })
+  const build = () => macMenu({ hosts: { bookmarks: [{ ...host, nickname: 'Mirror' }, { ...host, uuid: 'w', nickname: 'Shop', labels: ['Work', 'Clients'] }], history: [host], bonjour: [] }, windows: [{ title: 'W', focused: true, focus() {} }] }, { run: (...a) => { ran.push(a) }, connect: h => { ran.push(['connect', h.uuid]) } })
   const flat = (items: MenuItemConstructorOptions[]): MenuItemConstructorOptions[] => items.flatMap(i => [i, ...flat((i.submenu ?? []) as MenuItemConstructorOptions[])])
   test('contains every command except links that do not exist', () => {
     const ids = new Set(flat(build()).map(i => i.id))
@@ -128,6 +128,9 @@ describe('macOS menu', () => {
     click('Mirror')
     click('zip')
     click('Refresh')
+    const work = items.find(i => i.label === 'Work')!.submenu as MenuItemConstructorOptions[]
+    expect(work.map(i => i.label)).toEqual(['Shop'])
+    expect(items.filter(i => i.label === 'Shop')).toHaveLength(2)
     expect(ran).toEqual([['connect', 'u'], ['file.createArchive', 'zip'], ['go.refresh']])
     expect(items.find(i => i.id === 'file.info')!.accelerator).toBe('Cmd+I')
   })

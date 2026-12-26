@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { describe, expect, test, vi } from 'vitest'
 import { builtinDescriptors } from '../../../src/protocols/index.ts'
 import { DEFAULTS } from '../../../src/shared/defaults.ts'
-import { ENUMS, VALIDATORS, describeKey, hasDescription, isSecret, kindOf, validatorOf } from '../../../src/ui/windows/preferences/catalogue.ts'
+import { AUTOMATIC, ENUMS, VALIDATORS, describeKey, hasDescription, isSecret, kindOf, validatorOf } from '../../../src/ui/windows/preferences/catalogue.ts'
 import { oauthProviders, redirectAddress, registrationFor } from '../../../src/ui/windows/preferences/oauth.ts'
 import { filterKeys } from '../../../src/ui/windows/preferences/pages/Advanced.tsx'
 import { filterProfiles } from '../../../src/ui/windows/preferences/pages/Profiles.tsx'
@@ -79,8 +79,31 @@ describe('preference store', () => {
 
 describe('catalogue', () => {
   test('contains only existing keys and accepts every default', () => {
-    for (const key of [...Object.keys(ENUMS), ...Object.keys(VALIDATORS)]) expect(DEFAULTS, key).toHaveProperty([key])
+    for (const key of [...Object.keys(ENUMS), ...Object.keys(VALIDATORS)]) expect(key in DEFAULTS || AUTOMATIC.includes(key), key).toBe(true)
     for (const [key, value] of Object.entries(DEFAULTS)) expect(validatorOf(key)?.(value), key).toBeUndefined()
+  })
+  test('describes every option', () => {
+    expect([...Object.keys(DEFAULTS), ...AUTOMATIC].filter(k => !hasDescription(k))).toEqual([])
+  })
+  test('offers options that are automatic unless they are set', async () => {
+    const engine = fakeEngine({ 'prefs.all': async () => ({}) })
+    const store = await loadPrefStore(engine, () => {})
+    for (const key of AUTOMATIC) {
+      expect(DEFAULTS, key).not.toHaveProperty([key])
+      expect(store.keys()).toContain(key)
+      expect(validatorOf(key)?.(''), key).toBeUndefined()
+      // Without a value the protocol decides; an empty one would count as a value.
+      store.set(key, '')
+      expect(store.modified(key), key).toBe(false)
+    }
+    expect(ENUMS['ftp.tls.implicit']).toEqual(['', 'true', 'false'])
+    expect(validatorOf('ftp.tls.implicit')!('maybe')).toBeTruthy()
+    expect(validatorOf('s3.upload.multipart.parts')!('0')).toBeTruthy()
+    expect(validatorOf('s3.upload.multipart.parts')!('1000')).toBeUndefined()
+  })
+  test('refuses values that the code cannot use', () => {
+    const refused: [string, string][] = [['sftp.read.maxunconfirmed', '0'], ['storegate.lock.hours', '-1'], ['openstack.upload.largeobject.size', '10'], ['http.credentials.encoding', 'UTF-9'], ['browser.appearance.scheme', 'xp'], ['s3.glacier.restore.expiration.days', '0'], ['dracoon.upload.multipart.chunksize', '1024'], ['connection.pool.idle.seconds', '-5']]
+    for (const [key, value] of refused) expect(validatorOf(key)?.(value), key).toBeTruthy()
   })
   test('pages are bound to existing keys only', () => {
     const pages = 'src/ui/windows/preferences/pages/'

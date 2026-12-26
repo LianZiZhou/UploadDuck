@@ -129,12 +129,17 @@ export function createProfileRegistry(options: ProfileRegistryOptions): ProfileR
   })
   bookmarks?.onChange(() => publish())
 
-  /** Stores a profile in the folder of the user, replacing an older version of it. */
+  /**
+   * Stores a profile in the folder of the user, replacing an older version of it. A file must not replace what comes with the
+   * application: existing bookmarks would follow it to other servers or lose their encryption.
+   */
   const add = async (content: Uint8Array): Promise<ProtocolDescriptor> => {
     const descriptor = specialise(parseProfile(content))
     checkId(descriptor)
     const id = idOf(descriptor)
-    const path = known.get(id)?.path ?? join(paths.profiles, fileName(id))
+    const current = known.get(id)
+    if (current?.origin === 'default') throw new BackendError('conflict', `“${current.descriptor.description}” is part of the application. A profile of its own needs another Vendor`)
+    const path = current?.path ?? join(paths.profiles, fileName(id))
     await writeFileAtomic(path, content)
     register(descriptor, 'file', path)
     await preferences.set(ENABLE + id, undefined)
@@ -145,14 +150,15 @@ export function createProfileRegistry(options: ProfileRegistryOptions): ProfileR
   const fetchOnline = async (): Promise<Known[]> => {
     const url = preferences.getString('profiles.registry.url', '').trim()
     if (!url) return []
-    const entries: Known[] = []
+    const entries = new Map<string, Known>()
     for (const content of await downloadProfiles(url, options.fetch ?? fetch)) {
       try {
         const descriptor = specialise(parseProfile(content))
-        entries.push({ id: idOf(descriptor), descriptor, origin: 'registry', content: withoutImages(content) })
+        const id = idOf(descriptor)
+        entries.set(id, { id, descriptor, origin: 'registry', content: withoutImages(content) })
       } catch (e) { log?.debug('Skip online connection profile', { reason: toBackendError(e).message }) }
     }
-    return entries
+    return [...entries.values()]
   }
   /** Downloaded once and kept in memory: nothing is installed until the user enables a profile. A failure is not remembered. */
   const listOnline = () => online ??= fetchOnline().catch(e => { online = undefined; throw e })
@@ -160,7 +166,8 @@ export function createProfileRegistry(options: ProfileRegistryOptions): ProfileR
   const find = (protocol: string, vendor?: string): ProtocolDescriptor | undefined => {
     const parent = parentOf(protocol)
     if (!parent) return undefined
-    const match = (vendor && known.get(`${parent.id}-${vendor}`)) || known.get(parent.id) || known.get(idOf(parent))
+    const profile = vendor ? known.get(`${parent.id}-${vendor}`) : undefined
+    const match = (profile?.descriptor.id === parent.id && profile) || known.get(parent.id) || known.get(idOf(parent))
     return match && withClient(match)
   }
 

@@ -70,13 +70,14 @@ export class DracoonSession extends BaseSession {
 
     const tree = new NodeTree(http, () => ({ id: user.id, name: user.userName }))
     const keys = this.#keys = new KeyRing(http, host, descriptor, origin, user.userName)
-    const transfers = new Transfers(http, tree, keys, settings.useS3Storage === true)
+    const transfers = new Transfers(http, tree, keys, { direct: settings.useS3Storage === true, secure: descriptor.secure })
     const manager = new NodeManager(http, tree, keys, user.id)
     this.#features = {
       home: async () => ROOT,
       list: (directory, options) => list(tree, manager, directory, options),
       stat: (path, options) => tree.stat(path, options?.signal),
       read: (file, options) => transfers.read(file, options),
+      ranges: async (file, options) => !(await tree.resolve(file, options?.signal)).encrypted,
       write: (file, source, options) => transfers.write(file, source, options),
       multipart: transfers.multipart,
       mkdir: (directory, options) => manager.mkdir(directory, options),

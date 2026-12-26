@@ -115,6 +115,7 @@ class Transfer {
     delete record.error; delete record.finishedAt; delete record.size
     this.#progress = new Progress()
     this.#controller = new AbortController()
+    this.limit()
     this.#enter('queued', this.#environment.slots.full ? 'Maximum allowed connections exceeded. Waiting…' : 'Preparing {0}')
     const running = this.#run(keep, mode === 'reload').finally(() => { if (this.#running === running) this.#running = undefined })
     this.#running = running
@@ -152,6 +153,8 @@ class Transfer {
   async #run(keep: boolean, reload: boolean): Promise<TransferSnapshot> {
     const { record } = this, { deps, connections, slots } = this.#environment
     const controller = this.#controller, { signal } = controller, progress = this.#progress!
+    // Nobody should wait for bandwidth to find out that the transfer was stopped.
+    signal.addEventListener('abort', () => this.#bandwidth.close(), { once: true })
     let failure: unknown, firstFailure: BackendError | undefined
     let ticks = 0
     const timer = setInterval(() => {
@@ -177,6 +180,7 @@ class Transfer {
           snapshot: () => this.snapshot(),
           enter: (state, message) => this.#enter(state, message),
           message: text => { record.message = text },
+          report: error => { firstFailure ??= error },
           save: () => this.save(),
           fail: error => { failure ??= error; controller.abort() },
         })

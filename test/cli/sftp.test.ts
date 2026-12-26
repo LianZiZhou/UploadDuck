@@ -60,6 +60,29 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
     expect(home.read('into/site/index.html')).toBe('i')
   })
 
+  it('uploads the current folder without its name, but only one folder', async () => {
+    home.file('one/a.txt', 'a'); home.file('two/b.txt', 'b')
+    expect((await run(['--upload', url(`/${top}/`), '.'], { cwd: home.file('one') })).code).toBe(0)
+    expect(existsSync(remote(`${top}/a.txt`))).toBe(true)
+    const refused = await run(['--upload', url(`/${top}/both/`), 'one/', 'two/'])
+    expect(refused.code).toBe(2)
+    expect(existsSync(remote(`${top}/both`))).toBe(false)
+    expect((await run(['--upload', url(`/${top}/both/`), 'one', 'two'])).code).toBe(0)
+    expect(readFileSync(remote(`${top}/both/two/b.txt`), 'utf8')).toBe('b')
+  })
+
+  it('writes long listings completely into a pipe', async () => {
+    const names = Array.from({ length: 2500 }, (_, i) => `file number ${String(i).padStart(5, '0')} with a long name to fill the buffer of a pipe.txt`)
+    for (const name of names) store(`${top}/${name}`, '')
+    const { stdout, code } = await run(['--list', url(`/${top}/`)])
+    expect(stdout.trimEnd().split('\n').sort()).toEqual(names)
+    expect(code).toBe(0)
+    // A reader that has seen enough, such as `head`.
+    const { child, result } = home.start(['--list', url(`/${top}/`), '-y'], { env: { UDUCK_PASSWORD: 'secret' } })
+    child.stdout!.once('data', () => child.stdout!.destroy())
+    expect((await result).stderr).not.toMatch(/EPIPE|at .*\.cjs/)
+  })
+
   it('expands wildcards on the server', async () => {
     for (const name of ['a.css', 'b.css', 'c.js', '.hidden.css', 'sub/d.css']) store(`${top}/${name}`)
     expect((await run(['--list', url(`/${top}/*.css`)])).stdout).toBe('a.css\nb.css\n')
@@ -256,6 +279,11 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
       for (const { stderr } of [secure, option, inUrl]) expect(stderr).not.toMatch(/\bsecret\b/)
       const named = await run(['--username', 'user', '--list', `sftp://127.0.0.1:${server.port}/`])
       expect(named.code).toBe(0)
+    })
+
+    it('reads one line of standard input and does not wait for its end', async () => {
+      expect((await home.run(['--list', url('/'), '--password-stdin', '-y'], { input: 'secret\r\nmore', keepOpen: true })).code).toBe(0)
+      expect((await home.run(['--list', url('/'), '--password-stdin', '-y'])).code).toBe(4)
     })
 
     it('refuses an unknown server without a terminal, and remembers it with --assumeyes', async () => {

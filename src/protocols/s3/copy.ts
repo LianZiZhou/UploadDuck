@@ -1,16 +1,16 @@
-import type { CopyFeature, EncryptionSetting, MoveFeature, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
+import type { CopyFeature, EncryptionSetting, MoveFeature, OpOptions, PathRef, RemoteItem, UploadedPart } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { childrenOf, child, textOf } from '../../core/net/xml.ts'
 import { mapLimit } from '../../core/util/async.ts'
-import { encodePath, isDescendant, isFolder, keyOf } from '../../core/util/paths.ts'
+import { isDescendant, isFolder, keyOf } from '../../core/util/paths.ts'
 import { getAcl } from './acl.ts'
 import { unquote } from './checksum.ts'
 import { hasCode } from './errors.ts'
 import { head, MAX_PUT_SIZE, rejectPending, stat } from './files.ts'
 import { grantHeaders, isDefaultAcl } from './grants.ts'
 import { listPages, prefixExists } from './listing.ts'
-import { abortUpload, completeUpload, startUpload } from './multipart.ts'
+import { completeUpload, discardUpload, startUpload } from './multipart.ts'
 import { encryptionFrom, encryptionHeaders, LONG_TIMEOUT, metadataFrom, metadataHeaders, objectOf, storageClassHeaders, versionQuery } from './objects.ts'
 import type { ObjectId } from './objects.ts'
 import { deleteKeys } from './remove.ts'
@@ -29,7 +29,7 @@ export async function copyObject(s: S3Session, from: ObjectId, to: ObjectId, opt
   const abort = signal && { signal }
   const source = await head(s, from, { ...(version && { version }), ...abort })
   const versionId = version?.versionId
-  const copySource = encodePath(`${from.bucket}/${from.key}`) + (versionId === undefined ? '' : `?versionId=${encodeURIComponent(versionId)}`)
+  const copySource = s.copySource(from.bucket, from.key) + (versionId === undefined ? '' : `?versionId=${encodeURIComponent(versionId)}`)
   const metadata = metadataHeaders(changes.metadata ?? metadataFrom(source))
   const fixed: Record<string, string> = {
     ...storageClassHeaders(changes.storageClass ?? source.header('x-amz-storage-class')),
@@ -53,10 +53,14 @@ export async function copyObject(s: S3Session, from: ObjectId, to: ObjectId, opt
   }
 }
 
-/** Keys of KMS belong to one region. */
+/** Encryption of the source as far as it makes sense in the target bucket, whose own default applies otherwise. */
 async function transferableEncryption(s: S3Session, source: HttpResponse, from: ObjectId, to: ObjectId, signal?: AbortSignal): Promise<EncryptionSetting | undefined> {
   const encryption = encryptionFrom(source)
-  if (!encryption?.key || from.bucket === to.bucket) return encryption
+  if (!encryption || from.bucket === to.bucket) return encryption
+  // Every object has at least this one, so it says nothing, but it would overrule the KMS key of the other bucket.
+  if (encryption.algorithm === 'AES256') return undefined
+  if (!encryption.key) return encryption
+  // Keys of KMS belong to one region.
   return await s.bucketRegion(from.bucket, signal) === await s.bucketRegion(to.bucket, signal) ? encryption : undefined
 }
 
@@ -86,25 +90,34 @@ async function tagsOf(s: S3Session, from: ObjectId, version: PathRef | undefined
 
 /** Objects above 5 GB have to be copied in ranges, which does not carry over any property. */
 async function copyParts(s: S3Session, copySource: string, from: ObjectId, to: ObjectId, size: number, headers: Record<string, string>, source: HttpResponse, version: PathRef | undefined, signal?: AbortSignal): Promise<void> {
-  const abort = signal && { signal }
   const part = Math.max(s.options.getNumber('s3.copy.multipart.size', 256 * MIB), Math.ceil(size / 10_000 / MIB) * MIB)
   const file: PathRef = { path: `/${to.bucket}/${to.key.replace(/\/$/, '')}`, type: to.key.endsWith('/') ? 'directory' : 'file' }
-  const upload = await startUpload(s, file, { ...headers, ...await tagsOf(s, from, version, signal) }, undefined, { ...abort })
-  try {
+  const upload = await startUpload(s, file, { ...headers, ...await tagsOf(s, from, version, signal) }, undefined, { ...(signal && { signal }) })
+  const stop = new AbortController()
+  const running = new Set<Promise<unknown>>()
+  const copyPart = async (offset: number, number: number): Promise<UploadedPart> => {
+    const length = Math.min(part, size - offset)
     const etag = source.header('etag')
-    const parts = await mapLimit(Array.from({ length: Math.ceil(size / part) }, (_, i) => i * part), PARALLEL, async (offset, i) => {
-      const length = Math.min(part, size - offset)
-      const root = await s.xml({
-        method: 'PUT', ...to, query: { partNumber: i + 1, uploadId: upload.id }, timeout: LONG_TIMEOUT, ...abort,
-        // The source must not change while its parts are copied.
-        headers: { 'x-amz-copy-source': copySource, 'x-amz-copy-source-range': `bytes=${offset}-${offset + length - 1}`, ...(etag && { 'x-amz-copy-source-if-match': etag }) },
-      })
-      const copied = unquote(textOf(root, 'ETag'))
-      return { number: i + 1, size: length, ...(copied && { etag: copied }) }
+    const root = await s.xml({
+      method: 'PUT', ...to, query: { partNumber: number, uploadId: upload.id }, timeout: LONG_TIMEOUT, signal: signal ? AbortSignal.any([signal, stop.signal]) : stop.signal,
+      // The source must not change while its parts are copied.
+      headers: { 'x-amz-copy-source': copySource, 'x-amz-copy-source-range': `bytes=${offset}-${offset + length - 1}`, ...(etag && { 'x-amz-copy-source-if-match': etag }) },
     })
-    await completeUpload(s, upload, parts, { ...abort })
+    const copied = unquote(textOf(root, 'ETag'))
+    return { number, size: length, ...(copied && { etag: copied }) }
+  }
+  try {
+    const parts = await mapLimit(Array.from({ length: Math.ceil(size / part) }, (_, i) => i * part), PARALLEL, (offset, i) => {
+      const task = copyPart(offset, i + 1)
+      running.add(task)
+      return task
+    })
+    await completeUpload(s, upload, parts, { ...(signal && { signal }) })
   } catch (e) {
-    await abortUpload(s, upload).catch(() => s.context.log.warn('Cannot remove the incomplete copy', { path: file.path }))
+    // A part that arrives after the upload was aborted would stay and cost money.
+    stop.abort()
+    await Promise.allSettled(running)
+    await discardUpload(s, upload)
     throw e
   }
 }
@@ -114,8 +127,11 @@ export async function rewrite(s: S3Session, item: PathRef, changes: CopyChanges,
   rejectPending(item)
   if (item.versionId !== undefined) throw new BackendError('unsupported', 'Previous versions cannot be changed', { path: item.path })
   const id = objectOf(item)
+  const current = await head(s, id, { ...options, ...(isFolder(item) && { allow: [404] }) })
+  // Folders that exist only as part of names have no properties; recursive changes go on with their contents.
+  if (!current.ok) return
   // S3 rejects a copy onto itself that changes nothing it knows of, so the metadata is always replaced.
-  const metadata = changes.metadata ?? metadataFrom(await head(s, id, options))
+  const metadata = changes.metadata ?? metadataFrom(current)
   await copyObject(s, id, id, { changes: { ...changes, metadata }, ...(options.signal && { signal: options.signal }) })
 }
 
@@ -127,6 +143,8 @@ async function transfer(s: S3Session, source: PathRef, target: PathRef, move: bo
   const { signal } = options
   if (!supported(source, target)) throw new BackendError('unsupported', 'Buckets cannot be copied or renamed', { path: source.path })
   const folder = isFolder(source)
+  // Files of the folder would replace others in it that are still to be copied.
+  if (folder && isDescendant(source.path, target.path)) throw new BackendError('conflict', 'A folder cannot replace a folder that contains it', { path: target.path })
   const from = objectOf(source)
   const place: PathRef = { path: target.path, type: folder ? 'directory' : 'file' }
   const to = objectOf(place)

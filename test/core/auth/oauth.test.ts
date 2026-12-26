@@ -13,7 +13,7 @@ import type { Provider, ProviderOptions } from './provider.ts'
 import { testCredentials, testLogger, testPreferences, testPrompts } from './support.ts'
 import type { TestCredentials } from './support.ts'
 
-const descriptor = { ...memoryDescriptor, id: 'cloud', name: 'Cloud' }
+const descriptor = { ...memoryDescriptor, id: 'cloud', name: 'Cloud', hostnameConfigurable: false }
 const host = testHost(descriptor)
 let provider: Provider
 afterEach(() => provider.close())
@@ -213,6 +213,26 @@ describe('client registration', () => {
     expect(prompts.asked.filter(q => q.kind === 'text')).toHaveLength(1)
     expect(preferences.get('cloud.oauth.clientsecret')).toBe('secret')
   })
+  it('keeps the clients of servers apart that the user can choose', async () => {
+    const { service, make, config, prompts, preferences, credentials } = await setup({ preferences: {}, provider: { clientSecret: 'for-a' } })
+    const open = { ...descriptor, hostnameConfigurable: true }
+    const answers = [{ value: 'my-client', save: true }, { value: 'for-a' }]
+    prompts.on.text = () => answers.shift() ?? null
+    await service.authorize(host, open, config)
+    expect(preferences.all()).toEqual({})
+    expect([...credentials.secrets.values()].join()).toContain('for-a')
+    const a = provider
+    try {
+      // Known after a restart, but only for this server.
+      await make().service.authorize({ ...host, uuid: 'again' }, open, config)
+      expect(prompts.asked.filter(q => q.kind === 'text')).toHaveLength(2)
+      provider = await startProvider()
+      const theirs = { ...config, ...provider.config() }
+      await expect(service.authorize({ ...host, uuid: 'b', hostname: 'b.test' }, open, theirs)).rejects.toMatchObject({ code: 'login-canceled' })
+      expect(prompts.asked.filter(q => q.kind === 'text')).toHaveLength(3)
+      expect(provider.requests).toEqual([])
+    } finally { a.close() }
+  })
   it('switches to Basic authentication when the provider insists', async () => {
     const { service, config } = await setup({ preferences: { 'cloud.oauth.clientid': 'my-client', 'cloud.oauth.clientsecret': 'a+b:c %' }, provider: { clientSecret: 'a+b:c %', basic: true } })
     const tokens = await service.authorize(host, descriptor, config)
@@ -262,6 +282,8 @@ describe('refresh', () => {
     const theirs = await make().service.refresh(host, descriptor, config, tokens)
     expect(await service.refresh(host, descriptor, config, tokens)).toEqual(theirs)
     expect(opened).toHaveLength(1)
+    // The used refresh token is not sent again: providers with reuse detection would revoke everything.
+    expect(provider.count('refresh_token')).toBe(1)
   })
   it('opens the browser again when access was revoked, but not when the network fails', async () => {
     const { service, config, tokens, opened } = await signedIn()

@@ -47,6 +47,28 @@ describe('SFTP client', () => {
     const client = await SftpClient.start(channel((_, id) => status(id, 4, string(message), string('en'))), 1000)
     await expect(client.remove(path)).rejects.toMatchObject({ code })
   })
+  it('survives incomplete packets', async () => {
+    const client = await SftpClient.start(channel(() => string(uint8(101))), 1000)
+    await expect(client.remove(path)).rejects.toMatchObject({ code: 'interoperability' })
+  })
+  it('takes an empty list of names for the end of the folder', async () => {
+    const client = await SftpClient.start(channel((_, id) => string(Buffer.concat([uint8(104), uint32(id), uint32(0)]))), 1000)
+    expect(await client.readdir(Buffer.from('handle'))).toBeUndefined()
+  })
+  it('rejects more data than it has asked for', async () => {
+    const client = await SftpClient.start(channel((_, id) => string(Buffer.concat([uint8(103), uint32(id), string('too much')]))), 1000)
+    await expect(client.read(Buffer.from('handle'), 0, 4)).rejects.toMatchObject({ code: 'interoperability' })
+    expect((await client.read(Buffer.from('handle'), 0, 8))?.toString()).toBe('too much')
+  })
+  it('addresses positions above 4 GiB', async () => {
+    const offsets: bigint[] = []
+    const stream: Duplex = channel((_, id) => status(id, 0))
+    const send = stream._write.bind(stream)
+    stream._write = (data: Buffer, encoding, done) => { if (data[4] === 6) offsets.push(data.readBigUInt64BE(4 + 5 + 4 + 6)); send(data, encoding, done) }
+    const client = await SftpClient.start(stream, 1000)
+    await client.write(Buffer.from('handle'), 5 * 2 ** 40 + 7, Buffer.from('x'))
+    expect(offsets).toEqual([5n * 2n ** 40n + 7n])
+  })
   it('closes a handle that arrives after the cancellation', async () => {
     const requests: number[] = []
     const stream = channel((type, id) => {

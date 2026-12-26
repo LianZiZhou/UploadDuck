@@ -186,6 +186,22 @@ describe('cancellation', () => {
     await expect(pool.use(async () => { throw new BackendError('retriable') }, { signal: AbortSignal.timeout(20) })).rejects.toMatchObject({ code: 'canceled' })
     expect(Date.now() - start).toBeLessThan(1000)
   })
+  it('waits when the server asks for more time than a timer can hold', async () => {
+    const { pool } = setup()
+    let calls = 0
+    await expect(pool.use(async () => { calls++; throw new BackendError('retriable', 'busy', { retryAfter: 2 ** 32 }) }, { signal: AbortSignal.timeout(80) })).rejects.toMatchObject({ code: 'canceled' })
+    expect(calls).toBe(1)
+  })
+  it('closes while a connection is being checked', async () => {
+    const { pool } = setup({ onPing: () => new Promise(() => undefined) })
+    await expect(pool.use(async () => { throw new BackendError('canceled') })).rejects.toMatchObject({ code: 'canceled' })
+    const waiting = pool.use(read).catch((e: BackendError) => e.code)
+    await sleep(10)
+    const start = Date.now()
+    await pool.close()
+    expect(await waiting).toBe('canceled')
+    expect(Date.now() - start).toBeLessThan(1000)
+  })
   it('ends everything on close', async () => {
     const { pool, live } = setup({ size: 1 })
     const running = pool.use(() => new Promise(() => undefined))

@@ -20,3 +20,4 @@ inVault('Unified Vault Format', async () => {
   opened.server.multipart = { minPartSize: 100_000, threshold: 100_000 }
   return opened
 })
+inVault('Unified Vault Format with shortened names by Cryptomator', () => openFixture('uvf-cryptolib'))

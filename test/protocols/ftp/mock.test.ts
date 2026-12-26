@@ -10,6 +10,7 @@ import type { Connector, Host, Session } from '../../../src/core/contracts/index
 import type { BackendError } from '../../../src/core/errors.ts'
 import { createConnector } from '../../../src/core/net/connector.ts'
 import type { Transfer } from '../../../src/protocols/ftp/connection.ts'
+import { ControlConnection } from '../../../src/protocols/ftp/control.ts'
 import { NameCodec } from '../../../src/protocols/ftp/names.ts'
 import type { Reply } from '../../../src/protocols/ftp/reply.ts'
 import { upload } from '../../../src/protocols/ftp/streams.ts'
@@ -382,6 +383,15 @@ describe('unsafe situations', () => {
     it('notices servers that ignore the position', async () => {
       expect((await resume('0123xx', 4, '4567', { ignoreRest: true })).error).toMatchObject({ code: 'conflict', status: 'resume:0' })
     })
+    it('does not ask a server again that replaces files instead of appending to them', async () => {
+      // `rclone serve ftp` confirms APPE although it keeps only the new part.
+      const { file: stored, handlers } = storage('0123')
+      const { session, server } = await start({ ...handlers, APPE: async (_, c) => { stored.content = await c.receive(); return '226 OK, received 4 bytes' } })
+      const append = () => session.features.write!(file('/a'), bufferStream('4567'), { append: true, offset: 4, size: 4 })
+      await expect(append()).rejects.toMatchObject({ code: 'conflict', status: 'resume:0' })
+      await expect(append()).rejects.toMatchObject({ code: 'unsupported' })
+      expect(server.commands.filter(c => c.startsWith('APPE'))).toHaveLength(1)
+    })
     it('reports servers that do not allow it as such', async () => {
       const { session } = await start({ SIZE: '213 4', APPE: '451 /a: Append/Restart not permitted, try again' })
       await expect(session.features.write!(file('/a'), bufferStream('4567'), { append: true, offset: 4, size: 4 })).rejects.toMatchObject({ code: 'unsupported' })
@@ -425,6 +435,11 @@ describe('unsafe situations', () => {
     expect(server.commands).not.toContain('RNFR /b')
   })
 
+  it('reports why a file cannot be renamed when nothing is in its way', async () => {
+    const { session } = await start({ RNFR: '350 Ready.', RNTO: '553 Permission denied.', 'LIST -a': (_, c) => c.send(`${line('.', 'd')}\r\n${line('a')}\r\n`) })
+    await expect(session.features.move!.run(file('/a'), file('/b'), { overwrite: true })).rejects.toMatchObject({ code: 'access-denied', status: 553 })
+  })
+
   it('does not leave the deletion of folders with ambiguous names to the server', async () => {
     // ProFTPD takes SITE commands apart at blanks: `a  b` would delete the folder `a b`.
     const listing: Record<string, string[]> = { '/a  b': [line('x'), line('sub', 'd'), line('link -> /srv', 'l')], '/a  b/sub': [line('y')] }
@@ -434,7 +449,7 @@ describe('unsafe situations', () => {
     })
     const deleted: string[] = []
     await session.features.delete!.run([folder('/a  b')], { onDeleted: i => deleted.push(i.path) })
-    expect(server.commands.filter(c => /^(SITE RMDIR|DELE|RMD)/.test(c))).toEqual(['DELE /a  b/x', 'DELE /a  b/link', 'DELE /a  b/sub/y', 'RMD /a  b/sub', 'RMD /a  b'])
+    expect(server.commands.filter(c => /^(SITE RMDIR|DELE|RMD)/.test(c))).toEqual(['DELE /a  b/x', 'DELE /a  b/sub/y', 'RMD /a  b/sub', 'DELE /a  b/link', 'RMD /a  b'])
     expect(deleted).toEqual(['/a  b'])
   })
   it('does not change the attributes of files with ambiguous names through SITE', async () => {
@@ -458,7 +473,7 @@ describe('unsafe situations', () => {
 
   it('shows hidden files of servers that leave them out of STAT', async () => {
     // vsftpd has no MLSD, and lists dot files only with the option `-a`.
-    const { session, server } = await start({ STAT: argument => ['213-Status follows:', ...argument.startsWith('-a ') ? [line('.', 'd'), line('..', 'd'), line('.htaccess')] : [], line('a.txt'), '213 End of status'] })
+    const { session, server } = await start({ FEAT: feat('SIZE'), STAT: argument => ['213-Status follows:', ...argument.startsWith('-a ') ? [line('.', 'd'), line('..', 'd'), line('.htaccess')] : [], line('a.txt'), '213 End of status'] })
     expect((await listAll(session, folder('/x'))).map(i => i.name)).toEqual(['.htaccess', 'a.txt'])
     expect(server.commands).toContain('STAT -a /x')
     expect(server.commands).not.toContain('PASV')
@@ -493,9 +508,13 @@ describe('unsafe situations', () => {
     const endless = await start({ LIST: (_, c) => c.send('x'.repeat(3_000_000)) })
     await expect(listAll(endless.session, folder('/'))).rejects.toMatchObject({ code: 'interoperability', message: expect.stringContaining('too long') })
   })
+  it('recognises missing files from the code 551', async () => {
+    const { session } = await start({ RETR: '551 File not available' })
+    await expect(session.features.read(file('/a'))).rejects.toMatchObject({ code: 'not-found' })
+  })
   it('ends an operation when the server says 421', async () => {
     const { session } = await start({ RETR: async (_, c) => { c.reply('150 Ok.'); (await c.data()).write('part'); return '421 Timeout.' } })
-    await expect(readAll(await session.features.read(file('/a')))).rejects.toMatchObject({ code: 'connection-lost' })
+    await expect(readAll(await session.features.read(file('/a')))).rejects.toMatchObject({ code: 'connection-lost', status: 421, message: 'Timeout.' })
     expect(session.connected).toBe(false)
   })
   it('forgets the bytes of a name once it is spelled in UTF-8', () => {
@@ -513,5 +532,59 @@ describe('unsafe situations', () => {
   it('creates a folder even when its permissions cannot be set', async () => {
     const { session } = await start({ MKD: '257 Created.', 'LIST -a': (_, c) => c.send(`${line('.', 'd')}\r\n${line('d', 'd')}\r\n`) })
     expect(await session.features.mkdir!(folder('/d'), { mode: 0o700 })).toMatchObject({ path: '/d', type: 'directory' })
+  })
+  it('has large files started again when the server cannot restart', async () => {
+    // Every segment of a download would transfer all the bytes before it.
+    const { session, server } = await start({ REST: '502 Not implemented.', RETR: (_, c) => c.send('0123456789') })
+    await expect(session.features.read(file('/a'), { offset: 5 * 1024 * 1024, length: 100 })).rejects.toMatchObject({ code: 'unsupported' })
+    expect(server.commands.some(c => c.startsWith('RETR'))).toBe(false)
+    expect((await readAll(await session.features.read(file('/a'), { offset: 8 }))).toString()).toBe('89')
+  })
+  it('does not report confirmed changes as failures in folders that cannot be listed', async () => {
+    const { session } = await start({ CWD: '550 Permission denied.', RNFR: '350 Ready.', RNTO: '250 Ok.', MKD: '257 Created.', SIZE: '550 Permission denied.' })
+    expect(await session.features.move!.run(file('/in/a.part'), file('/in/a'), { overwrite: true })).toMatchObject({ path: '/in/a', type: 'file' })
+    expect(await session.features.mkdir!(folder('/in/d'))).toMatchObject({ path: '/in/d', type: 'directory' })
+  })
+  it('says where the old file is when it cannot be put back', async () => {
+    let renames = 0
+    const { session } = await start({ RNFR: '350 Ready.', RNTO: () => ++renames === 2 ? '250 Ok.' : '550 Access is denied.', 'LIST -a': (_, c) => c.send(['a', 'b'].map(n => `${line(n)}\r\n`).join('')) })
+    await expect(session.features.move!.run(file('/a'), file('/b'), { overwrite: true })).rejects.toMatchObject({ code: 'access-denied', message: expect.stringMatching(/previous file is now called b\.\w+~/) })
+  })
+  it('does not have folder names expanded as patterns by STAT', async () => {
+    const { session, server } = await start({ FEAT: feat('SIZE'), STAT: ['213-Status:', line('.', 'd'), line('foreign.txt'), '213 End'], 'LIST -a': (_, c) => c.send(`${line('own.txt')}\r\n`) })
+    for (const name of ['/a[1]', '/a*', '/a?', '/{a,b}']) expect((await listAll(session, folder(name))).map(i => i.name)).toEqual(['own.txt'])
+    expect(server.commands.some(c => c.startsWith('STAT'))).toBe(false)
+  })
+  it('checks the bytes of a command and not only its characters', async () => {
+    // U+0A0D consists of a line feed and a carriage return in UTF-16.
+    const control = new ControlConnection(new Duplex({ read() { /* silent */ }, write: (_c, _e, done) => done() }), { codec: new NameCodec('UTF-8', new Map()), transcript: () => undefined, timeout: 1000, onClosed: () => undefined })
+    expect(() => control.send('DELE', { text: '\u0a0d', bytes: Buffer.from('\u0a0d', 'utf16le') })).toThrow(expect.objectContaining({ code: 'invalid-argument' }))
+    control.destroy()
+  })
+  it('refuses names that have no encoding', () => {
+    // Two such names would become the same one.
+    expect(() => new NameCodec('UTF-8', new Map()).encode('a\ud800')).toThrow(expect.objectContaining({ code: 'invalid-filename' }))
+  })
+  it('hides a password that the server repeats', async () => {
+    const server = await mockServer({ PASS: argument => `530 Cannot understand PASS ${argument}` })
+    cleanups.push(() => server.close())
+    const { session, context } = createSession('ftp', { port: server.port })
+    await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+    expect(JSON.stringify([context.lines, context.prompts])).not.toContain('quack')
+    expect(context.prompts[0]!.reason).toBe('Cannot understand PASS ********')
+  })
+  it('uses only the listing commands that are enabled', async () => {
+    const used = async (options: Record<string, string>) => {
+      const { session, server } = await start({ FEAT: feat('MLST type*;') }, { context: { options } })
+      await listAll(session, folder('/')).catch(() => undefined)
+      return server.commands.filter(c => /^(MLSD|STAT|LIST)/.test(c))
+    }
+    expect(await used({})).toEqual(['MLSD', 'STAT -a /', 'STAT /', 'LIST -a', 'LIST'])
+    expect(await used({ 'ftp.command.mlsd': 'false', 'ftp.command.stat': 'false', 'ftp.command.lista': 'false' })).toEqual(['LIST'])
+  })
+  it('withdraws the permissions when the server does not know SITE CHMOD', async () => {
+    const { session } = await start({ SITE: `500 'SITE CHMOD' not understood.` })
+    await expect(session.features.permissions!.set(file('/a'), 0o644)).rejects.toMatchObject({ code: 'unsupported' })
+    expect(session.features.permissions).toBeUndefined()
   })
 })

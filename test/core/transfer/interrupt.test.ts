@@ -121,7 +121,7 @@ describe('interruptions', () => {
       let seed = 7
       const random = () => (seed = seed * 48271 % 2147483647) / 2147483647
       for (let round = 0; round < 15; round++) {
-        const h = harness({ ...s.options, preferences: { ...s.options?.preferences, 'connection.retry': '20' }, ...(s.options?.servers && { servers: { a: new MemoryServer(), b: new MemoryServer() } }) })
+        const h = harness({ ...s.options, preferences: { ...s.options?.preferences, 'connection.retry': '200', 'connection.retry.max': '0.01' }, ...(s.options?.servers && { servers: { a: new MemoryServer(), b: new MemoryServer() } }) })
         s.prepare(h)
         watch(h, () => { if (random() < 0.25) throw new BackendError(random() < 0.5 ? 'connection-lost' : 'retriable') })
         const t = await h.run(s.request(h))

@@ -78,9 +78,11 @@ describe.skipIf(!python)('uduck in a terminal', () => {
     const content = Buffer.alloc(8 * 1024 * 1024, 'x')
     writeFileSync(join(server.root, 'big.bin'), content)
     const args = ['--download', url('/big.bin'), './']
-    const { code, output, missing } = await converse(home, [...args, '--throttle', '1500000'], [['[2-9]\\d% +\\d\\.\\d MB of 8\\.0 MB  [^\\r\\n]*big\\.bin', '\x03']], { env })
+    // After Ctrl+C, cmd.exe asks whether to end the start script as well, and has an exit code of its own.
+    const script = process.platform === 'win32' && process.versions.electron !== undefined
+    const { code, output, missing } = await converse(home, [...args, '--throttle', '1500000'], [['[2-9]\\d% +\\d\\.\\d MB of 8\\.0 MB  [^\\r\\n]*big\\.bin', '\x03'], ...(script ? [['\\(\\w/N\\)', 'y\r'] as [string, string]] : [])], { env })
     expect(missing).toBeNull()
-    expect(code).toBe(130)
+    if (!script) expect(code).toBe(130)
     expect(output).not.toContain('Downloaded')
     expect(existsSync(home.file('big.bin'))).toBe(false)
     const part = home.file('big.bin.duckpart'), data = readFileSync(part)
@@ -104,8 +106,8 @@ describe.skipIf(!python)('uduck in a terminal', () => {
     await trust()
     writeFileSync(join(server.root, 'edit.txt'), 'before')
     // An editor that saves and ends.
-    const editor = home.file('editor.cjs', "const fs = require('fs'); const f = process.argv.at(-1); setTimeout(() => fs.writeFileSync(f, fs.readFileSync(f, 'utf8') + ' after'), 200)")
-    const command = `"${process.execPath}" "${editor}"`
+    const editor = home.file('editor.py', "import sys, time\ntime.sleep(0.2)\nopen(sys.argv[1], 'a').write(' after')\n")
+    const command = `"${python}" "${editor}"`
     const result = await home.run(['--edit', url('/edit.txt')], { env: { ...env, EDITOR: command } })
     expect(result.stderr).toContain('Uploaded edit.txt')
     expect(result.code).toBe(0)

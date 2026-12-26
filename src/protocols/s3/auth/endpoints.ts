@@ -1,4 +1,5 @@
 import type { OptionReader } from '../../../core/contracts/context.ts'
+import { BackendError } from '../../../core/errors.ts'
 
 export type AwsService = 'sts' | 'kms' | 'sso' | 'sso-oidc' | 'signin' | 'cloudfront'
 
@@ -17,7 +18,12 @@ export interface Endpoint { url: string; /** Region to sign for. */ region: stri
 export function endpointOf(service: AwsService, region: string | undefined, options: OptionReader): Endpoint {
   const partition = PARTITIONS.find(p => p.match.test(region ?? '')) ?? COMMERCIAL
   const custom = options.getString(`s3.${service}.endpoint`, '').trim().replace(/\/+$/, '')
-  if (custom) return { url: custom, region: regionOfHost(custom) ?? (/^https?:\/\/[a-z]+\.amazonaws\.com$/.test(custom) ? 'us-east-1' : region ?? partition.global) }
+  // CloudFront is a global service, whatever region the bucket is in.
+  const global = service === 'cloudfront' ? partition.global.startsWith('us-gov') ? 'us-east-1' : partition.global : undefined
+  if (custom) return { url: custom, region: regionOfHost(custom) ?? global ?? (/^https?:\/\/[a-z]+\.amazonaws\.com$/.test(custom) ? 'us-east-1' : region || partition.global) }
+  region ||= undefined
+  // It becomes part of the host name and may come from a bookmark of somebody else.
+  if (region && !/^[a-z0-9-]+$/.test(region)) throw new BackendError('invalid-argument', `${region} is not the name of an AWS region.`)
   switch (service) {
     case 'cloudfront':
       if (partition === COMMERCIAL || partition.global.startsWith('us-gov')) return { url: 'https://cloudfront.amazonaws.com', region: 'us-east-1' }

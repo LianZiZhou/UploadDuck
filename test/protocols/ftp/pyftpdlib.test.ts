@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Host, Session } from '../../../src/core/contracts/index.ts'
+import { BackendError } from '../../../src/core/errors.ts'
 import { createConnector } from '../../../src/core/net/connector.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
@@ -134,6 +135,47 @@ describe.skipIf(!hasPython)('pyftpdlib', () => {
       const { session } = await open('ftps', { port }, { connector: createConnector({ trust }) })
       expect(await names(session)).toEqual([])
     })
+    it('keeps resuming the TLS session after an unrelated failure', async () => {
+      const { port, root } = await serve({ tls: 'explicit', requireReuse: true })
+      await writeFile(join(root, 'a.txt'), 'a')
+      const real = createConnector({ trust: { verify: async () => true }, timeout: 10_000 })
+      let failures = 0
+      const { session } = await open('ftps', { port }, { connector: { ...real, upgrade: async (socket, host, options) => {
+        const secured = await real.upgrade(socket, host, options)
+        if (!options.session || failures++) return secured
+        // pyftpdlib never replies when the TLS stream breaks, so it may finish first.
+        await new Promise(done => setTimeout(done, 300))
+        throw new BackendError('connection-lost')
+      } } })
+      const read = async () => (await readAll(await session.features.read(file('/a.txt')))).toString()
+      await read().catch(() => undefined)
+      expect(await read()).toBe('a')
+    })
+    it('tells whether the connection is encrypted', async () => {
+      const { port } = await serve({ tls: 'explicit' })
+      expect((await open('ftp', { port })).session.encrypted).toBe(true)
+      expect((await open('ftp', { port }, { confirm: false })).session.encrypted).toBe(false)
+      expect((await open('ftps', { port })).session.encrypted).toBe(true)
+      expect((await open('ftps', { port }, { options: { 'ftp.tls.datachannel': 'C' } })).session.encrypted).toBe(false)
+    })
+    it('requests unprotected data connections explicitly', async () => {
+      const { port, root } = await serve({ tls: 'implicit' })
+      await writeFile(join(root, 'a.txt'), 'a')
+      const { session, context } = await open('ftps', { port }, { options: { 'ftp.tls.implicit': 'true', 'ftp.tls.datachannel': 'C' } })
+      expect(requests(context)).toContain('PROT C')
+      expect((await readAll(await session.features.read(file('/a.txt')))).toString()).toBe('a')
+    })
+    it.each([undefined, '1.2'] as const)('asks for a client certificate when the server wants one (%s)', async tlsMax => {
+      await mkdir('.tmp/ftp', { recursive: true })
+      const clientCertificate = resolve(`.tmp/ftp/wanted-${tlsMax ?? '1.3'}.p12`)
+      const { port } = await serve({ tls: 'explicit', clientCertificate, ...(tlsMax && { tlsMax }) })
+      const { session, context } = await open('ftps', { port }, { answers: [{ clientCertificate, clientCertificatePassphrase: 'quack' }] })
+      expect(context.prompts.map(p => p.fields)).toEqual([{ certificate: true, save: true }])
+      expect(context.saved).toEqual([{ ...duck, clientCertificate, clientCertificatePassphrase: 'quack' }])
+      expect(await names(session)).toEqual([])
+      const refused = createSession('ftps', { port })
+      await expect(refused.session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+    })
     it('authenticates with a client certificate', async () => {
       await mkdir('.tmp/ftp', { recursive: true })
       const clientCertificate = resolve('.tmp/ftp/client.p12')
@@ -228,6 +270,20 @@ describe.skipIf(!hasPython)('pyftpdlib', () => {
       expect(await names(session)).toEqual(['x.bin'])
       expect(session.connected).toBe(true)
     })
+    it('resets the data connection of a broken upload over TLS', async () => {
+      // vsftpd and others accept a TLS stream without its end as complete.
+      const { port } = await serve({ tls: 'explicit' })
+      const real = createConnector({ trust: { verify: async () => true }, timeout: 10_000 })
+      let resets = 0
+      const { session } = await open('ftps', { port }, { connector: { ...real, connect: async o => {
+        const socket = await real.connect(o) as net.Socket
+        const reset = socket.resetAndDestroy.bind(socket)
+        return Object.assign(socket, { resetAndDestroy() { resets++; return reset() } })
+      } } })
+      const broken = Readable.from((async function* () { yield Buffer.alloc(100_000); await new Promise(done => setTimeout(done, 50)); throw new Error('unreadable') })(), { objectMode: false })
+      await expect(session.features.write!(file('/x'), broken, {})).rejects.toMatchObject({ code: 'local-io' })
+      expect(resets).toBe(1)
+    }, 10_000)
     it('reports a failing source and a wrong size', async () => {
       const { port } = await serve()
       const { session } = await open('ftp', { port })

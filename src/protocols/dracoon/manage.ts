@@ -1,14 +1,14 @@
 import type { DeleteFeature, EncryptionFeature, MetadataFeature, OpOptions, PathRef, Quota, RemoteItem, TimestampFeature, VersioningFeature } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HttpClient } from '../../core/net/http.ts'
 import { mapLimit } from '../../core/util/async.ts'
 import { basename, dirname, isRoot, normalizePath } from '../../core/util/paths.ts'
-import { pages, parseDate } from './api.ts'
+import { pages, parseDate, sendOnce } from './api.ts'
 import type { ApiNode, DeletedNode, DeletedNodeSummary, NodeType } from './api.ts'
 import { CLASSIFICATION, EXPIRES, fromMetadata, NOTES, timestampsOf, toMetadata } from './attributes.ts'
 import type { KeyRing } from './keys.ts'
-import { isMissing } from './nodes.ts'
-import type { NodeTree } from './nodes.ts'
+import { isMissing, notFound } from './nodes.ts'
+import type { NodeInfo, NodeTree } from './nodes.ts'
 
 const TRIPLE_CRYPT = 'triple-crypt'
 /** Nodes per request when deleting. */
@@ -37,7 +37,7 @@ export class NodeManager {
       const top = parent.type === 'root'
       const room = top || (parent.type === 'room' && directory.type === 'volume')
       return this.#http.json<ApiNode>({
-        method: 'POST', url: room ? '/nodes/rooms' : '/nodes/folders', ...(signal && { signal }),
+        method: 'POST', url: room ? '/nodes/rooms' : '/nodes/folders', retries: 0, ...(signal && { signal }),
         // A room needs an administrator unless it inherits the permissions of its parent.
         json: { name, ...(!top && { parentId: parent.id }), ...(room && (top ? { adminIds: [this.#userId] } : { inheritPermissions: true })) },
       })
@@ -63,37 +63,47 @@ export class NodeManager {
     const { signal, overwrite } = options
     const node = await this.#tree.node(source, signal)
     const parent = await this.#tree.resolve({ path: dirname(target.path), type: 'directory' }, signal)
-    if (parent.id !== (node.parentId ?? 0)) return this.#relocate('move_to', source, node, target, options)
+    if (parent.id !== (node.parentId ?? 0)) return this.#relocate('move_to', source, node, parent, target, options)
+    let replaced: ApiNode | undefined
     if (overwrite && node.type === 'file') {
-      // Renaming has no strategy for conflicts. The replaced file remains in the recycle bin.
       const existing = await this.#tree.node({ path: target.path, type: 'file' }, signal).catch(e => { if (isMissing(e)) return undefined; throw e })
-      if (existing?.type === 'file' && existing.id !== node.id) await this.#http.send({ method: 'DELETE', url: `/nodes/${existing.id}`, ...(signal && { signal }) })
+      if (existing?.type === 'file' && existing.id !== node.id) replaced = existing
     }
-    const renamed = await this.#update(node, { name: basename(target.path) }, signal)
+    if (replaced) {
+      if (node.permissions?.change === false) throw new BackendError('access-denied', 'You are not allowed to rename this file', { path: source.path })
+      // Renaming has no strategy for conflicts. The replaced file remains in the recycle bin.
+      await this.#remove(replaced.id, signal)
+    }
+    const renamed = await this.#update(node, { name: basename(target.path) }, signal).catch(async e => {
+      // Independent of `signal`, which may be the reason for getting here. Fails when the file has been renamed nevertheless.
+      if (replaced) await this.#restore(replaced.id, 'fail', AbortSignal.timeout(10_000)).catch(r => this.#http.context.log.warn('Cannot restore the replaced file', { reason: toBackendError(r).message }))
+      throw e
+    })
     this.#tree.forget(source.path)
     this.#tree.forget(target.path)
     return this.#tree.item(renamed, dirname(target.path))
   }
 
   async copy(source: PathRef, target: PathRef, options: Relocation = {}): Promise<RemoteItem> {
-    return this.#relocate('copy_to', source, await this.#tree.node(source, options.signal), target, options)
+    const { signal } = options
+    return this.#relocate('copy_to', source, await this.#tree.node(source, signal), await this.#tree.resolve({ path: dirname(target.path), type: 'directory' }, signal), target, options)
   }
 
-  async #relocate(action: 'move_to' | 'copy_to', source: PathRef, node: ApiNode, target: PathRef, { signal, overwrite }: Relocation): Promise<RemoteItem> {
-    const encrypted = await this.#tree.with({ path: dirname(target.path), type: 'directory' }, signal, async parent => {
-      await this.#http.send({
-        method: 'POST', url: `/nodes/${parent.id}/${action}`, ...(signal && { signal }),
-        json: {
-          items: [{ id: node.id, name: basename(target.path), ...timestampsOf(node) }],
-          resolutionStrategy: overwrite ? 'overwrite' : 'fail', ...(overwrite && { keepShareLinks: true }),
-        },
-      })
-      return parent.encrypted
-    })
+  async #relocate(action: 'move_to' | 'copy_to', source: PathRef, node: ApiNode, parent: NodeInfo, target: PathRef, { signal, overwrite }: Relocation): Promise<RemoteItem> {
+    const name = basename(target.path)
+    // A copy cannot be told from a file that was there before.
+    const done = async () => { if (action === 'copy_to') return false; const now = await this.#tree.get(node.id, signal); return now.parentId === parent.id && now.name === name }
+    await sendOnce(this.#http, {
+      method: 'POST', url: `/nodes/${parent.id}/${action}`, ...(signal && { signal }),
+      json: {
+        items: [{ id: node.id, name, ...timestampsOf(node) }],
+        resolutionStrategy: overwrite ? 'overwrite' : 'fail', ...(overwrite && { keepShareLinks: true }),
+      },
+    }, done)
     if (action === 'move_to') this.#tree.forget(source.path)
     this.#tree.forget(target.path)
     // The users of the target room may be others than those of the source.
-    if (encrypted) this.#keys.distributeInBackground((await this.#tree.roomOf(dirname(target.path), signal)).id, true)
+    if (parent.encrypted) this.#keys.distributeInBackground((await this.#tree.roomOf(dirname(target.path), signal)).id, true)
     return this.#tree.stat({ path: target.path, type: target.type }, signal)
   }
 
@@ -103,7 +113,12 @@ export class NodeManager {
   readonly delete: DeleteFeature = {
     recursive: true,
     run: (items, options) => this.#delete(items, options),
-    trash: (items, options) => this.#delete(items.filter(i => i.versionId === undefined), options),
+    trash: (items, options) => this.#delete(items, options),
+  }
+
+  async #remove(id: number, signal?: AbortSignal): Promise<void> {
+    const gone = () => this.#tree.get(id, signal).then(() => false, e => { if (isMissing(e)) return true; throw e })
+    await sendOnce(this.#http, { method: 'DELETE', url: `/nodes/${id}`, ...(signal && { signal }) }, gone)
   }
 
   async #delete(items: PathRef[], { signal, onDeleted }: Parameters<DeleteFeature['run']>[1] = {}): Promise<void> {
@@ -115,13 +130,15 @@ export class NodeManager {
       for (const version of batch) onDeleted?.(version)
     }
     const done = (item: PathRef) => { this.#tree.forget(item.path); onDeleted?.(item) }
-    const single = (item: PathRef) => this.#tree.with(item, signal, node => this.#http.send({ method: 'DELETE', url: `/nodes/${node.id}`, ...(signal && { signal }) }))
+    // Something else may have taken the place of an item. A folder must not be deleted instead of a file.
+    const idOf = (item: PathRef, node: NodeInfo) => { if ((node.type === 'file') !== (item.type === 'file')) throw notFound(item.path); return node.id }
+    const single = (item: PathRef) => this.#tree.with(item, signal, async node => this.#remove(idOf(item, node), signal))
     // One request can only delete nodes of the same folder.
     for (const siblings of Map.groupBy(items.filter(i => i.versionId === undefined), i => dirname(i.path)).values()) {
       for (let i = 0; i < siblings.length; i += BATCH) {
         const batch = siblings.slice(i, i + BATCH)
         if (batch.length === 1) { await single(batch[0]!); done(batch[0]!); continue }
-        const nodeIds = await mapLimit(batch, 4, async item => item.fileId !== undefined ? Number(item.fileId) : (await this.#tree.resolve(item, signal)).id)
+        const nodeIds = await mapLimit(batch, 4, async item => item.fileId !== undefined ? Number(item.fileId) : idOf(item, await this.#tree.resolve(item, signal)))
         try {
           await this.#http.send({ method: 'DELETE', url: '/nodes', json: { nodeIds }, ...(signal && { signal }) })
           batch.forEach(done)
@@ -188,12 +205,17 @@ export class NodeManager {
     },
     revert: async (version, { signal } = {}) => {
       if (version.versionId === undefined) throw new BackendError('invalid-argument', 'This is the current version already', { path: version.path })
-      await this.#http.send({
-        method: 'POST', url: '/nodes/deleted_nodes/actions/restore', ...(signal && { signal }),
-        json: { deletedNodeIds: [Number(version.versionId)], resolutionStrategy: 'overwrite', keepShareLinks: true },
-      })
+      await this.#restore(Number(version.versionId), 'overwrite', signal)
       this.#tree.forget(version.path)
     },
+  }
+
+  async #restore(id: number, resolutionStrategy: 'overwrite' | 'fail', signal?: AbortSignal): Promise<void> {
+    const restored = () => this.#tree.stat({ path: '', type: 'file', versionId: String(id) }, signal).then(() => false, e => { if (isMissing(e)) return true; throw e })
+    await sendOnce(this.#http, {
+      method: 'POST', url: '/nodes/deleted_nodes/actions/restore', ...(signal && { signal }),
+      json: { deletedNodeIds: [id], resolutionStrategy, ...(resolutionStrategy === 'overwrite' && { keepShareLinks: true }) },
+    }, restored)
   }
 
   /** Newest first. */

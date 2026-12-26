@@ -1,7 +1,6 @@
 import type { PathRef } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
-import { isFolder } from '../../core/util/paths.ts'
-import { dataObject } from './catalog.ts'
+import { dataObject, isCollection } from './catalog.ts'
 import type { IrodsConnection } from './connection.ts'
 import { pack } from './packing.ts'
 import { queryAll } from './query.ts'
@@ -12,7 +11,7 @@ interface Options { signal?: AbortSignal | undefined }
 
 async function triples(connection: IrodsConnection, item: PathRef, options: Options): Promise<Avu[]> {
   const { path } = item
-  const rows = isFolder(item)
+  const rows = isCollection(item)
     ? (await queryAll(connection, { select: ['META_COLL_ID', 'META_COLL_NAME', 'META_COLL_VALUE', 'META_COLL_UNITS'], where: { COLL_NAME: path }, path }, options))
       .map(r => ({ id: r.META_COLL_ID, attribute: r.META_COLL_NAME, value: r.META_COLL_VALUE, unit: r.META_COLL_UNITS }))
     : (await queryAll(connection, { select: ['META_DATA_ID', 'META_DATA_NAME', 'META_DATA_VALUE', 'META_DATA_UNITS'], where: dataObject(path), path }, options))
@@ -62,7 +61,7 @@ function parseLabel(name: string, all: Record<string, string>): Omit<Avu, 'value
 async function modify(connection: IrodsConnection, item: PathRef, operation: 'add' | 'rm', { attribute, value, unit }: Avu, { signal }: Options): Promise<void> {
   const { path } = item
   await connection.call('MOD_AVU_METADATA', pack('ModAVUMetadataInp_PI', [
-    ['arg0', operation], ['arg1', isFolder(item) ? '-C' : '-d'], ['arg2', path], ['arg3', attribute], ['arg4', value], ['arg5', unit],
+    ['arg0', operation], ['arg1', isCollection(item) ? '-C' : '-d'], ['arg2', path], ['arg3', attribute], ['arg4', value], ['arg5', unit],
     ['arg6', ''], ['arg7', ''], ['arg8', ''], ['arg9', ''], ['KeyValPair_PI', [['ssLen', 0]]],
   ]), { signal, path })
 }

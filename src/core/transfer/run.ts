@@ -47,6 +47,8 @@ export interface Run {
   /** The server schedules files by their final path, which rules out temporary names. */
   bulk: boolean
   message(text: string): void
+  /** Remembers why files are missing in the result although nobody was asked. */
+  report(error: BackendError): void
   /** Asks how to go on after a failure. */
   ask(file: string, error: BackendError): Promise<'continue' | 'retry' | 'cancel'>
   readonly questions: Mutex

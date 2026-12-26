@@ -38,6 +38,59 @@ describe('vaults written by Cryptomator (cryptofs)', () => {
   })
 })
 
+describe('Unified Vault Format as written by Cryptomator (cryptolib 3)', () => {
+  const LONG = 'long-' + '0123456789'.repeat(18)
+  const paths = (server: { nodes: Map<string, unknown> }) => [...server.nodes.keys()].sort()
+  it('has the same names, types, sizes and contents, also after a key rotation', async () => {
+    const { session, nodes } = await openFixture('uvf-cryptolib')
+    expect(nodes.length).toBe(16)
+    expect(byPath(await dump(session, '/vault'))).toEqual(byPath(nodes))
+  })
+  it('leaves nothing behind when entries with shortened names are renamed or deleted', async () => {
+    const { session, server } = await openFixture('uvf-cryptolib')
+    const f = session.features, before = paths(server)
+    for (const [name, type] of [[LONG + '.txt', 'file'], [LONG + '-dir', 'directory'], [LONG + '-link', 'symlink']] as const) {
+      const at = (n: string) => ({ path: '/vault/' + n, type })
+      await f.move!.run(at(name), at('short ' + type))
+      await f.move!.run(at('short ' + type), at(name + '2'))
+      await f.move!.run(at(name + '2'), at(name))
+    }
+    expect(paths(server)).toEqual(before)
+    expect((await get(session, `/vault/${LONG}-dir/inside.txt`)).toString()).toBe('inside')
+    await f.delete!.run([file(`/vault/${LONG}.txt`), { path: `/vault/${LONG}-link`, type: 'symlink' }, { path: `/vault/${LONG}-dir`, type: 'directory' }])
+    expect(paths(server).filter(p => /\.(shortened|original)\.uvf/.test(p))).toEqual([])
+  })
+  it('reports copies that a synchronisation has made of shortened entries', async () => {
+    const { session, server } = await openFixture('uvf-cryptolib')
+    const [path, node] = [...server.nodes].find(([p, n]) => p.endsWith('.shortened.uvf') && n.type === 'file')!
+    server.nodes.set(path.replace('.shortened.uvf', '.shortened (1).uvf'), node)
+    const unreadable: string[] = []
+    for await (const _ of session.features.list({ path: '/vault', type: 'directory' }, { onUnreadable: e => unreadable.push(e.path) })) { /* only the others count */ }
+    expect(unreadable).toEqual([path.replace('.shortened.uvf', '.shortened (1).uvf')])
+  })
+  it('is not opened with a wrong passphrase, nor with parameters that would take for ever', async () => {
+    const { service, raw, server } = await openFixture('uvf-cryptolib')
+    const unlock = (passphrase: string) => service.unlock(raw, { path: '/vault', type: 'directory' }, passphrase)
+    await expect(unlock('wrong')).rejects.toMatchObject({ code: 'vault-failure', status: 'passphrase' })
+    const node = server.nodes.get('/vault/vault.uvf')!
+    for (const [name, value] of [['memoryKiB', 2 ** 31], ['iterations', 2 ** 20], ['parallelism', 2 ** 20], ['memoryKiB', 8]] as const) {
+      const before = node.data, metadata = JSON.parse(before.toString()) as { recipients: { header: Record<string, unknown> }[] }
+      metadata.recipients[0]!.header['org.cryptomator.password.argon2.' + name] = value
+      node.data = Buffer.from(JSON.stringify(metadata))
+      const error = await unlock('correct horse').then(() => undefined, (e: { code: string; status?: string }) => e)
+      expect(error).toMatchObject({ code: 'vault-failure' })
+      expect(error!.status).toBeUndefined()
+      node.data = before
+    }
+  })
+  it('stops with the signal while the key is derived', async () => {
+    const { service, raw } = await openFixture('uvf-cryptolib')
+    const abort = new AbortController()
+    setTimeout(() => abort.abort(), 50)
+    await expect(service.unlock(raw, { path: '/vault', type: 'directory' }, 'correct horse', abort.signal)).rejects.toMatchObject({ code: 'canceled' })
+  })
+})
+
 interface Vectors {
   vaultMetadata: { password: string }
   kdf: { kdfSalt: string; seeds: Record<string, string>[] }

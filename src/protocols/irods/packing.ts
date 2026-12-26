@@ -14,7 +14,11 @@ const ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;'
  * Apostrophes stay as they are. Servers before 4.2.9 read `&apos;` as a backtick, and all versions accept a bare
  * apostrophe.
  */
-function escape(value: string): string { return value.replace(/[&<>"]/g, c => ESCAPES[c]!) }
+function escape(value: string): string {
+  // The server would only see what is in front of it, for a path that is another item.
+  if (value.includes('\0')) throw new BackendError('invalid-filename', 'Names must not contain the character NUL')
+  return value.replace(/[&<>"]/g, c => ESCAPES[c]!)
+}
 
 function unescape(value: string, legacyQuotes: boolean): string {
   return value.replace(/&(amp|lt|gt|quot|apos);/g, (_, name: string) => {

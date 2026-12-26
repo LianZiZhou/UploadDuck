@@ -39,7 +39,7 @@ export interface LoginCallback {
   prompt(host: Host, descriptor: ProtocolDescriptor, prompt: LoginPrompt): Promise<Credentials>
   /** Persist credentials after a successful login (respects `credentials.save`). */
   succeeded(host: Host, descriptor: ProtocolDescriptor, credentials: Credentials): Promise<void>
-  /** Drop stored credentials that were rejected. */
+  /** Stop offering stored credentials that were rejected; they are deleted once others work. */
   rejected?(host: Host, descriptor: ProtocolDescriptor): Promise<void>
   /** Generic yes/no question, e.g. an insecure plain FTP login. Resolves false when declined. */
   confirm(title: string, message: string, options?: { ok?: string; cancel?: string; suppressKey?: string }): Promise<boolean>

@@ -3,10 +3,12 @@ import type {
   Checksum, ChecksumAlgorithm, DeleteFeature, ItemAttributes, ListOptions, MultipartFeature, OpOptions, PathRef, Quota, ReadOptions, RemoteItem, SessionFeatures, UrlEntry, WriteOptions, WriteResult,
 } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
+import type { BackendErrorCode } from '../../core/errors.ts'
 import type { HeaderMap, HttpResponse } from '../../core/net/http.ts'
 import { dirname, encodePath, isFolder, joinPath, makeItem, normalizePath } from '../../core/util/paths.ts'
+import { abortable } from '../../core/util/streams.ts'
 import { headerValues, parseChallenges } from '../../core/net/challenge.ts'
-import { dav as davName, property, propertyNumber, propertyText } from '../webdav/multistatus.ts'
+import { collect, dav as davName, property, propertyNumber, propertyText } from '../webdav/multistatus.ts'
 import type { DavResource, PropertyName } from '../webdav/multistatus.ts'
 import { metadataFeature } from '../webdav/properties.ts'
 import { WebDavSession } from '../webdav/session.ts'
@@ -18,7 +20,7 @@ import type { DavCollections, Flavor, ServerStatus } from './endpoint.ts'
 import { indexedProperties } from './metadata.ts'
 import { detectFlavor, Ocs } from './ocs.ts'
 import type { Capabilities, CapabilitiesDocument, OcsUser } from './ocs.ts'
-import { BearerAuth, resolveOAuth } from './oidc.ts'
+import { accountOf, BearerAuth, resolveOAuth } from './oidc.ts'
 import { accessOf, fileIdOf, NC, OC, parseChecksums, unixTime } from './properties.ts'
 import { shareFeature } from './share.ts'
 import { loadSpaces, locate, PERSONAL, PROJECTS, SHARES } from './spaces.ts'
@@ -43,10 +45,12 @@ interface Place {
   space?: Space
 }
 
+/** Failures that tell that the server does not offer something. */
+const NOT_OFFERED: BackendErrorCode[] = ['not-found', 'access-denied', 'unsupported', 'invalid-argument', 'interoperability']
 /** Resolves with undefined when the server does not offer something. */
 async function optional<T>(promise: Promise<T>): Promise<T | undefined> {
   try { return await promise } catch (e) {
-    if (['not-found', 'access-denied', 'unsupported', 'invalid-argument', 'interoperability'].includes(toBackendError(e).code)) return undefined
+    if (NOT_OFFERED.includes(toBackendError(e).code)) return undefined
     throw e
   }
 }
@@ -77,6 +81,8 @@ export class NextcloudSession extends WebDavSession {
     const options = signal && { signal }
     const tokens = await context.oauth.authorize(host, descriptor, config, options)
     await this.start({ oauth: tokens }, new BearerAuth(tokens, t => context.oauth.refresh(host, descriptor, config, t)), signal)
+    const username = accountOf(tokens)
+    await context.login.succeeded(host, descriptor, { ...(username && { username }), oauth: tokens })
   }
 
   protected override async probe(signal?: AbortSignal): Promise<void> {
@@ -144,16 +150,25 @@ export class NextcloudSession extends WebDavSession {
     return !this.#spaces ? '/' : personal ? `/${PERSONAL}` : shares ? `/${SHARES}` : `/${PROJECTS}/${projects![0]!.name}`
   }
 
+  /** Path below the user's files when `path` spells out their address. Users have files called `remote.php`, too, e.g. in the backup of a server. */
+  #fromAddress(path: string): string | undefined {
+    const address = parseDavAddress(path)
+    if (!address || address.base !== this.#installation?.base) return undefined
+    // Without the last part it is only an address when the bookmark says so.
+    const complete = address.rest !== '/' || /\/remote\.php\/(?:webdav|dav\/files\/[^/]+)$/.test(path)
+    return complete || normalizePath(this.host.defaultPath ?? this.descriptor.defaultPath ?? '/') === path ? address.rest : undefined
+  }
+
   /** Location below the virtual root; undefined when the server has no storage spaces. */
   #locate(path: string): Location | undefined {
     if (!this.#spaces) return undefined
-    const address = parseDavAddress(path)
-    return locate(this.#spaces, address ? `/${PERSONAL}${address.rest === '/' ? '' : address.rest}` : path)
+    const rest = this.#fromAddress(path)
+    return locate(this.#spaces, rest === undefined ? path : `/${PERSONAL}${rest === '/' ? '' : rest}`)
   }
 
   #place(path: string): Place {
     const location = this.#locate(path)
-    if (!location) return { root: this.#files, rest: parseDavAddress(path)?.rest ?? path }
+    if (!location) return { root: this.#files, rest: this.#fromAddress(path) ?? path }
     if (location.kind === 'space') return { root: location.space.root, rest: location.rest, space: location.space }
     if (location.kind === 'missing') throw new BackendError('not-found', undefined, { path })
     throw new BackendError('unsupported', 'The list of storage spaces cannot be changed', { path })
@@ -192,7 +207,7 @@ export class NextcloudSession extends WebDavSession {
   #access(): DavFiles {
     return {
       ...this.#http, upload: u => this.upload(u), origin: this.origin, flavor: this.#flavor, checksums: this.#offered.checksums?.supportedTypes,
-      urlFor: ref => this.urlFor(ref), stat: (ref, options) => this.stat(ref, options),
+      urlFor: ref => this.urlFor(ref), heldLock: file => this.heldLock(file), stat: (ref, options) => this.stat(ref, options),
     }
   }
 
@@ -241,9 +256,10 @@ export class NextcloudSession extends WebDavSession {
     yield* super.list(directory, options)
     const trash = options.versions ? this.#trashOf({ path: joinPath(directory.path, '-'), type: 'file' }) : undefined
     if (!trash) return
-    // Guests and some storages have none.
-    const deleted = await optional(listTrash(this.#access(), directory, trash, options))
-    if (deleted?.length) yield deleted
+    try { yield* listTrash(this.#access(), directory, trash, options) } catch (e) {
+      // Guests and some storages have none.
+      if (!NOT_OFFERED.includes(toBackendError(e).code)) throw e
+    }
   }
 
   protected override async stat(ref: PathRef, options: OpOptions = {}): Promise<RemoteItem> {
@@ -252,7 +268,7 @@ export class NextcloudSession extends WebDavSession {
     if (ref.versionId === undefined) return super.stat(ref, options)
     const trash = isTrashed(ref) ? this.#trashOf(ref) : undefined
     const versions = trash
-      ? await listTrash(this.#access(), { path: dirname(ref.path), type: 'directory' }, trash, options)
+      ? await collect(listTrash(this.#access(), { path: dirname(ref.path), type: 'directory' }, trash, options))
       : await this.features.versioning?.versions({ path: ref.path, type: 'file' }, options)
     const found = versions?.find(v => v.versionId === ref.versionId)
     if (!found) throw new BackendError('not-found', 'The version does not exist any more', { path: ref.path })
@@ -307,11 +323,19 @@ export class NextcloudSession extends WebDavSession {
     const { multipart, metadata: properties } = this.features
     const { size, metadata, signal } = options
     if (!multipart || (size !== undefined && size < multipart.threshold)) return super.write(file, source, options)
-    const result = size === undefined
-      ? await writeUnsized(multipart, file, source, options, this.#flavor === 'ocis', (content, length) => super.write(file, content, { ...options, size: length }))
-      : await writeInParts(multipart, file, source, { ...options, size })
-    if (metadata && Object.keys(metadata).length) await properties?.set(file, metadata, { ...(signal && { signal }) })
-    return result
+    // A stream of a generator that waits for its source cannot be canceled itself.
+    const content = abortable(source, signal)
+    for (const stream of [source, content]) stream.on('error', () => {})
+    try {
+      const result = size === undefined
+        ? await writeUnsized(multipart, file, content, options, this.#flavor === 'ocis', (c, length) => super.write(file, c, { ...options, size: length }))
+        : await writeInParts(multipart, file, content, { ...options, size })
+      if (metadata && Object.keys(metadata).length && properties) await this.storeAttribute('Metadata', file, properties.set(file, metadata, { ...(signal && { signal }) }))
+      return result
+    } finally {
+      content.destroy()
+      source.destroy()
+    }
   }
 
   #multipart(): MultipartFeature | undefined {

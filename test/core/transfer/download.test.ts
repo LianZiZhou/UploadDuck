@@ -73,6 +73,30 @@ describe('downloads', () => {
     }
   })
 
+  it('lists on the configured share of the connections', async () => {
+    for (const [ratio, listers] of [['0', 0], ['0.2', 1], ['0.4', 2]] as const) {
+      const h = start({ preferences: { 'queue.connections.list.ratio': ratio } })
+      for (let d = 0; d < 12; d++) for (let i = 0; i < 12; i++) h.server.put(`/site/${d}/${i}`, 'x')
+      let blocked = 0, lists = 0, listing = 0, most = 0, release = () => {}
+      const gate = new Promise<void>(r => { release = r })
+      h.server.before = async op => {
+        if (op === 'read') { blocked++; return gate }
+        if (op !== 'list') return
+        lists++; listing++
+        await new Promise(r => setTimeout(r, 10))
+        // All other connections are busy with files.
+        if (blocked === 5 - listers) most = Math.max(most, listing)
+        listing--
+      }
+      const { id } = await h.queue.add({ host: h.host(), ...site(h) })
+      await until(() => blocked === 5 - listers && (listers ? lists === 13 : true), 10_000)
+      if (!listers) { await new Promise(r => setTimeout(r, 60)); expect(lists).toBeLessThan(13) }
+      expect(most).toBe(listers)
+      release()
+      expect((await h.queue.wait(id)).files.done).toBe(144)
+    }
+  })
+
   it('chooses valid and distinct local names', async t => {
     if (process.platform !== 'win32') return t.skip()
     const h = start()
@@ -321,6 +345,28 @@ describe('large files', () => {
       expect((await h.run(site(h))).state).toBe(real === 'wrong' ? 'failed' : 'complete')
       expect(Object.keys(tree(h.local('site')))).toEqual(real === 'wrong' ? [] : ['a.txt'])
     }
+  })
+
+  it('reads encrypted files as a whole and gives them their name only when that worked', async () => {
+    const requests: unknown[] = []
+    let asked = 0, failures = 2
+    const h = start({ preferences: { 'connection.retry': '2' }, features: f => ({ ...f, ranges: async () => { asked++; return false }, read: async (p, o) => {
+      requests.push([o?.offset, o?.length])
+      const stream = await f.read(p, o)
+      if (failures-- <= 0) return stream
+      const { Readable } = await import('node:stream')
+      return Readable.from((async function* () { for await (const c of stream) yield c; throw new BackendError('connection-lost') })(), { objectMode: false })
+    } }) })
+    h.server.put('/big.bin', data)
+    put(h.local('big.bin'), data.subarray(0, 2 * MiB))
+    expect(await h.run(single(h, 'big.bin', { exists: 'resume' }))).toMatchObject({ state: 'complete', transferred: data.length })
+    expect(requests).toEqual([[undefined, undefined], [undefined, undefined], [undefined, undefined]])
+    expect(asked).toBe(1)
+    same(h.local('big.bin'), data)
+    failures = Infinity
+    expect((await h.run(single(h, 'big.bin', { exists: 'overwrite' }))).state).toBe('failed')
+    same(h.local('big.bin'), data)
+    expect(readdirSync(h.local())).toEqual(['big.bin'])
   })
 
   it('starts again when the file is replaced during the download', async () => {

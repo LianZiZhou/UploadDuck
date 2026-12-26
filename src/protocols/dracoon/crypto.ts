@@ -207,15 +207,19 @@ export async function generateUserKeyPair(version: KeyPairVersion, password: str
 
 // ---- file contents
 
-/** Decrypts a whole file and fails at the end when the content does not match the tag. */
+/**
+ * Decrypts a whole file and fails at the end when the content does not match the tag. The last data is held back until then, so that
+ * a damaged file is never complete.
+ */
 export function decryptStream(key: FileKey): Transform {
   if (!key.tag) throw new BackendError('interoperability', 'The file key has no authentication tag')
   const decipher = createDecipheriv('aes-256-gcm', key.key, key.iv)
   decipher.setAuthTag(key.tag)
+  let held: Buffer = Buffer.alloc(0)
   return new Transform({
-    transform(chunk: Buffer, _encoding, done) { run(done, () => decipher.update(chunk)) },
+    transform(chunk: Buffer, _encoding, done) { run(done, () => { const ready = held; held = decipher.update(chunk); return ready }) },
     flush(done) {
-      try { const last = decipher.final(); done(null, last.length ? last : undefined) } catch (e) {
+      try { decipher.final(); done(null, held.length ? held : undefined) } catch (e) {
         done(new BackendError('checksum-mismatch', 'The encrypted file is damaged or was modified', { cause: e }))
       }
     },

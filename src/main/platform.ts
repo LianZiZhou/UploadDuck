@@ -1,8 +1,9 @@
 import { app, BrowserWindow, nativeImage, Notification, powerSaveBlocker, safeStorage, session, shell } from 'electron'
-import { join } from 'node:path'
+import { lstat } from 'node:fs/promises'
+import { isAbsolute, join, normalize, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Logger, OptionReader } from '../core/contracts/index.ts'
-import { BackendError } from '../core/errors.ts'
+import type { Logger, OptionReader, PlatformServices } from '../core/contracts/index.ts'
+import { BackendError, toBackendError } from '../core/errors.ts'
 import type { PlatformMethods } from '../engine/messages.ts'
 import { t } from '../shared/i18n.ts'
 import { OAUTH_SCHEME } from './targets.ts'
@@ -34,7 +35,7 @@ export interface PlatformOptions {
   oauthSchemes: Set<string>
   showTransfers(): void
 }
-export interface Platform extends PlatformMethods {
+export interface Platform extends PlatformMethods, Required<Pick<PlatformServices, 'trash'>> {
   /** Transfers that are running now. */
   readonly active: number
 }
@@ -107,6 +108,13 @@ export function createPlatform(options: PlatformOptions): Platform {
       const awake = active > 0 && prefs.getBoolean('queue.sleep.prevent', true)
       if (awake && blocker === undefined) blocker = powerSaveBlocker.start('prevent-app-suspension')
       if (!awake && blocker !== undefined) { powerSaveBlocker.stop(blocker); blocker = undefined }
+    },
+    async trash(path) {
+      // `\\folder` counts as absolute on Windows although its drive depends on the process.
+      if (!isAbsolute(path) || resolve(path) !== normalize(path)) throw new BackendError('invalid-argument', undefined, { path })
+      // Not `stat`: a link is moved itself, whatever it points to.
+      await lstat(path).catch(e => { throw toBackendError(e, { path }) })
+      try { await shell.trashItem(path) } catch (e) { throw new BackendError('local-io', 'The file could not be moved to the trash', { path, cause: e }) }
     },
     async encrypt(plain) {
       await requireUserKey()

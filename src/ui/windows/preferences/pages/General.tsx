@@ -10,6 +10,9 @@ export function GeneralPage() {
         <Check k="browser.confirm.disconnect" label={t('&Confirm disconnect')} />
         <Check k="browser.disconnect.bookmarks.show" label={t('Show &bookmarks after disconnecting')} />
       </Group>
+      <Group label={t('Colours')}>
+        <Radio k="browser.appearance.scheme" inline options={[{ value: '95', label: t('Classic (Windows &95)') }, { value: '2000', label: t('&Windows 2000') }]} />
+      </Group>
       <Group label={t('Bookmarks')}>
         <Radio k="bookmark.icon.size" inline options={[{ value: '16', label: t('S&mall icons') }, { value: '32', label: t('M&edium icons') }, { value: '64', label: t('&Large icons') }]} />
         <Check k="bookmark.favicon.download" label={t('Use website icons (&favicons) for bookmarks with a web URL')} />

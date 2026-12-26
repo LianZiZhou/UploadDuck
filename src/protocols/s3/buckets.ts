@@ -2,6 +2,7 @@ import type { LifecycleConfig, LifecycleFeature, LocationFeature, LoggingConfig,
 import { BackendError } from '../../core/errors.ts'
 import { child, childrenOf, escapeXml, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
+import { runOnce } from '../../core/util/async.ts'
 import { basename, makeItem } from '../../core/util/paths.ts'
 import { getAcl } from './acl.ts'
 import { awsRegions, regionChoices, storageClassChoices } from './choices.ts'
@@ -26,9 +27,14 @@ export async function createBucket(s: S3Session, volume: PathRef, options: Mkdir
   const constraint = s.aws ? (region === 'us-east-1' ? undefined : region) : options.region
   const body = constraint ? xmlBody(`<CreateBucketConfiguration ${XMLNS}><LocationConstraint>${escapeXml(constraint)}</LocationConstraint></CreateBucketConfiguration>`) : undefined
   const acl = s.aws ? undefined : defaultAcl(s)
-  await s.send({
-    method: 'PUT', bucket, ...(s.aws && { region }), ...body, headers: { ...body?.headers, ...(acl && !acl.startsWith('bucket-owner') && { 'x-amz-acl': acl }) }, ...(options.signal && { signal: options.signal }),
-  })
+  // New buckets of Amazon have ACLs disabled and would be refused with one.
+  if (s.aws && defaultAcl(s)) s.context.log.info('The default ACL does not apply to new buckets', { bucket })
+  const signal = options.signal && { signal: options.signal }
+  // Repeated after a lost answer, the request would complain about the bucket that it has just created.
+  await runOnce(() => s.send({
+    method: 'PUT', bucket, ...(s.aws && { region }), ...body, headers: { ...body?.headers, ...(acl && !acl.startsWith('bucket-owner') && { 'x-amz-acl': acl }) }, retries: 0, ...signal,
+  }), async () => { const found = await s.send({ method: 'HEAD', bucket, ...(s.aws && { region }), allow: [403, 404], ...signal }); return found.ok ? found : undefined },
+  { retries: s.options.getNumber('connection.retry', 1), delay: 500, ...signal })
   if (s.aws) s.setBucketRegion(bucket, region)
   return makeItem(volume.path, 'volume', { region, created: Date.now() }, { region })
 }
@@ -80,9 +86,16 @@ function appliesToAll(rule: XmlNode): boolean {
 const hasDays = (action: XmlNode) => (action.name === 'Transition' || action.name === 'Expiration') && child(action, 'Days') !== undefined
 const ACTIONS = ['Transition', 'Expiration', 'NoncurrentVersionTransition', 'NoncurrentVersionExpiration', 'AbortIncompleteMultipartUpload']
 
-async function lifecycleRules(s: S3Session, volume: PathRef, options?: OpOptions): Promise<XmlNode[]> {
-  try { return childrenOf(await s.xml(request(volume, 'lifecycle', options)), 'Rule') } catch (e) {
-    if (hasCode(e, 'NoSuchLifecycleConfiguration')) return []
+/** Applies to all rules and falls back to the default when a new configuration does not repeat it. */
+const MINIMUM_SIZE = 'x-amz-transition-default-minimum-object-size'
+
+async function lifecycleRules(s: S3Session, volume: PathRef, options?: OpOptions): Promise<{ rules: XmlNode[]; headers: Record<string, string> }> {
+  try {
+    const { root, response } = await s.document(request(volume, 'lifecycle', options))
+    const minimum = response.header(MINIMUM_SIZE)
+    return { rules: childrenOf(root, 'Rule'), headers: minimum ? { [MINIMUM_SIZE]: minimum } : {} }
+  } catch (e) {
+    if (hasCode(e, 'NoSuchLifecycleConfiguration')) return { rules: [], headers: {} }
     throw e
   }
 }
@@ -92,7 +105,7 @@ export function lifecycleFeature(s: S3Session): LifecycleFeature {
   return {
     transitionClasses: storageClassChoices(classes),
     async get(volume, options) {
-      const actions = (await lifecycleRules(s, volume, options)).filter(appliesToAll).flatMap(r => r.children).filter(hasDays)
+      const actions = (await lifecycleRules(s, volume, options)).rules.filter(appliesToAll).flatMap(r => r.children).filter(hasDays)
       const transition = actions.find(a => a.name === 'Transition'), expiration = actions.find(a => a.name === 'Expiration')
       const transitionClass = textOf(transition, 'StorageClass')
       return {
@@ -102,18 +115,23 @@ export function lifecycleFeature(s: S3Session): LifecycleFeature {
     },
     async set(volume, config, options) {
       // Rules for prefixes, tags or old versions were made elsewhere and stay as they are.
-      const rules = (await lifecycleRules(s, volume, options)).map(r => appliesToAll(r) ? { ...r, children: r.children.filter(c => !hasDays(c)) } : r)
-        .filter(r => r.children.some(c => ACTIONS.includes(c.name))).map(serialize)
-      const own = ruleOf(config)
+      const current = await lifecycleRules(s, volume, options)
+      const kept = current.rules.map(r => appliesToAll(r) ? { ...r, children: r.children.filter(c => !hasDays(c)) } : r).filter(r => r.children.some(c => ACTIONS.includes(c.name)))
+      const rules = kept.map(serialize)
+      const own = ruleOf(config, kept.map(r => textOf(r, 'ID')))
       if (own) rules.push(own)
       if (!rules.length) { await s.send({ ...request(volume, 'lifecycle', options), method: 'DELETE' }); return }
-      await s.send({ ...request(volume, 'lifecycle', options), method: 'PUT', ...xmlBody(`<LifecycleConfiguration ${XMLNS}>${rules.join('')}</LifecycleConfiguration>`) })
+      const { body, headers } = xmlBody(`<LifecycleConfiguration ${XMLNS}>${rules.join('')}</LifecycleConfiguration>`)
+      await s.send({ ...request(volume, 'lifecycle', options), method: 'PUT', body: body!, headers: { ...headers, ...current.headers } })
     },
   }
 }
-function ruleOf({ transitionDays, transitionClass = 'GLACIER', expirationDays }: LifecycleConfig): string | undefined {
+/** Rule for the whole bucket. Its id must not be in use by another rule. */
+function ruleOf({ transitionDays, transitionClass = 'GLACIER', expirationDays }: LifecycleConfig, taken: (string | undefined)[]): string | undefined {
   if (transitionDays === undefined && expirationDays === undefined) return undefined
-  return '<Rule><ID>UploadDuck</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status>'
+  let id = 'UploadDuck'
+  for (let n = 2; taken.includes(id); n++) id = `UploadDuck ${n}`
+  return `<Rule><ID>${id}</ID>` + '<Filter><Prefix></Prefix></Filter><Status>Enabled</Status>'
     + (transitionDays === undefined ? '' : `<Transition><Days>${transitionDays}</Days><StorageClass>${escapeXml(transitionClass)}</StorageClass></Transition>`)
     + (expirationDays === undefined ? '' : `<Expiration><Days>${expirationDays}</Days></Expiration>`) + '</Rule>'
 }

@@ -13,7 +13,7 @@ import { isEnabled, isVisible } from '../../../src/ui/windows/browser/command-st
 import type { CommandContext } from '../../../src/ui/windows/browser/command-state.ts'
 import { dropDirectory, dropKind, ITEMS_TYPE, readPayload, serverType, writePayload } from '../../../src/ui/windows/browser/drop.ts'
 import { backEntries, canGo, emptyHistory, forwardEntries, step, visit } from '../../../src/ui/windows/browser/history.ts'
-import { iconOf } from '../../../src/ui/windows/browser/items.ts'
+import { displayName, iconOf } from '../../../src/ui/windows/browser/items.ts'
 import { createLogBuffer } from '../../../src/ui/windows/browser/log-buffer.ts'
 import { duplicateName, localBasename, localJoin, localName, nameProblem } from '../../../src/ui/windows/browser/names.ts'
 import { commonUrls, nameList, targetRef } from '../../../src/ui/windows/browser/operations.ts'
@@ -23,7 +23,7 @@ import { resolvePath } from '../../../src/ui/windows/browser/session.ts'
 import { available, insert, move, parseToolbar } from '../../../src/ui/windows/browser/toolbar-config.ts'
 import { createWindowList } from '../../../src/ui/windows/browser/windows.ts'
 import { makeItem } from '../../../src/core/util/paths.ts'
-import { dir, file, memoryStorage, settle } from './support.ts'
+import { dir, file, settle } from './support.ts'
 
 const [sftpHost, ftpHost, s3Host] = sampleHosts as [typeof sampleHosts[0], typeof sampleHosts[0], typeof sampleHosts[0]] & typeof sampleHosts
 const [ftp, sftp, , s3] = sampleProtocols as [typeof sampleProtocols[0], typeof sampleProtocols[0], typeof sampleProtocols[0], typeof sampleProtocols[0]] & typeof sampleProtocols
@@ -128,8 +128,11 @@ describe('names', () => {
     expect(duplicateName(file('/x.txt'), 'copy{2}', n => n === 'copy.txt')).toBe('copy 2.txt')
   })
   it('handles local paths of all platforms', () => {
-    expect(localBasename('C:\\Users\\a\\x.txt')).toBe('x.txt')
-    expect(localBasename('/home/a/dir/')).toBe('dir')
+    expect(localBasename('C:\\Users\\a\\x.txt', 'win32')).toBe('x.txt')
+    expect(localBasename('C:/Users/a/x.txt', 'win32')).toBe('x.txt')
+    expect(localBasename('/home/a/dir/', 'linux')).toBe('dir')
+    // The backslash is an ordinary character there. Cut off, the file would replace another one.
+    expect(localBasename('/home/a/x\\index.html', 'linux')).toBe('x\\index.html')
     expect(localJoin('C:\\', 'a:b?.txt', 'win32')).toBe('C:\\a_b_.txt')
     expect(localJoin('/tmp', 'a:b', 'linux')).toBe('/tmp/a:b')
     expect(localName('CON.txt', 'win32')).toBe('_CON.txt')
@@ -178,7 +181,7 @@ describe('accelerators', () => {
 
 describe('command state', () => {
   const ctx = (c: Partial<CommandContext> = {}): CommandContext => ({
-    pane: 'files', connected: true, busy: false, workdir: dir('/home'), target: dir('/home'), descriptor: sftp, capabilities: sampleCapabilities, selection: [], bookmarks: [], bookmarkOpen: false,
+    connectionId: 1, vaults: true, pane: 'files', connected: true, busy: false, workdir: dir('/home'), target: dir('/home'), descriptor: sftp, capabilities: sampleCapabilities, selection: [], bookmarks: [], bookmarkOpen: false,
     canBack: false, canForward: false, view: 'outline', showHidden: false, logOpen: false, toolbarVisible: true, editing: false, helpUrl: '', issuesUrl: '', ...c,
   })
   it('evaluates every menu command without a connection', () => {
@@ -218,6 +221,24 @@ describe('command state', () => {
   it('reverts old versions only', () => {
     expect(isEnabled('file.revert', ctx({ selection: [file('/a')] }))).toBe(false)
     expect(isEnabled('file.revert', ctx({ selection: [file('/a', 1, { previousVersion: true })] }))).toBe(true)
+  })
+  it('unlocks and locks vaults', () => {
+    const vault = (state: string) => ({ selection: [dir('/home/v', { custom: { vault: state } })] })
+    const both = (c: Partial<CommandContext>) => ['file.unlockVault', 'file.lockVault'].map(id => isEnabled(id, ctx(c)))
+    expect(both(vault('locked'))).toEqual([true, false])
+    expect(both(vault('unlocked'))).toEqual([false, true])
+    expect(both({ selection: [dir('/home/v')] })).toEqual([false, false])
+    expect(both({})).toEqual([false, false])
+    // Without a selection the vault around the current folder.
+    expect(both({ vault: dir('/home') })).toEqual([false, true])
+    expect(both({ vault: dir('/home'), pane: 'bookmarks' })).toEqual([false, false])
+    expect(both({ lockedVault: dir('/home') })).toEqual([true, false])
+    expect(isEnabled('file.newVault', ctx())).toBe(true)
+    expect(isEnabled('file.newVault', ctx({ vaults: false }))).toBe(false)
+  })
+  it('offers a text encoding only where it has an effect', () => {
+    expect(isEnabled('view.encoding', ctx())).toBe(true)
+    expect(isEnabled('view.encoding', ctx({ descriptor: s3 }))).toBe(false)
   })
   it('leaves editing commands on while a text field has the focus', () => { expect(isEnabled('edit.undo', ctx({ connected: false, editing: true }))).toBe(true) })
   it('hides links that do not exist', () => {
@@ -278,17 +299,31 @@ describe('drag and drop', () => {
     expect(dropDirectory(file('/w/a/f'), dir('/w')).path).toBe('/w/a')
     expect(dropDirectory(makeItem('/w/l', 'symlink', {}, { linkTargetType: 'directory' }), dir('/w'))).toEqual({ path: '/w/l', type: 'directory' })
   })
-  it('shares the clipboard and survives damaged data', () => {
-    const storage = memoryStorage()
-    const [a, b] = [createClipboard(storage), createClipboard(storage)]
+  it('shares the clipboard between the windows of this run', async () => {
+    const name = `clipboard-${process.pid}`
+    const open = () => createClipboard(new BroadcastChannel(name))
+    const [a, b] = [open(), open()]
     const seen = vi.fn()
-    a.subscribe(seen)
+    b.subscribe(seen)
     a.write({ ...payload, cut: true })
+    expect(a.read()).toEqual({ ...payload, cut: true })
+    await vi.waitFor(() => expect(b.read()).toEqual({ ...payload, cut: true }))
     expect(seen).toHaveBeenCalledOnce()
-    expect(b.read()).toEqual({ ...payload, cut: true })
     expect(b.read()).toBe(b.read())
-    storage.setItem('uploadduck.clipboard', '{')
-    expect(b.read()).toBeUndefined()
+    // A window that is opened later knows it too, but its own copy is newer than the answers of the others.
+    const c = open()
+    await vi.waitFor(() => expect(c.read()?.cut).toBe(true))
+    const d = open()
+    d.write({ ...payload, browserId: 'd' })
+    await settle(50)
+    expect([a, b, c, d].map(x => x.read()?.browserId)).toEqual(['d', 'd', 'd', 'd'])
+    b.write(undefined)
+    await vi.waitFor(() => expect(a.read()).toBeUndefined())
+    // More than fits into the local storage of a page.
+    const many = Array.from({ length: 100_000 }, (_, i) => file(`/home/webmaster/public_html/downloads/file-${i}.txt`))
+    a.write({ ...payload, items: many })
+    await vi.waitFor(() => expect(c.read()?.items).toHaveLength(100_000), 5000)
+    for (const x of [a, b, c, d]) x.close()
   })
 })
 
@@ -345,6 +380,16 @@ describe('files', () => {
     const url = (kind: UrlEntry['kind'], n: number): UrlEntry => ({ kind, url: `${kind}${n}`, label: kind })
     expect(commonUrls([[url('web', 1), url('signed', 1)], [url('web', 2)]])).toEqual([{ kind: 'web', label: 'web', urls: ['web1', 'web2'] }])
     expect(commonUrls([])).toEqual([])
+  })
+  it('shows characters that would disguise a name', () => {
+    // Without the replacement this one reads `photoexe.jpg`.
+    const spoofed = 'photo\u202egpj.exe'
+    expect(displayName(file('/' + spoofed))).toBe('photo\ufffdgpj.exe')
+    expect(displayName({ ...file('/x'), attributes: { displayName: 'a\r\nb\u200b\u2066c\u0085' } })).toBe('a\ufffd\ufffdb\ufffd\ufffdc\ufffd')
+    expect(nameList([{ name: 'a\n\u2022 other.txt' }]).split('\n')).toHaveLength(1)
+    expect(listingHtml('t', [{ key: 'k', item: file('/' + spoofed), level: 0, expandable: false, expanded: false, loading: false }], ['name'])).not.toContain('\u202e')
+    // Letters of all scripts, joined emoji and accents stay.
+    for (const name of ['\u4e91.txt', '\u05e9\u05dc\u05d5\u05dd.pdf', '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}.png', 'e\u0301.txt', '  two  spaces ']) expect(displayName(file('/' + name))).toBe(name)
   })
   it('shortens long lists', () => { expect(nameList(Array.from({ length: 12 }, (_, i) => ({ name: `n${i}` }))).split('\n')).toHaveLength(11) })
   it('escapes the printed listing', () => {

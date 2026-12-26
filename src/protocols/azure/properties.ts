@@ -102,6 +102,14 @@ export function splitMetadata(metadata: Record<string, string>): { content: Reco
   return { content, custom }
 }
 
+/** Metadata may come from a server with other rules. Names become valid ones, and characters outside of ASCII are percent-encoded. */
+function adaptMetadata(metadata: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(metadata).filter(([name]) => name.toLowerCase() !== FOLDER_MARKER).map(([name, value]) => {
+    const standard = CONTENT_HEADERS.some(h => h.toLowerCase() === name.toLowerCase())
+    return [standard ? name : name.replace(/[^A-Za-z0-9_]/g, '_').replace(/^(?=\d|$)/, '_'), value.toWellFormed().replace(/[^\x20-\x7e]+/g, encodeURIComponent)]
+  }))
+}
+
 export function metadataHeaders(custom: Record<string, string>): Record<string, string> {
   return Object.fromEntries(Object.entries(custom).map(([k, v]) => [`x-ms-meta-${k}`, v]))
 }
@@ -121,8 +129,8 @@ export function parseDefaultMetadata(text: string): Record<string, string> {
 
 /** Request headers that describe a new blob. `defaults` apply where `o` sets nothing. */
 export function uploadHeaders(path: string, o: WriteAttributes, defaults: Record<string, string> = {}): Record<string, string> {
-  const names = new Set(Object.keys(o.metadata ?? {}).map(k => k.toLowerCase()))
-  const { content, custom } = splitMetadata({ ...Object.fromEntries(Object.entries(defaults).filter(([k]) => !names.has(k.toLowerCase()))), ...o.metadata })
+  const own = adaptMetadata(o.metadata ?? {}), names = new Set(Object.keys(own).map(k => k.toLowerCase()))
+  const { content, custom } = splitMetadata({ ...Object.fromEntries(Object.entries(defaults).filter(([k]) => !names.has(k.toLowerCase()))), ...own })
   const type = o.contentType ?? content['Content-Type'] ?? mime.getType(basename(path)) ?? 'application/octet-stream'
   return {
     ...contentHeaders({ ...content, 'Content-Type': type }),

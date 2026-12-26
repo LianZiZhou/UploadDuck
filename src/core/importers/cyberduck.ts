@@ -2,14 +2,15 @@ import { basename, dirname, join } from 'node:path'
 import { parseDuck } from '../bookmarks/duck.ts'
 import { BackendError } from '../errors.ts'
 import { isPlistDict, parsePlist, type PlistDict } from '../plist/index.ts'
-import { below, filesBelow, firstExisting, readData, readEach, type ImporterDefinition } from './definition.ts'
-import type { ImportedSite } from './site.ts'
+import { readSmallFile } from '../preferences/files.ts'
+import { below, filesBelow, firstExisting, readEach, type ImporterDefinition } from './definition.ts'
+import type { ImportedSite, Skip } from './site.ts'
 
 /** Folder of the edition from the Microsoft Store. */
 const PACKAGE = ['Packages', 'iterate.37637C3DE32E5_gr99yradmgg3r', 'LocalCache', 'Roaming', 'Cyberduck']
 
 async function readDictionary(path: string): Promise<PlistDict> {
-  const value = parsePlist(await readData(path))
+  const value = parsePlist(await readSmallFile(path))
   if (!isPlistDict(value)) throw new BackendError('interoperability', 'The file is not a dictionary')
   return value
 }
@@ -17,8 +18,8 @@ async function readDictionary(path: string): Promise<PlistDict> {
 /** Accepts the bookmarks folder, the folder around it, or one file. */
 async function bookmarks(path: string): Promise<string> { return await firstExisting(join(path, 'Bookmarks')) ?? path }
 
-async function read(path: string): Promise<ImportedSite[]> {
-  return await readEach(await filesBelow(await bookmarks(path), /\.duck$/i), async file => [{ host: parseDuck(await readDictionary(file.path)) }])
+async function read(path: string, skip: Skip = () => {}): Promise<ImportedSite[]> {
+  return await readEach(await filesBelow(await bookmarks(path), /\.duck$/i, skip), skip, async file => [{ host: parseDuck(await readDictionary(file.path)) }])
 }
 
 /** Profiles next to the bookmarks folder that a bookmark refers to. Without a damaged one its bookmarks fall back to the plain protocol. */
@@ -48,5 +49,6 @@ export const cyberduck: ImporterDefinition = {
     below(env.home, 'Library', 'Application Support', 'Cyberduck', 'Bookmarks'),
     below(env.home, '.duck', 'Bookmarks'),
   ),
-  read, profiles,
+  read: (path, _env, skip) => read(path, skip),
+  profiles,
 }

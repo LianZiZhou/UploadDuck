@@ -68,12 +68,12 @@ describe('createPreferences', () => {
   it('layers environment, default.properties, stored values and defaults', async () => {
     writeFileSync(join(dir, 'default.properties'), 'connection.retry=7\nqueue.maxtransfers=9\n')
     writeFileSync(file(), JSON.stringify({ 'connection.retry': 3, 'queue.maxtransfers': '4', 'browser.showHidden': true }))
-    const prefs = createPreferences(paths(), { env: { UPLOADDUCK_CONNECTION_RETRY: '8', 's3.metadata.default': 'Content-Type=application/xml', PATH: 'x', 'npm_config_//registry.npmjs.org/:_authToken': 'secret', UPLOADDUCK_WEBDAV_EXPECT_CONTINUE: 'false' } })
+    const prefs = createPreferences(paths(), { env: { UPLOADDUCK_CONNECTION_RETRY: '8', 's3.metadata.default': 'Content-Type=application/xml', PATH: 'x', 'npm_config_//registry.npmjs.org/:_authToken': 'secret', UPLOADDUCK_UNKNOWN_KEY_EXAMPLE: 'false' } })
     expect(prefs.get('connection.retry')).toBe('8')
     expect(prefs.get('queue.maxtransfers')).toBe('9')
     expect(prefs.getBoolean('browser.showHidden', false)).toBe(true)
     expect(prefs.get('s3.metadata.default')).toBe('Content-Type=application/xml')
-    expect(prefs.getBoolean('webdav.expect-continue', true)).toBe(false)
+    expect(prefs.getBoolean('unknown.key-example', true)).toBe(false)
     expect(prefs.get('PATH')).toBeUndefined()
     expect(prefs.all()).toEqual({ 'connection.retry': '8', 'queue.maxtransfers': '9', 'browser.showHidden': 'true', 's3.metadata.default': 'Content-Type=application/xml' })
     // The overriding layers never end up in the file.

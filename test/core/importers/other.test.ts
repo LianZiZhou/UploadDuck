@@ -74,11 +74,13 @@ describe('CrossFTP', () => {
 
 describe('FireFTP', () => {
   // Literal without quoted names, as shown in a published description of the export.
-  const entry = (values: string) => `{account:"My Server", host:"ftp.example.com", port:"21", login:"jane", password:"pa\\"ss", anonymous:false, security:"", pasvmode:true, ipmode:false, treesync:false, localdir:"C:\\\\www", remotedir:"\\\\www", webhost:"http://www.example.com", prefix:"", downloadcasemode:0, encoding:"UTF-8", notes:"", timezone:0, folder:"Clients", privatekey:""${values}}`
+  const entry = (values: string) => `{account:"My Server", host:"ftp.example.com", port:"21", login:"jane", password:"pa\\"ss", anonymous:false, security:"", pasvmode:true, ipmode:false, treesync:false, localdir:"C:\\\\www", remotedir:"\\\\www", webhost:"http://www.example.com", prefix:"", downloadcasemode:0, encoding:"UTF-8", notes:"", timezone:-2, folder:"Clients", privatekey:""${values}}`
   it('reads the literal format from a browser profile', async () => {
     const machine = await fakeMachine()
     await machine.file('AppData/Roaming/Mozilla/Firefox/Profiles/ab12.default/fireFTPsites.dat', `[${entry('')}, ${entry(', security:"authtls", pasvmode:false')}, ${entry(', security:"sftp", port:22, privatekey:"/k"')}]`)
     const sites = await machine.importer('fireftp').read()
+    // Minutes between the server and the user, wherever that is: no time zone of the server.
+    expect(sites.every(s => s.host.timezone === undefined)).toBe(true)
     expect(sites[0]).toMatchObject({ password: 'pa"ss', host: { protocol: 'ftp', username: 'jane', nickname: 'My Server', labels: ['Clients'], defaultPath: '/www', downloadFolder: 'C:\\www', webUrl: 'http://www.example.com', ftpConnectMode: 'passive' } })
     expect(sites[1]!.host).toMatchObject({ protocol: 'ftps', ftpConnectMode: 'active' })
     expect(sites[2]!.host).toMatchObject({ protocol: 'sftp', port: 22, identityFile: '/k' })
@@ -143,6 +145,19 @@ describe('Transmit', () => {
     expect((await machine.importer('transmit').read()).map(s => s.host)).toMatchObject([
       { protocol: 'ftps', hostname: 'ftp.example.com', nickname: 'FTP', labels: ['Clients'], defaultPath: '/www' }, { protocol: 'davs', hostname: 'dav.example.com', port: 443 },
     ])
+  })
+})
+
+describe('Transmit 4', () => {
+  it('reads the structure of a real store', async () => {
+    // Collections name their members; the history has a type of its own and a localised name. See github.com/deanishe/alfred-transmit (MIT).
+    const machine = await fakeMachine()
+    const object = (type: string, id: string, attributes: Record<string, string>, favorites = '') => `<object type="${type}" id="${id}">${Object.entries(attributes).map(([k, v]) => `<attribute name="${k}" type="string">${v}</attribute>`).join('')}${favorites && `<relationship name="favorites" type="0/0" destination="FAVORITE" idrefs="${favorites}"></relationship>`}</object>`
+    await machine.file(`${SUPPORT}/Transmit/Favorites/Favorites.xml`, `<?xml version="1.0" standalone="yes"?><!DOCTYPE database SYSTEM "file:///System/Library/DTDs/CoreData.dtd"><database>
+      ${object('HISTORYCOLLECTION', 'z101', { name: 'Verlauf' }, 'z104 z105')}${object('COLLECTION', 'z102', { name: 'Clients' }, 'z103')}
+      ${object('FAVORITE', 'z103', { nickname: 'Shell', server: 'ssh.example.com', port: '22', protocol: 'SFTP', uuidstring: 'A' })}
+      ${object('FAVORITE', 'z104', { nickname: 'x', server: 'recent1.example.com', port: '21', protocol: 'FTP' })}${object('FAVORITE', 'z105', { server: 'recent2.example.com', port: '21', protocol: 'FTP' })}</database>`)
+    expect((await machine.importer('transmit').read()).map(s => [s.host.hostname, s.host.nickname, s.host.labels])).toEqual([['ssh.example.com', 'Shell', ['Clients']]])
   })
 })
 

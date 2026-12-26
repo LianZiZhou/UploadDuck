@@ -61,6 +61,7 @@ class EncryptStream extends Transform {
       done()
     } catch (e) { done(e as Error) }
   }
+  override _destroy(error: Error | null, done: (error?: Error | null) => void): void { this.#options.file.key.fill(0); done(error) }
   override _flush(done: TransformCallback): void {
     try {
       const { size } = this.#options
@@ -126,7 +127,7 @@ class DecryptStream extends Transform {
     } catch (e) { done(e as Error) }
   }
   /** Errors of the server name the encrypted file. */
-  override _destroy(error: Error | null, done: (error?: Error | null) => void): void { done(error && withClearPath(error, this.#options.path)) }
+  override _destroy(error: Error | null, done: (error?: Error | null) => void): void { this.#file?.key.fill(0); done(error && withClearPath(error, this.#options.path)) }
 }
 
 /** Destroying either side destroys the other one, so that no socket stays open. */

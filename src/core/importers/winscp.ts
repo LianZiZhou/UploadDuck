@@ -2,10 +2,12 @@ import type { ImportEnvironment } from './environment.ts'
 import { BackendError } from '../errors.ts'
 import { below, firstExisting, readText, type ImporterDefinition } from './definition.ts'
 import { findKey, isRegistryPath, parseRegistryExport, type RegistryKey } from './registry.ts'
-import { createSite, type ImportedSite, type ImportProtocol } from './site.ts'
+import { createSite, type ImportedSite, type ImportProtocol, type Skip } from './site.ts'
 import { hexBytes, parseIni, percentDecode, plausible } from './text.ts'
 
 const KEY = 'HKEY_CURRENT_USER\\Software\\Martin Prikryl\\WinSCP 2'
+/** `Ftps` value; others are 0 for none, and 2 and 3 for SSL and TLS on request. */
+const IMPLICIT_TLS = '1'
 interface Session { name: string; get(key: string): string | undefined }
 interface Configuration { sessions: Session[]; masterPassword: boolean }
 
@@ -77,19 +79,18 @@ function protocolOf(session: Session): ImportProtocol | undefined {
   }
 }
 
-function read(session: Session, masterPassword: boolean): ImportedSite | undefined {
+function read(session: Session, masterPassword: boolean, skip: Skip): ImportedSite | undefined {
   const get = session.get
   const protocol = protocolOf(session)
   const path = percentDecode(session.name).split('/')
   const nickname = path.pop()
-  if (!protocol || nickname === 'Default Settings' || get('IsWorkspace') === '1') return undefined
+  if (nickname === 'Default Settings' || get('IsWorkspace') === '1') return undefined
   const hostname = get('HostName')
-  if (!hostname && protocol !== 's3') return undefined
   const username = get('UserName')
   const hidden = get('Password')
   const ftp = protocol === 'ftp' || protocol === 'ftps'
   return createSite({
-    protocol, hostname, username, nickname, labels: path, port: get('PortNumber'),
+    protocol, hostname, username, nickname, labels: path, port: get('PortNumber'), implicit: get('Ftps') === IMPLICIT_TLS,
     password: masterPassword ? undefined : hidden ? revealPassword(hidden, (username ?? '') + (hostname ?? '')) : get('PasswordPlain'),
     defaultPath: get('RemoteDirectory'),
     downloadFolder: get('LocalDirectory'),
@@ -100,7 +101,7 @@ function read(session: Session, masterPassword: boolean): ImportedSite | undefin
     region: protocol === 's3' ? get('S3DefaultRegion') : undefined,
     role: protocol === 's3' ? get('S3RoleArn') : undefined,
     comment: get('Note'),
-  })
+  }, skip)
 }
 
 export const winscp: ImporterDefinition = {
@@ -112,8 +113,8 @@ export const winscp: ImporterDefinition = {
     below(env.localAppData, 'Programs', 'WinSCP', 'WinSCP.ini'),
     below(env.appData, 'WinSCP.ini'),
   ) ?? ((await env.registry(KEY))?.keys.has('sessions') ? KEY : undefined),
-  async read(path, env) {
+  async read(path, env, skip) {
     const { sessions, masterPassword } = await load(path, env)
-    return sessions.map(session => read(session, masterPassword)).filter(site => site !== undefined)
+    return sessions.map(session => read(session, masterPassword, skip)).filter(site => site !== undefined)
   },
 }

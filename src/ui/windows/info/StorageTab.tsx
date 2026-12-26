@@ -1,13 +1,29 @@
-import type { EncryptionSetting } from '../../../core/contracts/index.ts'
+import { useState } from 'react'
+import type { EncryptionSetting, UrlEntry } from '../../../core/contracts/index.ts'
 import { isFolder } from '../../../core/util/paths.ts'
 import { t } from '../../../shared/i18n.ts'
-import { CheckBox, ComboBox, Field, GroupBox, SpinBox } from '../../kit/index.ts'
+import { CheckBox, ComboBox, Field, GroupBox, showMessageBox, SpinBox } from '../../kit/index.ts'
 import { formatDateLong } from '../shared/format.ts'
 import { CommitBox, LABEL, Unsupported, UrlRow, useDelayed, type TabProps } from './controls.tsx'
 import { volumeRef } from './model.ts'
 import { useEdited } from './useInfo.ts'
 
+/** Address whose validity comes closest to the number of days. */
+function closest(urls: UrlEntry[], days: number): UrlEntry | undefined {
+  const distance = (u: UrlEntry) => Math.abs((u.expires ?? 0) - Date.now() - days * 86_400_000)
+  return urls.toSorted((a, b) => distance(a) - distance(b))[0]
+}
+
 const settingKey = (s: EncryptionSetting) => s.key ? `${s.algorithm}|${s.key}` : s.algorithm
+
+/** Every file is copied onto itself to change its class or encryption, which takes time and may cost money. */
+async function confirmFolders(): Promise<boolean> {
+  const { button } = await showMessageBox({
+    caption: t('Change All Files'), icon: 'warning', message: t('This changes all files in the selected folders, including those in subfolders. Do you want to continue?'),
+    buttons: [{ id: 'change', label: t('Change All Files') }, { id: 'cancel', label: t('Cancel'), default: true, cancel: true }],
+  })
+  return button === 'change'
+}
 
 /** Settings of the storage provider for the selected files, and of the bucket they are in. */
 export function StorageTab({ browser, items: refs, data, info }: TabProps) {
@@ -20,11 +36,14 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
   const [lifecycle, setLifecycle] = useEdited(data.lifecycle?.value ?? {}, epoch)
   const [logging, setLogging] = useEdited(data.logging?.value, epoch)
   const [acceleration, setAcceleration] = useEdited(data.transferAcceleration, epoch)
+  const [chosen, setChosen] = useState<string>()
   const first = refs[0]
   if (!first) return null
   const volume = volumeRef(first, browser.descriptor.volumesAtRoot)
-  const signed = refs.length === 1 ? data.urls?.find(u => u.kind === 'signed') : undefined
-  const several = { value: '', label: t('(Multiple values)') }
+  const addresses = refs.length === 1 ? data.urls?.filter(u => u.kind === 'signed') ?? [] : []
+  const signed = addresses.find(u => u.label === chosen) ?? closest(addresses, browser.descriptor.id === 'b2' ? 7 : 1)
+  const several = { value: '', label: refs.every(isFolder) ? t('Unknown') : t('(Multiple values)') }
+  const allowed = async () => !refs.some(isFolder) || confirmFolders()
   const current = data.encryption?.value
   const encryptions = [...(data.encryption?.options ?? [])]
   if (current && !encryptions.some(o => settingKey(o) === settingKey(current))) encryptions.push({ ...current, label: settingKey(current) })
@@ -45,13 +64,15 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
       {data.location && <Field label={t('Location:')} labelWidth={LABEL}><span className="ud-text">{browser.capabilities.regions.find(r => r.id === data.location)?.label ?? data.location}</span></Field>}
       {signed && (
         <Field label={t('Pre-Signed URL:')} labelWidth={LABEL}>
-          <div className="ud-stack"><UrlRow entry={signed} />{signed.expires !== undefined && <span>{t('Expires {0}', formatDateLong(signed.expires))}</span>}</div>
+          <div className="ud-stack">{addresses.length > 1 && <ComboBox width="100%" value={signed.label} items={addresses.map(u => ({ value: u.label, label: t(u.label) }))} onChange={setChosen} />}<UrlRow entry={signed} />{signed.expires !== undefined && <span>{t('Expires {0}', formatDateLong(signed.expires))}</span>}</div>
         </Field>
       )}
       {data.storageClass && (
         <Field label={t('Storage &Class:')} labelWidth={LABEL}>
           <ComboBox width="100%" value={storageClass} items={[...(storageClass ? [] : [several]), ...classes.map(c => ({ value: c.id, label: t(c.label) }))]}
-            onChange={v => { if (v) { setStorageClass(v); void run(() => engine.call('info.setStorageClass', browser.id, refs, v)) } }} />
+            onChange={v => {
+              if (v) void allowed().then(ok => { if (ok) { setStorageClass(v); void run(() => engine.call('info.setStorageClass', browser.id, refs, v)) } })
+            }} />
         </Field>
       )}
       {data.encryption && (
@@ -59,9 +80,11 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
           <ComboBox width="100%" value={encryption ?? ''} items={[...(encryption ? [] : [several]), ...encryptions.map(o => ({ value: settingKey(o), label: t(o.label) }))]}
             onChange={v => {
               const option = encryptions.find(o => settingKey(o) === v)
-              if (!option) return
-              setEncryption(v)
-              void run(() => engine.call('info.setEncryption', browser.id, refs, { algorithm: option.algorithm, ...(option.key && { key: option.key }) }))
+              if (option) void allowed().then(ok => {
+                if (!ok) return
+                setEncryption(v)
+                void run(() => engine.call('info.setEncryption', browser.id, refs, { algorithm: option.algorithm, ...(option.key && { key: option.key }) }))
+              })
             }} />
         </Field>
       )}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { ExistsAction, SyncAction, TransferPromptItem, TransferSnapshot } from '../../../core/contracts/index.ts'
 import { t } from '../../../shared/i18n.ts'
-import { Button, CheckBox, ComboBox, Dialog, Icon, ListView, type Column } from '../../kit/index.ts'
+import { Button, CheckBox, ComboBox, Dialog, fileName, Icon, ListView, type Column } from '../../kit/index.ts'
 import { formatDate, formatNumber, formatSize, itemIcon } from './format.ts'
 import { buildTree, partialFolders, setIncluded, visibleRows, type PromptRow } from './promptTree.ts'
 import './dialogs.css'
@@ -64,17 +64,17 @@ export function TransferPromptDialog(props: Props) {
   // Copies between servers have no local side.
   const [local, remote] = transfer.kind === 'copy' ? [t('Target'), t('Source')] : [t('Local'), t('Remote')]
   const columns: Column<PromptRow>[] = [
-    { id: 'name', label: t('Filename'), width: 230, render: ({ item }) => (
+    { id: 'name', label: t('Filename'), width: 214, render: ({ item }) => (
       <span className="ud-cell">
         <CheckBox label="" disabled={isUnchanged(item)} checked={isUnchanged(item) || excluded.has(item.id) ? false : partial.has(item.id) ? 'mixed' : true} onChange={on => toggle(item.id, on)} />
-        <Icon name={itemIcon({ path: '/' + item.name, type: item.folder ? 'directory' : 'file' }).name} />{item.name}
+        <Icon name={itemIcon({ path: '/' + item.name, type: item.folder ? 'directory' : 'file' }).name} />{fileName(item.name)}
       </span>
     ) },
     { id: 'status', label: '', width: 44, render: ({ item }) => <StatusIcons item={item} /> },
-    { id: 'localSize', label: t('{0} Size', local), width: 76, align: 'right', render: ({ item }) => item.local?.size === undefined ? '' : formatSize(item.local.size) },
-    { id: 'localDate', label: t('{0} Modified', local), width: 126, render: ({ item }) => item.local?.modified === undefined ? '' : formatDate(item.local.modified) },
-    { id: 'remoteSize', label: t('{0} Size', remote), width: 84, align: 'right', render: ({ item }) => item.remote?.size === undefined ? '' : formatSize(item.remote.size) },
-    { id: 'remoteDate', label: t('{0} Modified', remote), width: 126, render: ({ item }) => item.remote?.modified === undefined ? '' : formatDate(item.remote.modified) },
+    { id: 'localSize', label: t('{0} Size', local), width: 92, align: 'right', render: ({ item }) => item.local?.size === undefined ? '' : formatSize(item.local.size) },
+    { id: 'localDate', label: t('{0} Modified', local), width: 132, render: ({ item }) => item.local?.modified === undefined ? '' : formatDate(item.local.modified) },
+    { id: 'remoteSize', label: t('{0} Size', remote), width: 92, align: 'right', render: ({ item }) => item.remote?.size === undefined ? '' : formatSize(item.remote.size) },
+    { id: 'remoteDate', label: t('{0} Modified', remote), width: 132, render: ({ item }) => item.remote?.modified === undefined ? '' : formatDate(item.remote.modified) },
   ]
   return (
     <Dialog caption={sync ? t('Synchronize - {0}', transfer.name) : t('Existing Files - {0}', transfer.name)} width={750} onClose={cancel} onSubmit={accept} footer={

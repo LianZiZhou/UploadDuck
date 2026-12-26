@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
+import { open as openFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -7,6 +8,7 @@ import type { Session } from '../../../src/core/contracts/index.ts'
 import { bufferStream } from '../../../src/core/util/streams.ts'
 import { protocol } from '../../../src/protocols/local/index.ts'
 import { fromNativePath } from '../../../src/protocols/local/paths.ts'
+import { replaceContents } from '../../../src/protocols/local/replace.ts'
 import { file, folder, listAll } from '../../support/conformance.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 
@@ -90,6 +92,33 @@ describe('safety of local files', () => {
     it('does not leave wrong data behind that a resumed upload would take for complete', async () => {
       await expect(write('new', 'abc', { checksum: { algorithm: 'md5', hash: '0'.repeat(32) } })).rejects.toMatchObject({ code: 'checksum-mismatch' })
       expect(existsSync(at('new').native) ? text('new') : '').toBe('')
+    })
+  })
+  describe('when the disk fails while the new contents take the place of the old ones', () => {
+    /** Lets writing to the file fail where `broken` says so. */
+    const replaceWith = async (data: Buffer, broken: (position: number) => boolean) => {
+      const handle = await openFile(at('f').native, 'r+')
+      const failing = new Proxy(handle, {
+        get(target, key) {
+          if (key === 'write') return async (chunk: Buffer, offset: number, length: number, position: number) => { if (broken(position)) throw Object.assign(new Error('full'), { code: 'ENOSPC' }); return target.write(chunk, offset, length, position) }
+          const value = Reflect.get(target, key) as unknown
+          return typeof value === 'function' ? value.bind(target) as unknown : value
+        },
+      })
+      try { await replaceContents(failing, at('f').native, async file => { await file.write(data) }) } finally { await handle.close() }
+    }
+    it('leaves the old ones alone when there is no space for more', async () => {
+      make('f', 'old')
+      await expect(replaceWith(Buffer.alloc(100, 'n'), position => position >= 3)).rejects.toMatchObject({ code: 'ENOSPC' })
+      expect(text('f')).toBe('old')
+      expect(names()).toEqual(['f'])
+    })
+    it('keeps the new ones in the temporary file and names it', async () => {
+      make('f', 'old')
+      const failure = await replaceWith(Buffer.from('new contents'), position => position < 3).catch((e: unknown) => e as Error)
+      const kept = names().find(n => n !== 'f')!
+      expect(text(kept)).toBe('new contents')
+      expect(failure).toMatchObject({ name: 'BackendError', code: 'local-io', message: expect.stringContaining(kept) })
     })
   })
   it('keeps the end of a file until data to append arrives', async () => {

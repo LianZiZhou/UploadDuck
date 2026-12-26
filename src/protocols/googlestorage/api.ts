@@ -3,11 +3,13 @@ import type { PathRef, SessionContext } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
-import { sleep } from '../../core/util/async.ts'
+import { retry, runOnce, sleep } from '../../core/util/async.ts'
 import { encodeRfc3986, keyOf, volumeOf } from '../../core/util/paths.ts'
 import type { TokenSource } from './auth.ts'
 import { isThrottled, isUniformAccess, needsUserProject, storageError } from './errors.ts'
-import type { BucketResource, ObjectList } from './types.ts'
+import { keyOfPath } from './names.ts'
+import { OBJECT_FIELDS } from './types.ts'
+import type { BucketResource, ObjectList, ObjectResource } from './types.ts'
 
 export const BUCKETS = '/storage/v1/b'
 /** Google asks for exponential backoff when throttling, whatever the user chose for network failures. */
@@ -25,8 +27,8 @@ export interface ApiRequest extends HttpRequest {
 export function locate(ref: PathRef): Location {
   const bucket = volumeOf(ref.path)
   if (!bucket) throw new BackendError('unsupported', 'Not available for the list of buckets', { path: ref.path })
-  const key = keyOf(ref.path)
-  return { bucket, key: key && ref.type === 'directory' ? key + '/' : key }
+  const inside = keyOf(ref.path)
+  return { bucket, key: inside && keyOfPath(inside) + (ref.type === 'directory' ? '/' : '') }
 }
 
 /** Like `locate`, for operations on objects only. */
@@ -43,6 +45,11 @@ export const objectUrl = (o: Location): string => `${bucketUrl(o.bucket)}/o/${en
 /** Slashes are escaped as well, otherwise names like `..` would be resolved as relative paths. */
 export const xmlUrl = (o: Location): string => `/${encodeRfc3986(o.bucket)}/${encodeRfc3986(o.key)}`
 
+/** Whether `time` lies in the duration of a request that began at `started` (`performance.now()`), by the clock of the server. */
+export function createdSince(started: number, response: HttpResponse, time: string | undefined): boolean {
+  return Date.parse(time ?? '') >= Date.parse(response.header('date') ?? '') - (performance.now() - started) - 1000
+}
+
 export const backoff = (attempt: number): number => Math.min(1000 * 2 ** attempt, 32_000) * (0.5 + Math.random() / 2)
 export const withSignal = (signal?: AbortSignal): { signal?: AbortSignal } => signal ? { signal } : {}
 
@@ -54,6 +61,8 @@ export class StorageApi {
   readonly project: string | undefined
   readonly tokens: TokenSource
   readonly http: HttpClient
+  /** Repetitions after failures of the connection. */
+  readonly retries: number
   /** Whether a bucket has access control lists disabled, as far as known. */
   readonly #uniform = new Map<string, boolean>()
   readonly #requesterPays = new Set<string>()
@@ -63,6 +72,7 @@ export class StorageApi {
     this.origin = o.origin
     this.project = o.project
     this.tokens = o.tokens
+    this.retries = o.context.options.getNumber('connection.retry', 2)
     this.http = new HttpClient({
       context: o.context, baseUrl: o.origin,
       authorize: async r => {
@@ -96,6 +106,32 @@ export class StorageApi {
   async json<T>(request: ApiRequest): Promise<T> { return (await this.request(request)).json<T>() }
   async send(request: ApiRequest): Promise<HttpResponse> { const r = await this.request(request); await r.discard(); return r }
 
+  /** For requests whose repetition would fail after a lost answer; `run` sends them with `retries: 0`. `check` looks for what happened since `started`. */
+  once<T>(run: () => Promise<T>, check: (started: number) => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
+    const started = performance.now()
+    return runOnce(run, () => check(started), { retries: this.retries, ...withSignal(signal) })
+  }
+
+  /** Repeats a change that begins with reading the current state; its requests are sent with `retries: 0`. */
+  repeat<T>(change: () => Promise<T>, signal?: AbortSignal): Promise<T> { return retry(change, { retries: this.retries, ...withSignal(signal) }) }
+
+  /** Deletes something. When the answer to an earlier attempt got lost, it is fine that nothing is there any more. */
+  remove(request: ApiRequest): Promise<HttpResponse> {
+    return retry(attempt => this.send({ ...request, method: 'DELETE', retries: 0, ...(attempt > 0 && { allow: [404] }) }), { retries: this.retries, ...withSignal(request.signal) })
+  }
+
+  /** The object, if it was created since `started`. */
+  async newObject(target: Location, started: number, signal?: AbortSignal): Promise<ObjectResource | undefined> {
+    const response = await this.request({ url: objectUrl(target), query: { fields: OBJECT_FIELDS }, buckets: [target.bucket], ...withSignal(signal) })
+    const object = await response.json<ObjectResource>()
+    return createdSince(started, response, object.timeCreated) ? object : undefined
+  }
+
+  /** Whether there is no such object. */
+  async isGone(target: Location, signal?: AbortSignal): Promise<boolean> {
+    return (await this.send({ url: objectUrl(target), query: { fields: 'name' }, buckets: [target.bucket], allow: [404], ...withSignal(signal) })).status === 404
+  }
+
   /** From now on requests name the project that pays for them. */
   chargesCaller(bucket: string): void {
     this.#requesterPays.add(bucket)
@@ -111,6 +147,7 @@ export class StorageApi {
     do {
       const page = await this.json<ObjectList>({ url: `${bucketUrl(bucket)}/o`, query: { ...query, pageToken }, buckets: [bucket], ...withSignal(signal) })
       yield page
+      if (page.nextPageToken && page.nextPageToken === pageToken) throw new BackendError('interoperability', 'The server repeats a page of the listing')
       pageToken = page.nextPageToken
     } while (pageToken)
   }

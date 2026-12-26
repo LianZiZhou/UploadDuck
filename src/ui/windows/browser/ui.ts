@@ -1,4 +1,5 @@
-import type { Choice, Credentials, Host, PathRef, RemoteItem, UrlEntry } from '../../../core/contracts/index.ts'
+import type { Choice, Credentials, Host, PathRef, ProtocolDescriptor, RemoteItem, UrlEntry } from '../../../core/contracts/index.ts'
+import type { Platform } from './names.ts'
 
 export interface Question {
   title: string
@@ -35,13 +36,15 @@ export interface Ui {
   text(question: TextQuestion): Promise<string | undefined>
   newFolder(question: FolderQuestion): Promise<{ name: string; region?: string } | undefined>
   newVault(question: FolderQuestion): Promise<{ name: string; passphrase: string; save: boolean; region?: string } | undefined>
-  upload(question: { directories: PathRef[]; server: string }): Promise<{ paths: string[]; directory: PathRef } | undefined>
+  upload(question: { directories: PathRef[]; server: string; platform: Platform }): Promise<{ paths: string[]; directory: PathRef } | undefined>
   synchronize(question: { directory: PathRef; server: string }): Promise<string | undefined>
   download(): Promise<{ url: string; folder?: string } | undefined>
   /** `days` is the proposed number. */
   restoreDays(items: RemoteItem[], days: number): Promise<number | undefined>
   share(request: ShareRequest): Promise<void>
   command(request: CommandRequest): Promise<void>
+  /** Receiver of opened files; `selected` is a UUID. */
+  chooseHost(question: { hosts: Host[]; descriptors: ProtocolDescriptor[]; selected: string }): Promise<Host | undefined>
   connection(host?: Host): Promise<{ host: Host; credentials?: Credentials } | undefined>
   importBookmarks(importers: ImporterChoice[]): Promise<{ importers: string[]; files: boolean } | undefined>
   toolbar(current: string[], labels: boolean): Promise<{ items: string[]; labels: boolean } | undefined>

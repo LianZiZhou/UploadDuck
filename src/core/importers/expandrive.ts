@@ -9,7 +9,7 @@ export const expandrive: ImporterDefinition = {
   id: 'expandrive',
   name: 'ExpanDrive',
   locate: env => firstExisting(
-    ...[env.appData, below(env.home, 'Library', 'Application Support'), env.config].flatMap(root => FILES.map(file => below(root, 'ExpanDrive', file)))),
+    ...[env.appData, env.localAppData, below(env.home, 'Library', 'Application Support'), env.config].flatMap(root => FILES.map(file => below(root, 'ExpanDrive', file)))),
   // Passwords are kept in the credential store of the system.
-  async read(path) { return collectSites(parseLiteral(await readText(path))) },
+  async read(path, _env, skip) { return collectSites(parseLiteral(await readText(path)), { skip }) },
 }

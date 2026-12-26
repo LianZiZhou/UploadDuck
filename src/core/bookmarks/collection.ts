@@ -10,7 +10,7 @@ import type { HostCollection } from '../contracts/services.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { buildPlist } from '../plist/index.ts'
 import type { PlistDict } from '../plist/index.ts'
-import { readOptional, writeFileAtomic } from '../preferences/files.ts'
+import { patiently, readOptional, writeFileAtomic } from '../preferences/files.ts'
 import { Mutex } from '../util/async.ts'
 import { buildDuck, parseDuck, readDuckDict } from './duck.ts'
 
@@ -32,6 +32,8 @@ const ORDER_FILE = 'order.json'
 const SETTLE_MS = 150
 /** Files in use by another program are tried again after 1, 2, 4 ... seconds. */
 const MAX_RETRIES = 6
+/** Other programs may need this long to finish a file. A damaged one is only reported when it was not written since. */
+const PATIENCE_MS = 1000
 
 /** A folder of `.duck` files, one per host. Other programs may change it at any time, so every change starts with a look at the folder. */
 export function createCollection(directory: string, { log, onDamaged, recent }: CollectionBehaviour): HostCollection {
@@ -41,8 +43,8 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
   let entries = new Map<string, Entry>()
   /** Names of all bookmark files at the last look. */
   let names = new Set<string>()
-  /** Versions of files that are no bookmarks, by path. */
-  let damaged = new Map<string, string>()
+  /** Files that are no bookmarks, by path, with the time of the last write. It is infinite once they are reported. */
+  let damaged = new Map<string, { version: string; since: number }>()
   /** Files that exist but cannot be read at the moment. */
   let unreadable = new Set<string>()
   let order: string[] = []
@@ -88,17 +90,25 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
   }
   const scan = async (present: string[]): Promise<void> => {
     const found: Entry[] = []
-    const broken = new Map<string, string>()
+    const broken = new Map<string, { version: string; since: number }>()
     const busy = new Set<string>()
     for (const name of present) {
       const path = join(directory, name)
       const known = entries.get(path)
       let version = ''
+      let written = 0
       try {
         const info = await stat(path)
         if (!info.isFile()) continue
         version = versionOf(info)
-        if (damaged.get(path) === version) { broken.set(path, version); continue }
+        written = Math.min(info.mtimeMs, Date.now())
+        const seen = damaged.get(path)
+        if (seen?.version === version) {
+          const report = Date.now() - seen.since >= PATIENCE_MS
+          broken.set(path, report ? { version, since: Infinity } : seen)
+          if (report) onDamaged?.(path)
+          continue
+        }
         if (known?.version === version) { found.push(known); continue }
         const dict = await readDuckDict(path)
         const host = parseDuck(dict)
@@ -108,8 +118,9 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
         if (code === 'local-not-found') continue
         if (code === 'invalid-argument') {
           log?.warn('Skip damaged bookmark', { file: name, reason: message })
-          broken.set(path, version)
-          onDamaged?.(path)
+          const report = Date.now() - written >= PATIENCE_MS
+          broken.set(path, { version, since: report ? Infinity : written })
+          if (report) onDamaged?.(path)
           continue
         }
         if (!unreadable.has(path)) log?.warn('Cannot read bookmark', { file: name, reason: message })
@@ -128,7 +139,9 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
     damaged = broken
     unreadable = busy
     if (!busy.size) retries = 0
-    else if (open && retries < MAX_RETRIES) schedule(1000 * 2 ** retries++)
+    if (!open) return
+    if (busy.size && retries < MAX_RETRIES) schedule(1000 * 2 ** retries++)
+    else if ([...broken.values()].some(b => b.since < Infinity)) schedule(PATIENCE_MS)
   }
 
   const store = async (path: string, host: Host, original?: PlistDict): Promise<void> => {
@@ -164,8 +177,12 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
   /** Runs a change of the given bookmarks and publishes whatever part of it succeeded. */
   const change = <T>(uuids: string[] | undefined, fn: () => Promise<T>): Promise<T> => mutex.run(async () => {
     try {
+      await refresh(uuids).catch(() => {
+        // On Windows a removed folder stays in place, without access, as long as it is watched.
+        stopWatching()
+        return patiently(10, () => refresh(uuids))
       // A missing folder is created by the first write.
-      await refresh(uuids).catch(e => { if (toBackendError(e).code !== 'local-not-found') throw toBackendError(e, { path: directory, fallback: 'local-io' }) })
+      }).catch(e => { if (toBackendError(e).code !== 'local-not-found') throw toBackendError(e, { path: directory, fallback: 'local-io' }) })
       publish()
       return await fn()
     } finally {
@@ -176,12 +193,12 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
 
   const reload = () => { void change(undefined, async () => {}).catch(e => { log?.warn('Cannot read bookmarks', { directory, reason: toBackendError(e).message }) }) }
   const schedule = (delay: number) => { clearTimeout(timer); timer = setTimeout(reload, delay).unref() }
+  const stopWatching = () => { watcher?.close(); watcher = undefined }
   /** Not every system reports that the watched folder was removed, and a new one of the same name needs a new watcher. */
   const watchFolder = async (): Promise<void> => {
     const id = await stat(directory).then(info => info.ino, () => undefined)
     if (!open || watcher && id === watched) return
-    watcher?.close()
-    watcher = undefined
+    stopWatching()
     if (id === undefined) return
     try {
       const current = watcher = watch(directory, { persistent: false }, () => schedule(SETTLE_MS))
@@ -203,8 +220,7 @@ export function createCollection(directory: string, { log, onDamaged, recent }: 
     close() {
       open = false
       clearTimeout(timer)
-      watcher?.close()
-      watcher = undefined
+      stopWatching()
       listeners.clear()
     },
     save: input => change([input.uuid], async () => {

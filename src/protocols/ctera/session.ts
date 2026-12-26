@@ -218,7 +218,7 @@ export class CteraSession extends WebDavSession {
     if (version.versionId === undefined) throw new BackendError('invalid-argument', 'This is not a previous version', { path: version.path })
     const response = await this.request({ url: this.urlFor({ path: version.versionId, type: 'file' }), ...withSignal(signal) })
     const length = response.header('content-length')
-    await this.upload({ url: this.urlFor({ path: version.path, type: 'file' }), source: response.body, ...(length !== undefined && { size: Number(length) }), ...withSignal(signal) })
+    await this.write({ path: version.path, type: 'file' }, response.body, { ...(length !== undefined && { size: Number(length) }), ...withSignal(signal) })
   }
 
   // ---- public links

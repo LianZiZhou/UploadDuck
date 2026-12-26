@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { CdnDistribution } from '../../core/contracts/index.ts'
+import type { CdnDistribution, SessionContext } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { child, parseXml, textOf } from '../../core/net/xml.ts'
@@ -35,10 +35,13 @@ export async function readWebsite(s3: S3Access, bucket: string, signal?: AbortSi
   }
 }
 
-export async function writeWebsite(s3: S3Access, bucket: string, wanted: CdnDistribution, signal?: AbortSignal): Promise<CdnDistribution> {
+export async function writeWebsite(s3: S3Access, context: SessionContext, bucket: string, wanted: CdnDistribution, signal?: AbortSignal): Promise<CdnDistribution> {
   const current = await configuration(s3, bucket, signal)
   const common = { bucket, query: { website: '' }, ...(signal && { signal }) }
   if (!wanted.enabled) {
+    // A bucket has no website that is switched off: its configuration is deleted.
+    if (['RoutingRules', 'RedirectAllRequestsTo'].some(name => child(current, name))
+      && !await context.login.confirm('Disable website', `The website configuration of ${bucket} contains redirection rules, which are deleted with it. Disable it anyway?`, { ok: 'Disable' })) throw new BackendError('canceled')
     if (current) await s3.send({ ...common, method: 'DELETE' })
     return readWebsite(s3, bucket, signal)
   }

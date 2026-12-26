@@ -63,6 +63,8 @@ export function Dialog(p: DialogProps): ReactNode {
     e.stopPropagation()
     if (e.defaultPrevented || e.nativeEvent.isComposing) return
     const target = e.target as HTMLElement
+    // The key that opened the dialog may still be held down.
+    if (e.key === 'Enter' && e.repeat && !(target instanceof HTMLTextAreaElement)) { e.preventDefault(); return }
     if (e.key === 'Escape') p.onClose()
     else if (e.key === 'Enter' && !e.altKey && !(target instanceof HTMLTextAreaElement) && !(target instanceof HTMLButtonElement) && !(target instanceof HTMLAnchorElement)) submit()
     else if (e.key === 'Tab' && !e.ctrlKey) {

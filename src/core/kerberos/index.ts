@@ -1,0 +1,94 @@
+import type { Logger } from '../contracts/context.ts'
+import { BackendError } from '../errors.ts'
+import { readCaches } from './ccache.ts'
+import type { CredentialCache } from './ccache.ts'
+import { loadConfig, realmOfHost } from './config.ts'
+import type { KerberosConfig } from './config.ts'
+import { systemEnvironment } from './environment.ts'
+import type { Call, Environment } from './environment.ts'
+import { KerberosInitiator } from './gss.ts'
+import type { Initiator } from './gss.ts'
+import { formatPrincipal } from './messages.ts'
+import { SpnegoInitiator } from './spnego.ts'
+import { cachedTicket, forwardedTicket, loginTicket, serviceTicket } from './tickets.ts'
+import type { Service } from './tickets.ts'
+
+/**
+ * Kerberos 5 client that logs in to services with the ticket the user got from `kinit`. It never asks for a password and
+ * never changes the credential cache. Tickets and keys are not logged.
+ */
+export type { Initiator } from './gss.ts'
+export type { Environment } from './environment.ts'
+
+export interface KerberosOptions {
+  log: Logger
+  /** Realm of the server. By default it comes from the configuration, the KDC or DNS. */
+  realm?: string
+  /** Wrap the tokens in SPNEGO, as HTTP `Negotiate` requires. */
+  spnego?: boolean
+  /** Let the server act on behalf of the user. The login goes on without when the ticket does not permit it. */
+  delegate?: boolean
+  signal?: AbortSignal
+  /** Milliseconds to wait for each answer of a KDC, 10 seconds by default. */
+  timeout?: number
+  /** Replaces settings of the computer in tests. */
+  environment?: Partial<Environment>
+}
+
+export interface TicketStatus {
+  /** There is a valid ticket, so that a login is worth trying. */
+  usable: boolean
+  /** Owner of the ticket, e.g. `duck@EXAMPLE.NET`. */
+  user?: string
+  /** Why no ticket can be used. */
+  reason?: string
+}
+
+/** Whether the user has a ticket to log in to a service, given as `host@files.example.net`. Only reads local files and never rejects. */
+export async function ticketStatus(service: string, options: KerberosOptions): Promise<TicketStatus> {
+  try {
+    const target = parseService(service, options.realm)
+    const call = createCall(options)
+    const { cache } = await selectCache(target, call)
+    const user = formatPrincipal(cache.principal)
+    if (cachedTicket(cache, target, target.host, call)) return { usable: true, user }
+    const login = loginTicket(cache, call)
+    return 'reason' in login ? { usable: false, user, reason: login.reason } : { usable: true, user }
+  } catch (e) {
+    return { usable: false, reason: (e as Error).message }
+  }
+}
+
+/** Prepares the login to a service, given as `host@files.example.net` or `HTTP@www.example.net`. May ask the KDC for a ticket. */
+export async function createInitiator(service: string, options: KerberosOptions): Promise<Initiator> {
+  const target = parseService(service, options.realm)
+  const call = createCall(options)
+  const { cache, config } = await selectCache(target, call)
+  const { credential, clock } = await serviceTicket(cache, target, config, call)
+  const forwarded = options.delegate ? await forwardedTicket(cache, clock, config, call) : undefined
+  if (options.delegate && !forwarded) options.log.warn('The Kerberos ticket cannot be delegated')
+  const kerberos = new KerberosInitiator(credential, { now: call.environment.now() + clock.offset, ...(forwarded && { forwarded }) })
+  return options.spnego ? new SpnegoInitiator(kerberos) : kerberos
+}
+
+function createCall({ log, signal, timeout = 10_000, environment }: KerberosOptions): Call {
+  return { log, timeout, environment: { ...systemEnvironment(), ...environment }, ...(signal && { signal }) }
+}
+
+function parseService(text: string, realm?: string): Service {
+  const at = text.indexOf('@')
+  const service = text.slice(0, at), host = text.slice(at + 1).toLowerCase().replace(/\.$/, '')
+  if (at < 1 || !host || /[/@\s]/.test(host)) throw new BackendError('invalid-argument', `${text} is not the name of a service`)
+  return { service, host, ...(realm && { realm }) }
+}
+
+/** Of several caches the one with a user in the realm of the service. */
+async function selectCache(target: Service, call: Call): Promise<{ cache: CredentialCache; config: KerberosConfig }> {
+  const config = await loadConfig(call.environment)
+  const caches = await readCaches(config, call.environment)
+  const realm = target.realm ?? realmOfHost(config, target.host)
+  const usable = caches.filter(c => !('reason' in loginTicket(c, call)))
+  const cache = usable.find(c => c.principal.realm === realm) ?? usable[0] ?? caches[0]
+  if (!cache) throw new BackendError('login-failure', 'No Kerberos ticket was found. Get one with kinit.')
+  return { cache, config }
+}

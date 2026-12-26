@@ -27,7 +27,9 @@ const CLIENT_VERSION = 'rods4.3.2'
 const MAX_HEADER = 1088
 /** Milliseconds. */
 const CLOSE_TIMEOUT = 2000
-const MAX_MESSAGE = 256 * 1024 * 1024
+/** Bytes of the packed part of a message. The largest are pages of a query, with 256 rows of a few thousand characters. */
+const MAX_MESSAGE = 32 * 1024 * 1024
+const MAX_DETAIL = 500
 
 export type Version = readonly [number, number, number]
 interface Message { type: string; info: number; body: Buffer; error: Buffer; stream: Buffer }
@@ -37,6 +39,8 @@ export interface CallOptions {
   signal?: AbortSignal | undefined
   /** Sent after the message. */
   stream?: Buffer
+  /** Largest number of raw bytes that may come with the reply. */
+  expect?: number
   /** The server may need long; there is no timeout, and cancelling drops the connection. */
   patient?: boolean
   /** Remote path for error messages. */
@@ -125,15 +129,15 @@ export class IrodsConnection {
 
   destroy(): void { this.#wire.destroy() }
 
-  async #exchange(api: ApiName, body: string, { stream, patient = false, path }: CallOptions): Promise<Reply> {
-    this.#transcript('request', `${api}${path === undefined ? '' : ` ${path}`}${stream ? ` (${stream.length} bytes)` : ''}`)
+  async #exchange(api: ApiName, body: string, { stream, expect = 0, patient = false, path }: CallOptions): Promise<Reply> {
+    this.#transcript('request', `${api}${path === undefined ? '' : ` ${printable(path)}`}${stream ? ` (${stream.length} bytes)` : ''}`)
     await this.#send('RODS_API_REQ', body, API[api], stream)
-    let message = await this.#receive(patient)
+    let message = await this.#receive(patient, expect)
     while (message.info === COLL_STAT) {
       const acknowledgement = Buffer.alloc(4)
       acknowledgement.writeInt32BE(COLL_STAT_REPLY)
       await this.#wire.write(acknowledgement)
-      message = await this.#receive(patient)
+      message = await this.#receive(patient, expect)
     }
     if (message.type !== 'RODS_API_REPLY') { this.destroy(); throw unexpected(message.type) }
     this.#transcript('response', `${api} ${message.info}`)
@@ -153,7 +157,7 @@ export class IrodsConnection {
       const offer = this.#parse(message.body)
       const server = textOf(offer, 'result')
       const result = numberOf(offer, 'status') === 1 ? negotiate(policy, server) : undefined
-      this.#transcript('info', `Negotiation: client ${policy}, server ${server}, result ${result ?? 'failure'}`)
+      this.#transcript('info', `Negotiation: client ${policy}, server ${printable(server.slice(0, 64))}, result ${result ?? 'failure'}`)
       await this.#send('RODS_CS_NEG_T', pack('CS_NEG_PI', [['status', result ? 1 : 0], ['result', result ? `cs_neg_result_kw=${result};` : 'CS_NEG_FAILURE']]), 0)
       if (!result) {
         throw new BackendError('ssl-failure', policy === 'CS_NEG_REQUIRE' ? 'The server refuses encrypted connections, which this connection requires'
@@ -170,7 +174,7 @@ export class IrodsConnection {
     const status = numberOf(version, 'status')
     if (status < 0) throw irodsError(status)
     const release = textOf(version, 'relVersion')
-    this.#transcript('response', `RODS_VERSION ${release}`)
+    this.#transcript('response', `RODS_VERSION ${printable(release.slice(0, 64))}`)
     const [, major, minor, patch] = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(release) ?? []
     this.version = [Number(major ?? 0), Number(minor ?? 0), Number(patch ?? 0)]
   }
@@ -188,13 +192,13 @@ export class IrodsConnection {
     if (stream?.length) await this.#wire.write(stream)
   }
 
-  async #receive(patient = false): Promise<Message> {
+  async #receive(patient = false, expect = 0): Promise<Message> {
     try {
       const length = (await this.#wire.read(4, patient)).readInt32BE()
       if (length <= 0 || length > MAX_HEADER) throw new BackendError('interoperability', 'The server does not speak the iRODS protocol')
       const head = unpack((await this.#wire.read(length)).toString('utf8'))
       const [body, error, stream] = ['msgLen', 'errorLen', 'bsLen'].map(name => numberOf(head, name)) as [number, number, number]
-      if (Math.min(body, error, stream) < 0 || Math.max(body, error, stream) > MAX_MESSAGE) throw new BackendError('interoperability', 'The server sent a message of invalid length')
+      if (Math.min(body, error, stream) < 0 || body + error > MAX_MESSAGE || stream > expect) throw new BackendError('interoperability', 'The server sent a message of invalid length')
       return {
         type: textOf(head, 'type'), info: numberOf(head, 'intInfo'),
         body: await this.#wire.read(body), error: await this.#wire.read(error), stream: await this.#wire.read(stream),
@@ -212,7 +216,7 @@ export class IrodsConnection {
   }
 
   #detail(data: Buffer): string | undefined {
-    try { return textOf(childOf(this.#parse(data), 'RErrMsg_PI'), 'msg').trim() || undefined } catch { return undefined }
+    try { return printable(textOf(childOf(this.#parse(data), 'RErrMsg_PI'), 'msg')).trim().slice(0, MAX_DETAIL) || undefined } catch { return undefined }
   }
 }
 
@@ -232,4 +236,7 @@ function negotiate(client: Policy, server: string): 'CS_NEG_USE_SSL' | 'CS_NEG_U
   return policies.includes('CS_NEG_REQUIRE') ? undefined : 'CS_NEG_USE_TCP'
 }
 
-function unexpected(type: string): BackendError { return new BackendError('interoperability', `Unexpected message ${type.slice(0, 64)} from the server`) }
+/** On one line, without the control characters that names and messages may contain. */
+function printable(text: string): string { return text.replace(/[\x00-\x1f\x7f]+/g, ' ') }
+
+function unexpected(type: string): BackendError { return new BackendError('interoperability', `Unexpected message ${printable(type.slice(0, 64))} from the server`) }

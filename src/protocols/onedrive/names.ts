@@ -1,5 +1,4 @@
 import { BackendError } from '../../core/errors.ts'
-import { extname } from '../../core/util/paths.ts'
 
 /** Look-alikes for characters that OneDrive and SharePoint refuse in names. */
 const SUBSTITUTES: Record<string, string> = { '"': '\uFF02', '*': '\uFF0A', ':': '\uFF1A', '<': '\uFF1C', '>': '\uFF1E', '?': '\uFF1F', '\\': '\uFF3C', '|': '\uFF5C' }
@@ -33,7 +32,7 @@ export function toSegment(title: string): string { return title.replaceAll('/', 
  * Assigns one path segment to every entry. Names are compared without case. All entries of a clash get their hint
  * appended, so that a name does not depend on the order of the server's reply.
  */
-export function uniqueSegments<T>(entries: T[], name: (entry: T) => string, hint: (entry: T) => string, isFile: (entry: T) => boolean = () => false): Map<string, T> {
+export function uniqueSegments<T>(entries: T[], name: (entry: T) => string, hint: (entry: T) => string): Map<string, T> {
   const counts = new Map<string, number>()
   const key = (entry: T) => toSegment(name(entry)).toLowerCase()
   for (const entry of entries) counts.set(key(entry), (counts.get(key(entry)) ?? 0) + 1)
@@ -41,11 +40,8 @@ export function uniqueSegments<T>(entries: T[], name: (entry: T) => string, hint
   for (const entry of entries) {
     const segment = toSegment(name(entry))
     if (counts.get(key(entry)) === 1) { out.set(segment, entry); continue }
-    // `report.docx` becomes `report (hint).docx`.
-    const extension = isFile(entry) ? extname(segment) : ''
-    const stem = extension ? segment.slice(0, -extension.length - 1) : segment
-    const unique = `${stem} (${toSegment(hint(entry))})`
-    const numbered = (n: number) => `${unique}${n > 1 ? ` ${n}` : ''}${extension && '.' + extension}`
+    const unique = `${segment} (${toSegment(hint(entry))})`
+    const numbered = (n: number) => `${unique}${n > 1 ? ` ${n}` : ''}`
     let n = 1
     while (out.has(numbered(n))) n++
     out.set(numbered(n), entry)

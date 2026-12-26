@@ -61,7 +61,8 @@ export function attributesOf(file: B2File): ItemAttributes {
   const checksum = checksumOf(file)
   const { mode, algorithm } = file.serverSideEncryption ?? {}
   return {
-    size: Number(file.contentLength), modified: /^\d+$/.test(source) ? Number(source) : uploaded, created: uploaded,
+    // Every version has an id of its own.
+    etag: file.fileId, size: Number(file.contentLength), modified: /^\d+$/.test(source) ? Number(source) : uploaded, created: uploaded,
     ...(checksum && { checksum }), ...(file.contentType && { contentType: file.contentType }), metadata: metadataOf(file.fileInfo),
     ...(algorithm && { encryption: { algorithm: mode === 'SSE-C' ? 'SSE-C' : algorithm } }),
   }

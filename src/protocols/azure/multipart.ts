@@ -1,10 +1,13 @@
 import { randomInt } from 'node:crypto'
 import type { Readable } from 'node:stream'
 import type { MultipartFeature, MultipartUpload, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
+import type { HttpResponse } from '../../core/net/http.ts'
 import { child, childrenOf, textOf } from '../../core/net/xml.ts'
-import { blobName, LONG_TIMEOUT } from './client.ts'
+import { blobName, LONG_TIMEOUT, sibling } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
+import { copyBlob } from './copy.ts'
+import { renamePath } from './datalake.ts'
 import { azureCode, isCode } from './errors.ts'
 import { md5Base64 } from './properties.ts'
 import { Splitter, sendPiece, uploadResult } from './transfer.ts'
@@ -17,7 +20,7 @@ const MIB = 1024 * 1024
  * sent again, and they tell which staged blocks belong together. All ids of a blob need the same length; 36 characters are
  * what the SDKs of Microsoft use.
  */
-const BLOCK_ID = /^(ud([0-9a-z]{9})[0-9a-z]{18})-(\d{6})$/
+const BLOCK_ID = /^(ud[0-9a-z]{27})-(\d{6})$/
 
 export function newUploadId(now = Date.now()): string {
   const random = Array.from({ length: 18 }, () => randomInt(36).toString(36)).join('')
@@ -26,13 +29,15 @@ export function newUploadId(now = Date.now()): string {
 export function blockId(upload: string, number: number): string {
   return Buffer.from(`${upload}-${String(number).padStart(6, '0')}`).toString('base64')
 }
-function parseBlockId(id: string): { upload: string; createdAt: number; number: number } | undefined {
+function parseBlockId(id: string): { upload: string; number: number } | undefined {
   const match = BLOCK_ID.exec(Buffer.from(id, 'base64').toString('latin1'))
-  return match ? { upload: match[1]!, createdAt: parseInt(match[2]!, 36), number: Number(match[3]) } : undefined
+  return match ? { upload: match[1]!, number: Number(match[2]) } : undefined
 }
 
 export interface Block { id: string; size: number }
 export interface BlockList { committed: Block[]; uncommitted: Block[] }
+/** Header of requests to a blob with a lease. */
+export const leaseHeader = (headers: Record<string, string> = {}): Record<string, string> => { const lease = headers['x-ms-lease-id']; return lease ? { 'x-ms-lease-id': lease } : {} }
 
 export async function blockList(client: AzureClient, name: BlobName, signal?: AbortSignal): Promise<BlockList> {
   try {
@@ -45,53 +50,83 @@ export async function blockList(client: AzureClient, name: BlobName, signal?: Ab
   }
 }
 
-/** Whether there is a file apart from staged blocks. Files stored with a single request have no committed blocks. */
-async function isCommitted(client: AzureClient, name: BlobName, list: BlockList, signal?: AbortSignal): Promise<boolean> {
-  if (list.committed.length) return true
-  return client.head(name, signal).then(() => true, e => { if (isCode(e, 'not-found')) return false; throw e })
-}
+async function exists(client: AzureClient, name: BlobName, signal?: AbortSignal): Promise<boolean> { return (await client.head(name, signal, [404])).status !== 404 }
 
-/** Makes sure that blocks can be staged for `name`. */
-export async function prepareStaging(client: AzureClient, name: BlobName, headers: Record<string, string>, signal?: AbortSignal): Promise<void> {
-  const target = { container: name.container, key: name.key, ...(signal && { signal }) }
+/**
+ * Where to stage the blocks for `name`: usually the blob itself. Append and page blobs and files written with the Data Lake API
+ * take no blocks, and blocks of another program can have ids that rule out ours. The new content then waits under a name of
+ * its own, so that nothing is lost before it is complete.
+ */
+export async function stagingName(client: AzureClient, name: BlobName, upload: string, hierarchical: boolean, signal?: AbortSignal): Promise<BlobName> {
   let list: BlockList
   try {
     list = await blockList(client, name, signal)
   } catch (e) {
     // A signature may permit writing only.
-    if (isCode(e, 'access-denied')) return
+    if (isCode(e, 'access-denied')) return name
     if (!['InvalidBlobType', 'BlobOperationNotSupported'].includes(azureCode(e) ?? '')) throw e
-    // Append and page blobs, and files created with the Data Lake API, do not take blocks until they are replaced.
-    const lease = headers['x-ms-lease-id']
-    await client.send({ ...target, method: 'PUT', headers: { 'x-ms-blob-type': 'BlockBlob', 'x-ms-lease-id': lease } })
-    return
+    return sibling(name, upload)
   }
-  if (list.uncommitted.every(b => b.id.length === blockId(newUploadId(), 1).length)) return
-  // Left behind by another program. They expire after a week and can only be removed earlier together with the file.
-  if (await isCommitted(client, name, list, signal)) throw new BackendError('conflict', 'Another program has not finished uploading this file', { path: `/${name.container}/${name.key}` })
-  await client.send({ ...target, method: 'DELETE' })
+  if (list.uncommitted.some(b => b.id.length !== blockId(upload, 1).length)) return sibling(name, upload)
+  // Nothing tells whether a file without blocks was stored with one request or with the Data Lake API.
+  return hierarchical && !list.committed.length && !list.uncommitted.length && await exists(client, name, signal) ? sibling(name, upload) : name
 }
 
-export async function commitBlocks(client: AzureClient, name: BlobName, blocks: { from: 'Committed' | 'Uncommitted' | 'Latest'; id: string }[], headers: Record<string, string>, signal?: AbortSignal) {
-  return client.send({
+/** Puts the complete blob `staged` in the place of `name`. */
+export async function publishBlob(client: AzureClient, staged: BlobName, name: BlobName, hierarchical: boolean, signal?: AbortSignal): Promise<HttpResponse> {
+  try {
+    if (hierarchical) await renamePath(client, staged, name, { folder: false, overwrite: true, ...(signal && { signal }) })
+    else await copyBlob(client, staged, name, { overwrite: true, ...(signal && { signal }) })
+  } catch (e) {
+    const error = toBackendError(e)
+    throw new BackendError(error.code, `The uploaded file could not replace the existing one and is now called ${staged.key}: ${error.message}`, { path: `/${name.container}/${name.key}`, cause: e })
+  }
+  if (!hierarchical) await client.remove({ ...staged, ...(signal && { signal }) })
+  return client.head(name, signal)
+}
+
+/** `check` looks for the result after a lost answer; needed when `headers` contain a condition that only holds once. */
+export async function commitBlocks(client: AzureClient, name: BlobName, blocks: { from: 'Committed' | 'Uncommitted' | 'Latest'; id: string }[], headers: Record<string, string>, signal?: AbortSignal, check?: () => Promise<HttpResponse | undefined>): Promise<HttpResponse> {
+  const request = {
     method: 'PUT', container: name.container, key: name.key, query: { comp: 'blocklist' }, timeout: LONG_TIMEOUT, ...(signal && { signal }),
     headers: { ...headers, 'content-type': 'application/xml' },
     body: `<?xml version="1.0" encoding="utf-8"?><BlockList>${blocks.map(b => `<${b.from}>${b.id}</${b.from}>`).join('')}</BlockList>`,
-  })
+  }
+  return check ? client.once(request, check) : client.send(request)
+}
+
+/** Assembles the blocks staged at `staged` to the file `name`. */
+export async function storeBlocks(client: AzureClient, staged: BlobName, name: BlobName, ids: string[], headers: Record<string, string>, hierarchical: boolean, signal?: AbortSignal): Promise<HttpResponse> {
+  // `Latest` also finds blocks that were committed by an attempt whose answer got lost.
+  const blocks = ids.map(id => ({ from: 'Latest' as const, id }))
+  if (staged.key === name.key) return commitBlocks(client, name, blocks, headers, signal)
+  // The lease belongs to the file that is replaced.
+  const { 'x-ms-lease-id': _lease, ...rest } = headers
+  await commitBlocks(client, staged, blocks, rest, signal)
+  return publishBlob(client, staged, name, hierarchical, signal)
 }
 
 /** Drops the staged blocks of `upload`. They cannot be removed separately once the file exists, and then expire after a week. */
 export async function discardBlocks(client: AzureClient, name: BlobName, upload: string, signal?: AbortSignal): Promise<void> {
   const list = await blockList(client, name, signal)
-  if (!list.uncommitted.length || !list.uncommitted.every(b => parseBlockId(b.id)?.upload === upload) || await isCommitted(client, name, list, signal)) return
+  if (list.committed.length || !list.uncommitted.length || !list.uncommitted.every(b => parseBlockId(b.id)?.upload === upload) || await exists(client, name, signal)) return
   try {
-    await client.send({ method: 'DELETE', container: name.container, key: name.key, ...(signal && { signal }) })
+    // A file that somebody else completes in this moment is newer than the condition allows.
+    await client.remove({ ...name, headers: { 'if-unmodified-since': new Date(Date.now() - 3_600_000).toUTCString() }, ...(signal && { signal }) })
   } catch (e) {
-    if (!isCode(e, 'not-found')) throw e
+    if (!isCode(e, 'not-found', 'conflict')) throw e
   }
 }
 
-export interface MultipartSettings { threshold: number; partSize: number; headers(path: string, options: WriteOptions): Record<string, string> }
+export interface MultipartSettings { threshold: number; partSize: number; hierarchical: boolean; headers(path: string, options: WriteOptions): Record<string, string> }
+
+/** What an upload has to remember: the headers for the finished blob, and the name for the blocks when it is not that of the file. */
+interface State { headers: Record<string, string>; staged?: string }
+const stateOf = (upload: MultipartUpload): State => JSON.parse(upload.state?.azure ?? '{"headers":{}}') as State
+function stagedName(upload: MultipartUpload): BlobName {
+  const name = blobName(upload.file), { staged } = stateOf(upload)
+  return staged === undefined ? name : { container: name.container, key: staged }
+}
 
 export function multipartFeature(client: AzureClient, settings: MultipartSettings): MultipartFeature {
   return {
@@ -102,27 +137,20 @@ export function multipartFeature(client: AzureClient, settings: MultipartSetting
     partSize: size => Math.max(MIB, settings.partSize, Math.ceil(size / MAX_BLOCKS / MIB) * MIB),
 
     async create(file, options): Promise<MultipartUpload> {
-      const headers = settings.headers(file.path, options)
-      await prepareStaging(client, blobName(file), headers, options.signal)
-      const createdAt = Date.now()
-      return { id: newUploadId(createdAt), file: { path: file.path, type: 'file' }, createdAt, state: headers }
-    },
-
-    async pending(file, options): Promise<MultipartUpload[]> {
-      const { uncommitted } = await blockList(client, blobName(file), options?.signal)
-      const uploads = new Map(uncommitted.flatMap(b => { const id = parseBlockId(b.id); return id ? [[id.upload, id.createdAt] as const] : [] }))
-      return [...uploads].map(([id, createdAt]) => ({ id, createdAt, file: { path: file.path, type: 'file' as const }, state: settings.headers(file.path, {}) }))
-        .sort((a, b) => b.createdAt - a.createdAt)
+      const headers = settings.headers(file.path, options), createdAt = Date.now(), id = newUploadId(createdAt), name = blobName(file)
+      const { key } = await stagingName(client, name, id, settings.hierarchical, options.signal)
+      const state: State = { headers, ...(key !== name.key && { staged: key }) }
+      return { id, file: { path: file.path, type: 'file' }, createdAt, state: { azure: JSON.stringify(state) } }
     },
 
     async uploadPart(upload, number, source: Readable, part): Promise<UploadedPart> {
-      const name = blobName(upload.file), id = blockId(upload.id, number)
-      const splitter = new Splitter(source)
+      const name = stagedName(upload), id = blockId(upload.id, number)
+      const splitter = new Splitter(source, part.signal)
       try {
         await sendPiece(client, {
           method: 'PUT', container: name.container, key: name.key, query: { comp: 'block', blockid: id }, ...(part.signal && { signal: part.signal }),
           headers: {
-            'x-ms-lease-id': upload.state?.['x-ms-lease-id'],
+            ...(name.key === blobName(upload.file).key && leaseHeader(stateOf(upload).headers)),
             'content-md5': part.checksum?.algorithm === 'md5' ? md5Base64(part.checksum.hash) : undefined,
           },
         }, splitter.last(part.size))
@@ -131,7 +159,7 @@ export function multipartFeature(client: AzureClient, settings: MultipartSetting
     },
 
     async listParts(upload, options): Promise<UploadedPart[]> {
-      const { uncommitted } = await blockList(client, blobName(upload.file), options?.signal)
+      const { uncommitted } = await blockList(client, stagedName(upload), options?.signal)
       return uncommitted.flatMap(b => {
         const id = parseBlockId(b.id)
         return id?.upload === upload.id ? [{ number: id.number, size: b.size, etag: b.id }] : []
@@ -139,13 +167,12 @@ export function multipartFeature(client: AzureClient, settings: MultipartSetting
     },
 
     async complete(upload, parts, options): Promise<WriteResult> {
-      const headers = upload.state ?? {}
+      const { headers } = stateOf(upload), staged = stagedName(upload), name = blobName(upload.file)
       const sorted = [...parts].sort((a, b) => a.number - b.number)
-      // `Latest` also finds blocks that were committed by an attempt whose answer got lost.
-      const response = await commitBlocks(client, blobName(upload.file), sorted.map(p => ({ from: 'Latest', id: blockId(upload.id, p.number) })), headers, options?.signal)
+      const response = await storeBlocks(client, staged, name, sorted.map(p => blockId(upload.id, p.number)), headers, settings.hierarchical, options?.signal)
       return uploadResult(upload.file.path, response, headers, sorted.reduce((sum, p) => sum + p.size, 0))
     },
 
-    abort: (upload, options) => discardBlocks(client, blobName(upload.file), upload.id, options?.signal),
+    abort: (upload, options) => discardBlocks(client, stagedName(upload), upload.id, options?.signal),
   }
 }

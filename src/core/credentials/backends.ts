@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import type { AsyncEntry } from '@napi-rs/keyring'
 import type { PlatformServices } from '../contracts/services.ts'
 import { jsonFile } from '../preferences/files.ts'
+import { Mutex } from '../util/async.ts'
 
 /** One place that keeps secrets. Tests inject a fake one. */
 export interface SecretBackend {
@@ -49,12 +50,18 @@ export function splitting(backend: SecretBackend, limit: number): SecretBackend 
   }
   return {
     async get(service, account) {
-      const value = await backend.get(service, account)
-      const head = header(value)
-      if (!head) return value
-      let secret = ''
-      for (let n = 0; n < head.count; n++) secret += await backend.get(service, part(account, head.id, n)) ?? ''
-      return secret.length === head.length ? secret : undefined
+      let value = await backend.get(service, account)
+      for (;;) {
+        const head = header(value)
+        if (!head) return value
+        let secret = ''
+        for (let n = 0; n < head.count; n++) secret += await backend.get(service, part(account, head.id, n)) ?? ''
+        if (secret.length === head.length) return secret
+        // The command line client or the application may have replaced it meanwhile.
+        const next = await backend.get(service, account)
+        if (next === value) return undefined
+        value = next
+      }
     },
     async set(service, account, secret) {
       const old = header(await backend.get(service, account))
@@ -106,6 +113,12 @@ export function fileBackend(path: string, { platform, plaintext, onPlaintext }: 
   const session = new Map<string, string>()
   let warned = false
   const key = (service: string, account: string) => `${service}\n${account}`
+  const remove = async (id: string) => {
+    session.delete(id)
+    const entries = await file.read()
+    if (!entries || !Object.hasOwn(entries, id)) return
+    await file.update(current => { const { [id]: _, ...rest } = current; return rest as Record<string, FileEntry> })
+  }
   return {
     async get(service, account) {
       const id = key(service, account)
@@ -119,19 +132,28 @@ export function fileBackend(path: string, { platform, plaintext, onPlaintext }: 
     async set(service, account, secret) {
       const id = key(service, account)
       const encrypted = platform?.encrypt !== undefined
-      if (!encrypted && !plaintext()) { session.set(id, secret); return }
+      if (!encrypted && !plaintext()) {
+        // An older one in the file would come back after a restart.
+        await remove(id)
+        session.set(id, secret)
+        return
+      }
       if (!encrypted && !warned) { warned = true; onPlaintext?.() }
       const entry: FileEntry = platform?.encrypt ? { cipher: await platform.encrypt(secret) } : { plain: secret }
       await file.update(current => ({ ...current, [id]: entry }) as Record<string, FileEntry>)
       session.delete(id)
     },
-    async delete(service, account) {
-      const id = key(service, account)
-      session.delete(id)
-      const entries = await file.read()
-      if (!entries || !Object.hasOwn(entries, id)) return
-      await file.update(current => { const { [id]: _, ...rest } = current; return rest as Record<string, FileEntry> })
-    },
+    delete: (service, account) => remove(key(service, account)),
+  }
+}
+
+/** Runs one operation at a time, since some consist of several steps. */
+export function serialized(backend: SecretBackend): SecretBackend {
+  const mutex = new Mutex()
+  return {
+    get: (service, account) => mutex.run(() => backend.get(service, account)),
+    set: (service, account, secret) => mutex.run(() => backend.set(service, account, secret)),
+    delete: (service, account) => mutex.run(() => backend.delete(service, account)),
   }
 }
 
@@ -144,7 +166,12 @@ export function withFallback(first: SecretBackend, second: SecretBackend, onErro
       return value ?? second.get(service, account)
     },
     async set(service, account, secret) {
-      try { await first.set(service, account, secret) } catch (e) { onError(e); return second.set(service, account, secret) }
+      try { await first.set(service, account, secret) } catch (e) {
+        onError(e)
+        await second.set(service, account, secret)
+        // The old one would be found first.
+        return first.delete(service, account).catch(() => undefined)
+      }
       await second.delete(service, account)
     },
     async delete(service, account) {

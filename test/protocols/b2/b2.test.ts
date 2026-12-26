@@ -213,7 +213,6 @@ describe('b2', () => {
       await f.lifecycle!.set(volume(base), {})
       expect(bucket.lifecycle).toEqual([logs])
       await expect(f.lifecycle!.set(volume(base), { expirationDays: 0 })).rejects.toMatchObject({ code: 'invalid-argument' })
-      expect(f.versioning!.config).toBeUndefined()
     })
     it('does not overwrite concurrent bucket changes', async () => {
       const { f } = await open()

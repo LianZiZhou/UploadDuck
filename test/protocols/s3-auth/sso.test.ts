@@ -1,15 +1,14 @@
 import { createHash } from 'node:crypto'
-import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { promisify } from 'node:util'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import type { OAuthService } from '../../../src/core/contracts/index.ts'
+import { BackendError } from '../../../src/core/errors.ts'
 import { awsLogin, clearSharedProviders } from '../../../src/protocols/s3/auth/index.ts'
 import { authEnv, awsFolder, variant } from './support/env.ts'
 import { loadModel, serveJson } from './support/model.ts'
 import type { MockService, Reply } from './support/model.ts'
-import { PYTHON, hasPython } from './support/python.ts'
+import { hasPython } from './support/python.ts'
 
 const START = 'https://corp.awsapps.com/start'
 const CONFIG = `[sso-session corp]\nsso_start_url = ${START}\nsso_region = us-east-1\nsso_registration_scopes = sso:account:access\n[profile sso]\nsso_session = corp\nsso_account_id = 222222222222\nsso_role_name = Writer\nregion = eu-west-3\n[profile legacy]\nsso_start_url = ${START}\nsso_region = us-east-1\nsso_account_id = 111111111111\nsso_role_name = Reader\n`
@@ -59,7 +58,11 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
     aws.calls.length = 0
     folder = awsFolder({ config: CONFIG })
   })
-  afterEach(() => { folder.remove(); expect(aws.problems).toEqual([]) })
+  /** The files of the AWS CLI with their contents. */
+  const files = () => Object.fromEntries((readdirSync(folder.path, { recursive: true, withFileTypes: true })).filter(f => f.isFile()).map(f => [f.name, readFileSync(join(f.parentPath, f.name), 'utf8')]))
+  let untouched: Record<string, string>
+  beforeEach(() => { untouched = files() })
+  afterEach(() => { try { expect(files()).toEqual(untouched) } finally { folder.remove() } expect(aws.problems).toEqual([]) })
 
   const options = () => ({ 's3.sso.endpoint': aws.url, 's3.sso-oidc.endpoint': aws.url })
   let opened: URL[] = []
@@ -74,9 +77,16 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
       return change({ code: 'the-code', state: opening.searchParams.get('state')! })
     },
   })
-  const cached = (name: string) => JSON.parse(readFileSync(join(folder.path, 'sso', 'cache', sha1(name) + '.json'), 'utf8')) as Record<string, string>
+  /** What `aws sso login` leaves. */
+  const cliToken = (token: Record<string, string> = {}) => {
+    const file = join(folder.path, 'sso', 'cache', sha1('corp') + '.json')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ startUrl: START, region: 'us-east-1', accessToken: 'from-cli', expiresAt: '2099-01-01T00:00:00Z', clientId: 'client', clientSecret: 'client-secret', registrationExpiresAt: '2099-01-01T00:00:00Z', refreshToken: 'cli-refresh', ...token }))
+    untouched = files()
+  }
+  const operations = () => aws.calls.splice(0).map(c => c.operation)
 
-  test('signs in with PKCE for a profile and shares the token with botocore', async () => {
+  test('signs in with PKCE for a profile and keeps the token in the credential store', async () => {
     const { host, descriptor, context } = authEnv(folder.path, { options: options(), oauth: browser() }, variant('aws-profile'))
     const provider = awsLogin(host, descriptor, context).provider({ username: 'sso' })!
     expect((await provider.get()).accessKeyId).toBe('ASIA-222222222222-Writer')
@@ -88,38 +98,60 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
       state: expect.stringMatching(/^[\w-]{32}$/), code_challenge: expect.stringMatching(/^[\w-]{43}$/), code_challenge_method: 'S256',
     })
     expect(aws.calls[0]!.input).toMatchObject({ clientType: 'public', redirectUris: ['http://127.0.0.1/oauth/callback'], issuerUrl: START, scopes: ['sso:account:access'] })
-    expect(readdirSync(join(folder.path, 'sso', 'cache'))).toEqual([sha1('corp') + '.json'])
-    // The AWS SDK for Python must find and accept our cache file: it has no way to sign in by itself.
-    const script = `import boto3, json\nc = boto3.Session(profile_name='sso').get_credentials().get_frozen_credentials()\nprint(json.dumps(c.access_key))`
-    const home = dirname(folder.path)
-    const { stdout } = await promisify(execFile)(PYTHON, ['-c', script], { env: { ...process.env, HOME: home, USERPROFILE: home, AWS_ENDPOINT_URL_SSO: aws.url, AWS_ENDPOINT_URL_SSO_OIDC: aws.url } })
-    expect(JSON.parse(stdout)).toBe('ASIA-222222222222-Writer')
+    // After a restart the browser is not needed.
+    expect(context.saved).toEqual([{ username: `us-east-1 ${START}`, password: expect.stringContaining('refresh-'), save: true }])
+    clearSharedProviders()
+    operations()
+    const next = authEnv(folder.path, { options: options(), credentials: context.saved[0]! }, variant('aws-profile'))
+    await awsLogin(next.host, next.descriptor, next.context).provider({ username: 'sso' })!.get()
+    expect(operations()).toEqual(['GetRoleCredentials'])
+    const log = [...context.lines, ...next.context.lines].map(l => l.line).join('\n')
+    for (const secret of ['client-secret', 'refresh-', 'access-']) expect(log).not.toContain(secret)
   })
 
-  test('uses and refreshes a token of the AWS CLI without a browser', async () => {
-    const { host, descriptor, context } = authEnv(folder.path, { options: options() }, variant('aws-profile'))
+  test('uses the token of the AWS CLI while it lasts, but never its refresh token', async () => {
+    const { host, descriptor, context } = authEnv(folder.path, { options: options(), oauth: browser() }, variant('aws-profile'))
+    const get = () => { clearSharedProviders(); return awsLogin(host, descriptor, context).provider({ username: 'sso' })!.get() }
     accessTokens.add('from-cli')
-    issued = 41
-    const file = join(folder.path, 'sso', 'cache', sha1('corp') + '.json')
-    const token = { startUrl: START, region: 'us-east-1', accessToken: 'from-cli', expiresAt: '2099-01-01T00:00:00Z', clientId: 'client', clientSecret: 'client-secret', registrationExpiresAt: '2099-01-01T00:00:00Z', refreshToken: 'refresh-41' }
-    mkdirSync(dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify(token))
-    await awsLogin(host, descriptor, context).provider({ username: 'sso' })!.get()
-    expect(aws.calls.map(c => c.operation)).toEqual(['GetRoleCredentials'])
-    clearSharedProviders()
-    writeFileSync(file, JSON.stringify({ ...token, expiresAt: '2020-01-01T00:00:00Z' }))
-    await awsLogin(host, descriptor, context).provider({ username: 'sso' })!.get()
-    expect(aws.calls.map(c => c.operation)).toEqual(['GetRoleCredentials', 'CreateToken', 'GetRoleCredentials'])
-    expect(cached('corp')).toMatchObject({ accessToken: 'access-42', refreshToken: 'refresh-42', clientId: 'client', registrationExpiresAt: '2099-01-01T00:00:00Z' })
-    // Revoked on the server although not expired: one refresh, then the call is repeated.
-    clearSharedProviders()
+    cliToken()
+    await get()
+    expect(operations()).toEqual(['GetRoleCredentials'])
+    // Revoked although not expired.
     accessTokens.clear()
-    await awsLogin(host, descriptor, context).provider({ username: 'sso' })!.get()
-    expect(cached('corp').accessToken).toBe('access-43')
+    await get()
+    expect(operations()).toEqual(['GetRoleCredentials', 'RegisterClient', 'CreateToken', 'GetRoleCredentials'])
+    for (const wrong of [{ expiresAt: '2020-01-01T00:00:00Z' }, { startUrl: 'https://other.awsapps.com/start' }, { region: 'eu-west-1' }] as Record<string, string>[]) {
+      cliToken(wrong)
+      await get()
+      expect(operations()).toEqual(['RegisterClient', 'CreateToken', 'GetRoleCredentials'])
+    }
+    expect(opened).toHaveLength(4)
+  })
+
+  test('two profiles of one portal renew its token once', async () => {
+    issued = 41
+    const token = { accessToken: 'old', expiresAt: Date.now() - 1000, refreshToken: 'refresh-41', client: { id: 'client', secret: 'client-secret', expiresAt: Date.now() + 86_400_000 } }
+    const { host, descriptor, context } = authEnv(folder.path, { options: options(), credentials: { username: 'x', password: JSON.stringify(token) } }, variant('aws-profile'))
+    const login = awsLogin(host, descriptor, context)
+    await Promise.all(['sso', 'legacy'].map(username => login.provider({ username })!.get()))
+    expect(operations().sort()).toEqual(['CreateToken', 'GetRoleCredentials', 'GetRoleCredentials'])
+    expect(JSON.parse(context.saved.at(-1)!.password!)).toMatchObject({ accessToken: 'access-42', refreshToken: 'refresh-42', client: token.client })
+  })
+
+  test('a canceled sign-in does not hold up the next one', async () => {
+    const stalled: Partial<OAuthService> = { redirect: (_uri, _url, signal) => new Promise((_resolve, reject) => { signal!.addEventListener('abort', () => reject(new BackendError('canceled')), { once: true }) }) }
+    const first = authEnv(folder.path, { options: options(), oauth: stalled }, variant('aws-profile'))
+    const abort = new AbortController()
+    const pending = awsLogin(first.host, first.descriptor, first.context).provider({ username: 'sso' })!.get(abort.signal)
+    const second = authEnv(folder.path, { options: options(), oauth: browser() }, variant('aws-profile'))
+    const waiting = awsLogin(second.host, second.descriptor, second.context).provider({ username: 'legacy' })!.get()
+    setTimeout(() => abort.abort(), 100)
+    await expect(pending).rejects.toMatchObject({ code: 'canceled' })
+    expect((await waiting).accessKeyId).toBe('ASIA-111111111111-Reader')
   })
 
   test('manual setup asks for portal, region, account and permission set and remembers them', async () => {
-    folder.remove(); folder = awsFolder()
+    folder.remove(); folder = awsFolder(); untouched = {}
     const { host, descriptor, context } = authEnv(folder.path, {
       options: options(), oauth: browser(),
       answers: [{ username: 'https://ssoins-1.portal.eu-north-1.app.aws' }, { username: 'eu-north-1' }, { username: '222222222222' }, { username: 'Writer' }],
@@ -135,8 +167,10 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
     expect(host.custom).toEqual({ sso_start_url: 'https://ssoins-1.portal.eu-north-1.app.aws', sso_region: 'eu-north-1', sso_account_id: '222222222222', sso_role_name: 'Writer' })
     // After a restart nothing is asked and the cached token is used.
     clearSharedProviders()
-    await awsLogin(host, descriptor, context).provider({})!.get()
-    expect(context.prompts).toHaveLength(4)
+    const next = authEnv(folder.path, { options: options(), oauth: browser(), credentials: context.saved.at(-1)! }, variant('aws-sso'))
+    Object.assign(next.host, { custom: host.custom })
+    await awsLogin(next.host, next.descriptor, next.context).provider({})!.get()
+    expect(next.context.prompts).toEqual([])
     expect(opened).toHaveLength(1)
   })
 
@@ -144,8 +178,6 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
     const { host, descriptor, context } = authEnv(folder.path, { options: options(), oauth: browser(), answers: [{ username: 'legacy' }] }, variant('aws-sso'))
     expect((await awsLogin(host, descriptor, context).provider({})!.get()).accessKeyId).toBe('ASIA-111111111111-Reader')
     expect(context.prompts[0]!.fields.username!.choices!.map(c => c.id)).toEqual(['sso', 'legacy'])
-    // Profiles without sso-session are cached under their start URL.
-    expect(cached(START).startUrl).toBe(START)
     accounts = accounts.slice(0, 1)
     const second = authEnv(folder.path, { options: { ...options(), sso_start_url: START, sso_region: 'us-east-1' }, oauth: browser() }, variant('aws-sso'))
     expect((await awsLogin(second.host, second.descriptor, second.context).provider({})!.get()).accessKeyId).toBe('ASIA-111111111111-Reader')
@@ -161,6 +193,17 @@ describe.skipIf(!hasPython)('IAM Identity Center', () => {
     expect(context.confirms).toEqual([expect.stringContaining('ABCD-EFGH')])
     expect(aws.count('CreateToken')).toBe(3)
     expect(aws.calls[0]!.input.redirectUris).toBeUndefined()
+  })
+
+  test('an abandoned question of the device code does not block the portal', async () => {
+    const first = authEnv(folder.path, { options: options() }, variant('aws-profile'))
+    first.context.login.confirm = () => new Promise(() => { /* nobody is there */ })
+    const abort = new AbortController()
+    const pending = awsLogin(first.host, first.descriptor, first.context).provider({ username: 'sso' })!.get(abort.signal)
+    setTimeout(() => abort.abort(), 100)
+    await expect(pending).rejects.toMatchObject({ code: 'canceled' })
+    const second = authEnv(folder.path, { options: options() }, variant('aws-profile'))
+    expect((await awsLogin(second.host, second.descriptor, second.context).provider({ username: 'sso' })!.get(AbortSignal.timeout(3000))).accessKeyId).toBe('ASIA-222222222222-Writer')
   })
 
   test('rejects forged and refused redirects', async () => {

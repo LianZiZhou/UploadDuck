@@ -1,7 +1,7 @@
 import type { Host, ProtocolDescriptor, SkippedEntry } from '../../../core/contracts/index.ts'
 import type { BookmarkSource, DuckBridge } from '../../../shared/api.ts'
 import { t, tn } from '../../../shared/i18n.ts'
-import { hostTitle } from './bookmark-list.ts'
+import { filterHosts, hostTitle } from './bookmark-list.ts'
 import type { Operations } from './operations.ts'
 import { nameList } from './operations.ts'
 import type { Prefs } from './prefs.ts'
@@ -64,7 +64,8 @@ export function createBookmarks({ duck: { engine, shell }, prefs, ui, session, o
     store, title, load, reorder,
     async start() { await Promise.all([loadDescriptors(), ...SOURCES.map(load)]) },
     select(selection: ReadonlySet<string>) { store.set({ selection }) },
-    selected(source: BookmarkSource): Host[] { const { selection } = store.get(); return store.get()[source].filter(h => selection.has(h.uuid)) },
+    /** Entries that the filter leaves over. Commands never act on hidden ones. */
+    visible(source: BookmarkSource, filter: string): Host[] { return filterHosts(store.get()[source], filter, store.get().descriptors) },
     /** From the selected history or Bonjour entry, else from the open connection, else empty. */
     async create(from?: Host) {
       const { status, host, workdir } = session.store.get()
@@ -76,7 +77,7 @@ export function createBookmarks({ duck: { engine, shell }, prefs, ui, session, o
     async remove(source: BookmarkSource, hosts: Host[]) {
       const history = source === 'history'
       const { ok } = await ui.confirm({
-        title: history ? t('Delete History') : t('Delete Bookmark'), icon: 'question', ok: t('Delete'),
+        title: history ? t('Delete History') : t('Delete Bookmark'), icon: 'question', ok: t('Delete'), dangerous: !history,
         message: history ? t('Do you want to delete the selected entries?') : t('Do you want to delete the selected bookmarks?'), detail: nameList(hosts.map(h => ({ name: title(h) }))),
       })
       if (ok) await engine.call('bookmarks.remove', source, hosts.map(h => h.uuid))

@@ -18,6 +18,8 @@ const EXPIRY_MARGIN = 60_000
 
 export interface CallOptions {
   signal?: AbortSignal | undefined
+  /** Used instead of `signal` for steps that must not be left half done: ends the pauses after refusals, but no request. */
+  pauseSignal?: AbortSignal | undefined
   /** Path shown in error messages. */
   path?: string
   /** Milliseconds without activity after which the request fails. */
@@ -73,6 +75,9 @@ export class DropboxApi {
   }
 
   get tokens(): OAuthTokens | undefined { return this.#tokens }
+
+  /** Repeats of requests that failed for other reasons than rate limits. */
+  get retries(): number { return this.#context.options.getNumber('connection.retry', 1) }
 
   /**
    * Makes paths relative to the root namespace, which holds the team folders next to the member folder of the user.
@@ -153,7 +158,7 @@ export class DropboxApi {
       if (attempt >= this.#retries(error, options.once)) throw error
       const delay = error.retryAfter ?? backoff(attempt)
       this.#context.transcript('info', `${error.message}. Repeating in ${Math.ceil(delay / 1000)} seconds`)
-      await this.pause(delay, signal)
+      await this.pause(delay, options.pauseSignal ?? signal)
     }
   }
 
@@ -167,7 +172,9 @@ export class DropboxApi {
       },
     })
     if (response.ok) return response
-    const error = responseError(response, await response.buffer(1024 * 1024), path)
+    // Complaints about the header quote it.
+    const body = (await response.buffer(1024 * 1024)).toString('utf8').replaceAll(token, '********')
+    const error = responseError(response, body, path)
     this.#context.log.debug('Dropbox error', { status: response.status, message: error.message, request: response.header('x-dropbox-request-id') })
     throw error
   }
@@ -177,7 +184,7 @@ export class DropboxApi {
     // A listing whose cursor is gone has to start over.
     if (tags.at(-1) === 'reset') return 0
     const throttled = error.status === 429 || tags.includes('too_many_write_operations')
-    return throttled ? THROTTLE_RETRIES : once ? 0 : this.#context.options.getNumber('connection.retry', 1)
+    return throttled ? THROTTLE_RETRIES : once ? 0 : this.retries
   }
 
   /** Access token, renewed when it is about to expire or was rejected. Parallel requests share one refresh. */

@@ -120,6 +120,8 @@ describe('listing', () => {
     t.duck.engine.emit('browser.reload', { browser: 'mock', directories: [HOME, '/elsewhere'] })
     await vi.waitFor(() => expect(t.names()).toEqual(['b', 'c']))
     await vi.waitFor(() => expect(t.session.selected().map(i => i.name)).toEqual(['b']))
+    // New files are selected unless that would replace a selection of the user.
+    t.session.select(new Set())
     t.duck.engine.emit('browser.reload', { browser: 'mock', directories: [HOME], select: [`${HOME}/c`] })
     await vi.waitFor(() => expect(t.session.selected().map(i => i.name)).toEqual(['c']))
   })

@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PathRef } from '../../../../core/contracts/index.ts'
 import { t } from '../../../../shared/i18n.ts'
-import { Button, ComboBox, Dialog, Field, ListView } from '../../../kit/index.ts'
+import { Button, ComboBox, Dialog, Field, fileName, ListView } from '../../../kit/index.ts'
 import { formatDate, formatSize, itemIcon } from '../../shared/format.ts'
 import { showError } from '../../shared/errors.ts'
 import { droppedFiles } from '../drag.ts'
 import { localBasename } from '../names.ts'
+import type { Platform } from '../names.ts'
 
 interface Entry { path: string; directory: boolean; size: number; modified: number }
 
 /** Local files and folders to upload, and the folder on the server. Opens the file chooser at once. */
-export function UploadDialog({ directories, server, onClose }: { directories: PathRef[]; server: string; onClose: (answer?: { paths: string[]; directory: PathRef }) => void }) {
+export function UploadDialog({ directories, server, platform, onClose }: { directories: PathRef[]; server: string; platform: Platform; onClose: (answer?: { paths: string[]; directory: PathRef }) => void }) {
   const [entries, setEntries] = useState<Entry[]>([])
   const [target, setTarget] = useState(directories[0]!.path)
   const [selection, setSelection] = useState<ReadonlySet<string>>(new Set())
@@ -37,11 +38,11 @@ export function UploadDialog({ directories, server, onClose }: { directories: Pa
           <ListView<Entry> className="ub-box" style={{ height: 170 }} multiple rows={entries} rowKey={e => e.path} selection={selection} onSelectionChange={setSelection}
             emptyText={t('Add files or folders, or drop them here.')}
             columns={[
-              { id: 'name', label: t('Filename'), width: 200, render: e => localBasename(e.path) },
+              { id: 'name', label: t('Filename'), width: 200, render: e => fileName(localBasename(e.path, platform)) },
               { id: 'size', label: t('Size'), width: 70, align: 'right', render: e => formatSize(e.directory ? undefined : e.size) },
               { id: 'modified', label: t('Modified'), width: 120, render: e => formatDate(e.modified) },
             ]}
-            icon={e => itemIcon({ path: '/' + localBasename(e.path), type: e.directory ? 'directory' : 'file' })}
+            icon={e => itemIcon({ path: '/' + localBasename(e.path, platform), type: e.directory ? 'directory' : 'file' })}
             onKeyDown={e => { if (e.key === 'Delete') { e.preventDefault(); remove() } }}
             onDragOver={(_, e) => e.dataTransfer.types.includes('Files') ? 'copy' : 'none'} onDrop={(_, e) => { add(droppedFiles(e)).catch(x => void showError(x)) }} />
           <div className="ub-buttons">

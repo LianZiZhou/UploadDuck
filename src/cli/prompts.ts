@@ -147,9 +147,14 @@ export function createPrompts(o: PromptOptions): Prompts {
   const answers: { [K in keyof PromptAnswers]: (q: PromptQuestion<K>, signal?: AbortSignal) => Promise<PromptAnswers[K]> } = {
     login, text, certificate, exists, sync, oauth, 'host-key': hostKey,
     async confirm(q, signal) {
-      if (assumeYes) { terminal.message(`${q.title}: ${q.message} Yes, because of --assumeyes.`); return { ok: true } }
-      if (!terminal.interactive) throw unanswered(`${q.title}: ${q.message} There is no terminal to ask. Use --assumeyes to agree${q.suppressKey ? `, or set the preference ${q.suppressKey} to false` : ''}.`)
-      return { ok: await yes(`${q.title}\n${q.message}`, signal) }
+      if (assumeYes && !q.cautious) { terminal.message(`${q.title}: ${q.message} Yes, because of --assumeyes.`); return { ok: true } }
+      if (!terminal.interactive) {
+        const hint = q.cautious ? 'Nobody but you can decide this: run the command in a terminal.' : `Use --assumeyes to agree${q.suppressKey ? `, or set the preference ${q.suppressKey} to false` : ''}.`
+        throw unanswered(`${q.title}: ${q.message} There is no terminal to ask. ${hint}`)
+      }
+      if (q.other === undefined) return { ok: await yes(`${q.title}\n${q.message}`, signal) }
+      const answer = await choose(`${q.title}\n${q.message}`, [['1', q.ok, 'ok'], ['2', q.other, 'other'], ['3', q.cancel, 'cancel']], signal)
+      return { ok: answer === 'ok', ...(answer === 'other' && { other: true }) }
     },
     'transfer-error': async () => 'continue',
   }

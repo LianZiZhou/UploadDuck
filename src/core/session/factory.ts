@@ -9,7 +9,9 @@ import { createOAuthService, createOAuthState } from '../auth/oauth.ts'
 import type { Prompts } from '../auth/prompts.ts'
 import { createCertificateCallback, createCertificateExceptions, trustSystemAuthorities } from '../auth/trust.ts'
 import { BackendError } from '../errors.ts'
+import { accountKey } from '../auth/tokens.ts'
 import { createProxyConnector, createProxyState } from '../proxy/index.ts'
+import { createLoginGate } from './gate.ts'
 
 export interface SessionFactoryOptions {
   registry: Pick<ProfileRegistry, 'find' | 'module'>
@@ -23,8 +25,8 @@ export interface SessionFactoryOptions {
   transcript?: TranscriptListener
   /** Proxy variables (`https_proxy`, `all_proxy`, `no_proxy` ...) take effect when given. For the command line client. */
   environment?: Record<string, string | undefined>
-  /** Called after every successful login, e.g. to keep the user name or `host.custom` in the bookmark. */
-  onLogin?: (host: Host, username: string | undefined) => void
+  /** Called after every successful login, e.g. to keep the user name, the chosen files or `host.custom` in the bookmark. */
+  onLogin?: (host: Host, login: Pick<Credentials, 'username' | 'identityFile' | 'clientCertificate'>) => void
 }
 
 /** One browser connection or transfer: its own prompts, log drawer and entered passwords. */
@@ -60,12 +62,19 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
 
   const scoped = (scope: SessionScope): ScopedSessionFactory => {
     const prompts = scope.prompts ?? o.prompts
-    const login = createLoginCallback({ credentials, prompts, preferences, tokens: oauthState.tokens, log, ...(scope.initial && { initial: scope.initial }) })
+    const { initial } = scope
+    const initialDescriptor = initial && o.registry.find(initial.host.protocol, initial.host.vendor)
+    const login = createLoginCallback({
+      credentials, prompts, preferences, tokens: oauthState.tokens, log,
+      ...(initial && { initial: initialDescriptor ? { ...initial, host: atItsServer(initial.host, initialDescriptor) } : initial }),
+    })
+    const gate = createLoginGate()
     const services = {
       hostKeys: createHostKeyCallback(knownHosts, prompts), trust: createCertificateCallback(exceptions, prompts),
       transcript: scope.transcript ?? o.transcript ?? (() => undefined), log, userAgent: userAgent(),
     }
-    const context = async (host: Host, descriptor: ProtocolDescriptor, overrides: Partial<SessionContext> = {}): Promise<SessionContext> => {
+    const context = async (given: Host, descriptor: ProtocolDescriptor, overrides: Partial<SessionContext> = {}): Promise<SessionContext> => {
+      const host = atItsServer(given, descriptor)
       if (!started) { started = true; trustSystemAuthorities(log) }
       const options = overrides.options ?? preferences.forHost(host, descriptor)
       const base = {
@@ -73,7 +82,7 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
         login: {
           ...login,
           // Protocols also file other secrets under modified copies of the host; only the real login concerns the bookmark.
-          succeeded: async (h, d, c) => { await login.succeeded(h, d, c); if (h === host) o.onLogin?.(host, c.username) },
+          succeeded: async (h, d, c) => { await login.succeeded(h, d, c); if (h === host) o.onLogin?.(host, publicPart(c)) },
           confirm: async (title, message, choice) => choice?.suppressKey && !options.getBoolean(choice.suppressKey, true) ? true : login.confirm(title, message, choice),
         } satisfies SessionContext['login'],
         ...overrides,
@@ -87,16 +96,34 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
       const oauth = overrides.oauth ?? createOAuthService({ context: { ...base, connector }, prompts, platform, preferences, state: oauthState })
       return { ...base, connector, oauth }
     }
-    const create: SessionFactory = async (host, overrides) => {
-      const descriptor = o.registry.find(host.protocol, host.vendor)
-      if (!descriptor) throw new BackendError('unsupported', `Unknown protocol ${host.protocol}`)
+    const create: SessionFactory = async (given, overrides) => {
+      const descriptor = o.registry.find(given.protocol, given.vendor)
+      if (!descriptor) throw new BackendError('unsupported', `Unknown protocol ${given.protocol}`)
+      const host = atItsServer(given, descriptor)
       const module = await o.registry.module(host.protocol)
       const session = module.createSession(host, descriptor, await context(host, descriptor, overrides))
+      const connect = session.connect.bind(session)
+      session.connect = signal => gate(accountKey(host), signal, () => connect(signal))
       return o.vaults ? o.vaults.wrap(session) : session
     }
     return Object.assign(create, { context })
   }
   return Object.assign(scoped({}), { scoped, handleCallback: oauthState.handleCallback })
+}
+
+/**
+ * Protocols of a single provider have a fixed server. A bookmark file with another one would send the user's tokens there.
+ * Returns the same object when nothing has to be corrected: sessions add what they find out to it.
+ */
+function atItsServer(host: Host, d: ProtocolDescriptor): Host {
+  const hostname = !d.hostnameConfigurable && d.defaultHostname && host.hostname.toLowerCase() !== d.defaultHostname.toLowerCase() ? d.defaultHostname : host.hostname
+  const port = d.portConfigurable ? host.port : d.defaultPort
+  return hostname === host.hostname && port === host.port ? host : { ...host, hostname, port }
+}
+
+/** Without anything secret. */
+function publicPart({ username, identityFile, clientCertificate }: Credentials): Pick<Credentials, 'username' | 'identityFile' | 'clientCertificate'> {
+  return { ...(username !== undefined && { username }), ...(identityFile !== undefined && { identityFile }), ...(clientCertificate !== undefined && { clientCertificate }) }
 }
 
 function userAgent(): string {

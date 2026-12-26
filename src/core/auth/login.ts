@@ -72,7 +72,7 @@ export function createLoginCallback(o: LoginCallbackOptions): LoginCallback {
       // Only now it is certain that the saved password was wrong and not that the account was locked or the server had a problem.
       const outdated = refused.get(accountKey(host))
       refused.delete(accountKey(host))
-      if (outdated) await store.delete(withoutFiles(outdated), descriptor).catch((e: unknown) => log.warn('Cannot delete rejected credentials', { error: e }))
+      if (outdated && outdated.username === account.username) await store.delete(withoutFiles(outdated), descriptor).catch((e: unknown) => log.warn('Cannot delete rejected credentials', { error: e }))
       if (credentials.oauth && account.username !== host.username) await o.tokens?.save(account, descriptor, credentials.oauth)
       if (save && hasSecret(kept) && keychain()) await store.save(account, descriptor, credentials).catch((e: unknown) => log.warn('Cannot save credentials', { error: e }))
     },

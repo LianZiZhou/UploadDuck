@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { TransferSnapshot } from '../../../core/contracts/index.ts'
 import { t } from '../../../shared/i18n.ts'
 import { formatDate, formatNumber, formatProgress } from '../shared/format.ts'
+import { visibleText } from '../../kit/index.ts'
 import { localPath } from './model.ts'
 
 async function remoteUrls(x: TransferSnapshot): Promise<{ source: string; target?: string }> {
@@ -14,7 +15,8 @@ async function remoteUrls(x: TransferSnapshot): Promise<{ source: string; target
 }
 
 function Line({ label, value }: { label: string; value: string }) {
-  return <><dt>{label}</dt><dd title={value}>{value}</dd></>
+  const text = visibleText(value)
+  return <><dt>{label}</dt><dd title={text}>{text}</dd></>
 }
 
 /** Facts about the selected transfer, or totals for several. */

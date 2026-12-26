@@ -13,6 +13,8 @@ const CODES: Record<string, BackendErrorCode> = {
   InvalidResourceName: 'invalid-filename', OutOfRangeInput: 'invalid-filename',
   FeatureVersionMismatch: 'unsupported', FeatureNotYetSupportedForHierarchicalNamespaceAccounts: 'unsupported', BlobTypeNotSupported: 'unsupported',
   BlobOperationNotSupported: 'unsupported', UnsupportedHeader: 'unsupported', UnsupportedQueryParameter: 'unsupported',
+  // The transfer starts again when it learns that the server has dropped the parts.
+  InvalidBlockList: 'not-found',
   AccountRequiresHttps: 'ssl-failure', RenameDestinationParentPathNotFound: 'conflict',
 }
 
@@ -21,6 +23,7 @@ const HINTS: Record<string, string> = {
   BlobBeingRehydrated: 'The file is still being restored from the archive tier.',
   KeyBasedAuthenticationNotPermitted: 'The storage account does not permit logins with an access key. Use Microsoft Entra ID instead.',
   PublicAccessNotPermitted: 'The storage account does not permit public access to containers.',
+  InvalidBlockList: 'The uploaded parts are gone, probably because another upload of the same file was completed first.',
   OutOfRangeInput: 'The name does not follow the naming rules of Azure Storage.',
 }
 

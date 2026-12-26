@@ -20,8 +20,10 @@ import type { DriveFile } from './types.ts'
 const MIB = 1024 * 1024
 /** All chunks of a resumable upload except the last have to be a multiple of this. */
 const UNIT = 256 * 1024
-/** Kept in memory to repeat it after a failure. Files that fit are sent with a single request. */
+/** Kept in memory to repeat it after a failure. */
 const CHUNK = 8 * MIB
+/** Largest file that a single request may carry. */
+const DIRECT_LIMIT = 5_000_000
 const MAX_PARTS = 10_000
 const PART = 32 * MIB
 const RESULT_FIELDS = `${FILE_FIELDS},sha1Checksum,sha256Checksum`
@@ -32,6 +34,10 @@ interface Target {
   metadata: Record<string, unknown>
   contentType: string
   ids: string[]
+  /** Reserved id of a new file. */
+  created?: string
+  /** Shortcut through which an existing file is written. */
+  link?: string
 }
 
 /** Decides between a new file and new content for an existing one, which keeps its id, links and permissions. */
@@ -39,37 +45,39 @@ async function prepare(tree: DriveTree, ref: PathRef, options: WriteOptions): Pr
   const { modified, created, metadata, contentType, signal } = options
   if (isFixed(ref.path) || isSharedDrive(ref.path) || inTrash(ref.path)) tree.checkWritable(ref)
   const occupant = await tree.occupant(ref, signal)
-  const existing = occupant && await tree.follow(occupant, signal)
+  const existing = occupant && await tree.follow(occupant, signal, true)
+  if (existing?.trashed) throw new BackendError('not-found', 'The target of the shortcut is in the trash')
   if (existing?.mimeType === FOLDER) throw new BackendError('conflict', 'A folder with the same name already exists')
   if (existing && tree.viewOf(existing.mimeType)) throw new BackendError('unsupported', 'Google documents cannot be replaced by uploading a file')
   // A type of Google documents would convert the file.
-  const type = contentType && !contentType.startsWith(GOOGLE_TYPE) ? contentType : mime.getType(basename(ref.path)) ?? 'application/octet-stream'
+  const type = contentType && /^[\x20-\x7e]+$/.test(contentType) && !contentType.startsWith(GOOGLE_TYPE) ? contentType : mime.getType(basename(ref.path)) ?? 'application/octet-stream'
   const shared = {
     mimeType: type, ...(modified !== undefined && { modifiedTime: new Date(modified).toISOString() }),
     ...(metadata && Object.keys(metadata).length && { properties: metadata }),
   }
-  if (existing) return { method: 'PATCH', url: `${UPLOAD}/${encodeURIComponent(existing.id)}`, metadata: shared, contentType: type, ids: [existing.id] }
+  if (existing) return { method: 'PATCH', url: `${UPLOAD}/${encodeURIComponent(existing.id)}`, metadata: shared, contentType: type, ids: [existing.id], ...(occupant !== existing && { link: occupant!.id }) }
   tree.checkWritable(ref)
   const parent = await tree.parent(ref, signal)
+  const id = await tree.reserve(ref.path, signal)
   return {
-    method: 'POST', url: UPLOAD, contentType: type, ids: [parent.id],
-    metadata: { ...shared, name: toName(basename(ref.path)), parents: [parent.id], ...(created !== undefined && { createdTime: new Date(created).toISOString() }) },
+    method: 'POST', url: UPLOAD, contentType: type, ids: [parent.id], created: id,
+    metadata: { ...shared, id, name: toName(basename(ref.path)), parents: [parent.id], ...(created !== undefined && { createdTime: new Date(created).toISOString() }) },
   }
 }
 
 /** Metadata and content in one request. */
-function sendAll(api: DriveApi, target: Target, data: Buffer, signal?: AbortSignal): Promise<DriveFile> {
+function sendAll(tree: DriveTree, target: Target, data: Buffer, signal?: AbortSignal): Promise<DriveFile> {
   const boundary = `uploadduck_${randomUUID()}`
-  return api.json<DriveFile>({
+  const send = () => tree.api.json<DriveFile>({
     method: target.method, url: target.url, ids: target.ids, query: { uploadType: 'multipart', supportsAllDrives: true, fields: RESULT_FIELDS },
     headers: { 'content-type': `multipart/related; boundary=${boundary}` },
     body: Buffer.concat([
       Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(target.metadata)}\r\n--${boundary}\r\nContent-Type: ${target.contentType}\r\n\r\n`),
       data, Buffer.from(`\r\n--${boundary}--\r\n`),
     ]),
-    // Repeating the creation could result in two files.
-    repeat: target.method === 'POST' ? 'throttled' : 'always', slow: true, ...(signal && { signal }),
+    repeat: target.created === undefined ? 'always' : 'throttled', slow: true, ...(signal && { signal }),
   })
+  return target.created === undefined ? send() : tree.create(target.created, send, signal, RESULT_FIELDS)
 }
 
 /** Opens an upload session and returns its URI, which is valid for a week and needs no further authorization. */
@@ -139,15 +147,17 @@ async function sendChunk(api: DriveApi, session: string, data: Buffer, offset: n
   }
 }
 
-function finish(tree: DriveTree, ref: PathRef, file: DriveFile, size: number, checksum: WriteOptions['checksum']): WriteResult {
+function finish(tree: DriveTree, ref: PathRef, file: DriveFile, size: number, checksum: WriteOptions['checksum'], link?: string): WriteResult {
   const hashes: Record<string, string | undefined> = { md5: file.md5Checksum, sha1: file.sha1Checksum, sha256: file.sha256Checksum }
   const hash = checksum && hashes[checksum.algorithm]
   if ((hash && hash.toLowerCase() !== checksum.hash.toLowerCase()) || (file.size !== undefined && Number(file.size) !== size)) {
     throw new BackendError('checksum-mismatch', 'The content stored by Google Drive differs from the file sent')
   }
   tree.cache.keep(file)
-  tree.cache.remember(ref.path, file.id)
-  return { ref: { path: ref.path, type: 'file', fileId: file.id }, attributes: toItem(tree, ref.path, file).attributes }
+  // At this path is the shortcut. With the id of its target, a deletion would hit the wrong file.
+  const fileId = link ?? file.id
+  tree.cache.remember(ref.path, fileId)
+  return { ref: { path: ref.path, type: 'file', fileId }, attributes: toItem(tree, ref.path, file).attributes }
 }
 
 export async function write(tree: DriveTree, ref: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
@@ -172,11 +182,12 @@ export async function write(tree: DriveTree, ref: PathRef, source: Readable, opt
       }
       pending = chunk
     }
+    if (pending.length > DIRECT_LIMIT) session ??= await begin(api, target, size, signal)
     const total = offset + pending.length
     if (size !== undefined && total !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${total}`)
-    const file = session === undefined ? await sendAll(api, target, pending, signal) : (await sendChunk(api, session, pending, offset, total, signal))!
+    const file = session === undefined ? await sendAll(tree, target, pending, signal) : (await sendChunk(api, session, pending, offset, total, signal))!
     session = undefined
-    return finish(tree, ref, file, total, checksum)
+    return finish(tree, ref, file, total, checksum, target.link)
   } catch (e) {
     input.destroy()
     source.destroy()
@@ -221,8 +232,9 @@ export function multipart(tree: DriveTree): MultipartFeature {
       try {
         throwIfAborted(signal)
         if (size === undefined) throw new BackendError('invalid-argument', 'The size of the file has to be known')
-        const session = await begin(api, await prepare(tree, file, options), size, signal)
-        return { id: randomUUID(), file, createdAt: Date.now(), state: { session, size: String(size), ...(checksum && { [checksum.algorithm]: checksum.hash }) } }
+        const target = await prepare(tree, file, options)
+        const session = await begin(api, target, size, signal)
+        return { id: randomUUID(), file, createdAt: Date.now(), state: { session, size: String(size), ...(target.link !== undefined && { link: target.link }), ...(checksum && { [checksum.algorithm]: checksum.hash }) } }
       } catch (e) {
         throw located(e, file.path, signal)
       }
@@ -240,7 +252,7 @@ export function multipart(tree: DriveTree): MultipartFeature {
         if (!file) throw new BackendError('interoperability', 'The upload is incomplete')
         stored.delete(upload.id)
         const algorithm = (['md5', 'sha1', 'sha256'] as const).find(a => upload.state?.[a] !== undefined)
-        return finish(tree, upload.file, file, size, algorithm && { algorithm, hash: upload.state![algorithm]! })
+        return finish(tree, upload.file, file, size, algorithm && { algorithm, hash: upload.state![algorithm]! }, upload.state?.['link'])
       } catch (e) {
         throw located(e, upload.file.path, signal)
       }

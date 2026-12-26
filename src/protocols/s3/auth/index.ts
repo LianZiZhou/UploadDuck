@@ -1,15 +1,17 @@
 import type { Credentials, Host, ProtocolDescriptor, SessionContext } from '../../../core/contracts/index.ts'
 import { containerCredentials, instanceCredentials } from './metadata.ts'
-import { awsDirectory, loadAwsConfig } from './profiles.ts'
+import { awsDirectory, loadAwsConfig, profileSettings } from './profiles.ts'
 import type { AwsConfig } from './profiles.ts'
 import { askFor } from './prompts.ts'
-import { sharedProvider, staticProvider } from './provider.ts'
+import { clearSharedProviders as clearProviders, sharedProvider, staticProvider } from './provider.ts'
 import type { Load } from './provider.ts'
 import { mfaOf, roleOf, setting } from './settings.ts'
 import { consoleCredentials, identityCenterCredentials, mfaSessionCredentials, profileCredentials, roleCredentials, staticKeys, webIdentityCredentials } from './sources.ts'
+import { clearPortalTokens } from './sso.ts'
 import type { AuthEnv, AuthMode, AwsCredentials, AwsCredentialsProvider, AwsLogin } from './types.ts'
 
-export { clearSharedProviders } from './provider.ts'
+/** Forgets everything this process has obtained. */
+export function clearSharedProviders(): void { clearProviders(); clearPortalTokens() }
 
 /** How a connection obtains credentials: named by our own descriptors, derived from the keys of other connection profiles. */
 export function authMode(d: ProtocolDescriptor): AuthMode {
@@ -17,8 +19,8 @@ export function authMode(d: ProtocolDescriptor): AuthMode {
   if (d.oauth) return 'aws-web-identity'
   if (/^https?:/.test(d.context ?? '')) return d.context!.includes('/iam/security-credentials') ? 'aws-instance' : 'aws-container'
   if (d.properties?.sso_start_url) return 'aws-sso'
-  if (d.properties?.['s3.mfa.configurable'] === 'true') return 'aws-mfa'
   if (d.roleConfigurable && d.vendor) return 'aws-role'
+  if (d.properties?.['s3.mfa.configurable'] === 'true') return 'aws-mfa'
   if (d.usernameConfigurable && !d.passwordConfigurable) return 'aws-profile'
   return 'aws-keys'
 }
@@ -67,13 +69,19 @@ function profileLogin(env: AuthEnv, share: Share): AwsLogin {
       } },
     },
     complete: c => !!c.username,
-    provider: c => share((signal, state) => profileCredentials(env, c.username || 'default', signal, state), c.username),
+    provider: c => { const name = c.username || 'default'; return share((signal, state) => profileCredentials(env, name, signal, state), profileSettings(readConfig(env), name)) },
   }
+}
+
+/** Only there the keys of the AWS CLI are used without being asked for. The dedicated protocol variant takes them to any server. */
+function isAmazon({ host, descriptor }: AuthEnv): boolean {
+  return /(^|\.)amazonaws\.(com|com\.cn|eu)$/i.test(host.hostname || descriptor.defaultHostname || '')
 }
 
 function keyLogin(env: AuthEnv, mode: AuthMode, share: Share): AwsLogin {
   const { descriptor } = env
-  const { profiles } = readConfig(env)
+  const config = isAmazon(env) ? readConfig(env) : { profiles: new Map<string, Record<string, string>>(), sessions: new Map<string, Record<string, string>>() }
+  const { profiles } = config
   /** The secret of an access key id may be known to the AWS CLI. */
   const known = (id: string): AwsCredentials | undefined => [...profiles.values()].map(staticKeys).find(k => k?.accessKeyId === id)
   const plain = mode === 'aws-keys'
@@ -92,7 +100,7 @@ function keyLogin(env: AuthEnv, mode: AuthMode, share: Share): AwsLogin {
     provider: c => {
       if (c.anonymous || !c.username) return undefined
       const name = c.username
-      if (plain && !c.password && profiles.has(name)) return share((signal, state) => profileCredentials(env, name, signal, state), name)
+      if (plain && !c.password && profiles.has(name)) return share((signal, state) => profileCredentials(env, name, signal, state), profileSettings(config, name))
       const keys = c.password ? keysOf(c) : known(name) ?? keysOf(c)
       const secret = [keys.accessKeyId, keys.secretAccessKey, keys.sessionToken]
       if (mode === 'aws-mfa') return share(signal => mfaSessionCredentials(env, keys, signal), secret)

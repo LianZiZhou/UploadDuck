@@ -62,6 +62,13 @@ describe('parseProfile', () => {
     expect(parse(oauth).oauth).toEqual(expected)
     expect(parse({ ...oauth, 'OAuth Client Secret': '' }).oauth).toEqual({ ...expected, clientSecret: '' })
   })
+  it('resolves the documented forms of the redirect address', () => {
+    const redirect = (url: string) => parse({ 'OAuth Redirect Url': url }).oauth?.redirectUri
+    expect(redirect('${oauth.handler.scheme}:oauth')).toBe('x-uploadduck-action:oauth')
+    // Providers accept every port of the loopback interface, and port 80 needs administrator rights.
+    expect(['http://localhost/', 'http://127.0.0.1', 'http://[::1]/callback'].map(redirect)).toEqual(['http://localhost:0/', 'http://127.0.0.1:0', 'http://[::1]:0/callback'])
+    expect(['http://localhost:8080/', 'https://localhost.example/'].map(redirect)).toEqual(['http://localhost:8080/', 'https://localhost.example/'])
+  })
   it.each(['Protocol', 'Vendor', 'Description'])('requires %s', key => {
     expect(() => parse({ [key]: '' })).toThrow(expect.objectContaining({ code: 'invalid-argument', message: `The connection profile has no ${key}` }))
   })
@@ -86,6 +93,7 @@ describe('applyProfile', () => {
     expect(applyProfile(s3, parse({ 'Default Hostname': 'x.net' }))).not.toHaveProperty('regions')
     expect(applyProfile(s3, parse({ 'Default Hostname': 'x.net', 'Region': 'r' }))).toMatchObject({ defaultHostname: 'x.net', region: 'r' })
     expect(applyProfile(s3, { protocol: 's3', vendor: 'v', description: 'd', defaultHostname: '' })).not.toHaveProperty('defaultHostname')
+    expect(applyProfile({ ...s3, regionLabel: 'Zone' }, parse({ 'Default Hostname': 'x.net', 'Region': 'r' })).regionLabel).toBe('Zone')
   })
   it('never switches off the encryption of a protocol without HTTP', () => {
     const protocol = (id: string, secure: boolean) => defineProtocol({ id, name: id, description: id, schemes: [id], category: 'server', secure, defaultPort: 1 })

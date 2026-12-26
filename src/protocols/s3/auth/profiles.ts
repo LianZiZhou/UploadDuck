@@ -35,6 +35,17 @@ export function loadAwsConfig(directory: string): AwsConfig {
 
 function unquote(name: string): string { return name.trim().replace(/^(["'])(.*)\1$/, '$2') }
 
+/** All settings that the credentials of a profile depend on: its own, and those of its portal and source profiles. */
+export function profileSettings(config: AwsConfig, name: string): unknown[] {
+  const settings = new Map<string, unknown>()
+  for (let next: string | undefined = name; next && !settings.has(next);) {
+    const profile = config.profiles.get(next)
+    settings.set(next, [profile, config.sessions.get(profile?.sso_session ?? '')])
+    next = profile?.source_profile
+  }
+  return [...settings]
+}
+
 export function parseIni(text: string): Map<string, Record<string, string>> {
   const sections = new Map<string, Record<string, string>>()
   let values: Record<string, string> | undefined

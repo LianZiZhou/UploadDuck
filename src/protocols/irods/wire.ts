@@ -1,8 +1,8 @@
 import type { Duplex } from 'node:stream'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 
-/** More than any message this client asks for; protects against servers that never stop sending. */
-const MAX_BUFFERED = 512 * 1024 * 1024
+/** Bytes taken from the socket before they are asked for. Everything else waits there, which slows down servers that send too much. */
+const READ_AHEAD = 64 * 1024
 const WRITE_SIZE = 64 * 1024
 
 /** Byte-exact reads and writes with an inactivity timeout on a socket that can be exchanged for its TLS upgrade. */
@@ -10,6 +10,7 @@ export class Wire {
   #socket: Duplex
   #chunks: Buffer[] = []
   #buffered = 0
+  #wanted = 0
   #failure: BackendError | undefined
   #wake: (() => void) | undefined
   readonly #timeout: number
@@ -35,10 +36,13 @@ export class Wire {
 
   /** `patient` waits without limit, for operations that keep the server busy. */
   async read(size: number, patient = false): Promise<Buffer> {
+    this.#wanted = size
+    this.#pull()
     while (this.#buffered < size) {
       if (this.#failure) throw this.#failure
       await this.#activity(patient)
     }
+    this.#wanted = 0
     const parts: Buffer[] = []
     for (let missing = size; missing > 0;) {
       const chunk = this.#chunks[0]!
@@ -72,6 +76,15 @@ export class Wire {
 
   destroy(reason = new BackendError('connection-lost', 'The connection is closed')): void { this.#fail(reason) }
 
+  #pull(): void {
+    while (this.#buffered < Math.max(this.#wanted, READ_AHEAD)) {
+      const chunk = this.#socket.read() as Buffer | null
+      if (!chunk) return
+      this.#chunks.push(chunk)
+      this.#buffered += chunk.length
+    }
+  }
+
   #activity(patient: boolean): Promise<void> {
     return new Promise((resolve, reject) => {
       const timer = patient ? undefined : setTimeout(() => {
@@ -94,11 +107,7 @@ export class Wire {
 
   // `readable` rather than `data`: the TLS layer needs the socket neither flowing nor paused.
   readonly #onReadable = (): void => {
-    for (let chunk = this.#socket.read() as Buffer | null; chunk; chunk = this.#socket.read() as Buffer | null) {
-      this.#chunks.push(chunk)
-      this.#buffered += chunk.length
-    }
-    if (this.#buffered > MAX_BUFFERED) return this.#fail(new BackendError('interoperability', 'The server sent too much data'))
+    this.#pull()
     this.#wake?.()
   }
   readonly #onDrain = (): void => { this.#wake?.() }

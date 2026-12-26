@@ -7,13 +7,14 @@ import { rewrite } from './copy.ts'
 import { HEADER_NAMES, metadataOf, propertyOf, settingsOf, toHex } from './items.ts'
 import { getObject, versions } from './list.ts'
 import { STORAGE_CLASSES } from './types.ts'
-import type { BucketResource } from './types.ts'
+import type { BucketResource, ObjectResource } from './types.ts'
 
-async function patchObject(api: StorageApi, item: PathRef, json: Record<string, unknown>, metageneration: string | undefined, signal?: AbortSignal): Promise<void> {
+/** `unchanged` makes the server reject the change when the object or its properties were replaced since they were read. */
+async function patchObject(api: StorageApi, item: PathRef, json: Record<string, unknown>, unchanged: ObjectResource | undefined, signal?: AbortSignal): Promise<void> {
   const { bucket, key } = locateObject(item)
   await api.send({
-    method: 'PATCH', url: objectUrl({ bucket, key }), json, buckets: [bucket], ...withSignal(signal),
-    query: { generation: item.versionId, ifMetagenerationMatch: metageneration, fields: 'name' },
+    method: 'PATCH', url: objectUrl({ bucket, key }), json, buckets: [bucket], ...(unchanged && { retries: 0 }), ...withSignal(signal),
+    query: { generation: item.versionId, ifGenerationMatch: item.versionId ? undefined : unchanged?.generation, ifMetagenerationMatch: unchanged?.metageneration, fields: 'name' },
   })
 }
 
@@ -22,12 +23,14 @@ export function metadataFeature(api: StorageApi): MetadataFeature {
   return {
     get: async (item, { signal } = {}) => metadataOf(await read(item, signal)),
     async set(item, metadata, { signal } = {}) {
-      const current = await read(item, signal)
       const wanted = settingsOf(metadata)
-      // A patch only changes what it names; null removes a property.
-      const removed = Object.keys(current.metadata ?? {}).filter(k => !Object.hasOwn(wanted.metadata ?? {}, k)).map(k => [k, null] as const)
-      const headers = HEADER_NAMES.map(propertyOf).filter(p => (wanted[p] ?? '') !== (current[p] ?? '')).map(p => [p, wanted[p] || null] as const)
-      await patchObject(api, item, { ...Object.fromEntries(headers), metadata: { ...Object.fromEntries(removed), ...wanted.metadata } }, current.metageneration, signal)
+      await api.repeat(async () => {
+        const current = await read(item, signal)
+        // A patch only changes what it names; null removes a property.
+        const removed = Object.keys(current.metadata ?? {}).filter(k => !Object.hasOwn(wanted.metadata ?? {}, k)).map(k => [k, null] as const)
+        const headers = HEADER_NAMES.map(propertyOf).filter(p => (wanted[p] ?? '') !== (current[p] ?? '')).map(p => [p, wanted[p] || null] as const)
+        await patchObject(api, item, { ...Object.fromEntries(headers), metadata: { ...Object.fromEntries(removed), ...wanted.metadata } }, current, signal)
+      }, signal)
     },
     suggestions: [...HEADER_NAMES],
   }

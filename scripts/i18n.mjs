@@ -56,7 +56,7 @@ const DYNAMIC = {
   'src/ui/windows/preferences/pages/OAuth.tsx': { steps: 'registrations' },
   'src/ui/windows/shared/CertificateDialog.tsx': { 'request.reason': 'engine' },
   'src/ui/windows/shared/LoginDialog.tsx': { 'prompt.title': 'engine', 'prompt.reason': 'engine', 'fields.username.label': 'engine', 'fields.password.label': 'engine', 'descriptor.usernamePlaceholder': 'engine' },
-  'src/ui/windows/shared/MessagePrompts.tsx': { 'request.title': 'engine', 'request.message': 'engine', 'request.ok': 'engine', 'request.cancel': 'engine' },
+  'src/ui/windows/shared/MessagePrompts.tsx': { 'request.title': 'engine', 'request.message': 'engine', 'request.ok': 'engine', other: 'engine', 'request.cancel': 'engine' },
   'src/ui/windows/shared/PathField.tsx': { 'f.name': 'certificateFilters' },
   'src/ui/windows/shared/PermissionGrid.tsx': { name: 'permissionClasses', label: 'permissionBits' },
   'src/ui/windows/shared/TransferPromptDialog.tsx': { label: 'exists', 'item.warning': 'engine' },
@@ -69,7 +69,7 @@ const DYNAMIC = {
 
 /** Texts of the engine are found by the shape of the code: members of object literals and arguments of methods. */
 const ENGINE = /^src\/(core|engine|protocols|main)\//
-const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'warning'])
+const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'other', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'warning'])
 const ENGINE_METHODS = { status: 0, task: 0, notify: 0, message: 0, run: 1 }
 
 /** Names, identifiers and formats that are the same in every language. */
@@ -141,6 +141,19 @@ function children({ node, m }, step) {
   return (step === '*' ? list : [list[step]]).filter(Boolean).map(node => ({ node, m }))
 }
 
+/** Texts of a template with `\0` for each value. Parts that depend on a condition give one text for each case: `failed${reason ? `: ${reason}` : ''}`. */
+function variants(node) {
+  node = bare(node)
+  if (node.type === 'Literal' && typeof node.value === 'string') return [node.value]
+  if (node.type === 'ConditionalExpression') {
+    const both = [node.consequent, node.alternate].map(bare)
+    if (both.every(b => /^(TemplateLiteral|ConditionalExpression)$/.test(b.type) || typeof b.value === 'string')) return [...new Set(both.flatMap(variants))]
+  }
+  if (node.type !== 'TemplateLiteral') return ['\0']
+  return node.quasis.reduce((texts, q, i) => texts.flatMap(t => (i ? variants(node.expressions[i - 1]) : ['']).map(v => t + v + q.value.cooked)), [''])
+}
+const numbered = text => { let n = 0; return text.replace(/\0/g, () => `{${n++}}`) }
+
 /** Follows an expression to its texts. `open` are the parts that are only known at run time. */
 function resolve(node, m, depth = 0) {
   node = bare(node)
@@ -149,10 +162,7 @@ function resolve(node, m, depth = 0) {
   if (!node || depth > 6) return open
   switch (node.type) {
     case 'Literal': return { texts: typeof node.value === 'string' && node.value ? [{ text: node.value, node, m }] : [], open: [] }
-    case 'TemplateLiteral': {
-      const text = node.quasis.map((q, i) => q.value.cooked + (i < node.expressions.length ? `{${i}}` : '')).join('')
-      return { texts: [{ text, node, m, filled: node.expressions.length > 0 }], open: [] }
-    }
+    case 'TemplateLiteral': return { texts: variants(node).map(text => ({ text: numbered(text), node, m, filled: node.expressions.length > 0 })), open: [] }
     case 'ConditionalExpression': return all([resolve(node.consequent, m, depth), resolve(node.alternate, m, depth)])
     case 'LogicalExpression': return node.operator === '&&' ? resolve(node.right, m, depth) : all([resolve(node.left, m, depth), resolve(node.right, m, depth)])
     case 'Identifier': {

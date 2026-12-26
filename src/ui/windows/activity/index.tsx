@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { ActivityInfo, WindowParams } from '../../../shared/api.ts'
 import { t } from '../../../shared/i18n.ts'
-import { Button, DialogHost, Icon, ListView, ProgressBar, StatusBar, WindowFrame, showContextMenu } from '../../kit/index.ts'
+import { Button, DialogHost, Icon, ListView, ProgressBar, StatusBar, WindowFrame, showContextMenu, visibleText } from '../../kit/index.ts'
 import type { Column } from '../../kit/index.ts'
 import { showError } from '../shared/errors.ts'
 import { formatNumber } from '../shared/format.ts'
@@ -16,8 +16,8 @@ function ActivityRow({ activity }: { activity: ActivityInfo }) {
     <div className="activity-row" data-state={activity.state}>
       <Icon name="activity" size={32} {...(!running && { badge: 'waiting' })} />
       <div className="activity-text">
-        <div className="activity-title" title={activity.title}>{t(activity.title)}</div>
-        <div className="activity-status">{activity.status ? t(activity.status) : running ? t('Running') : t('Waiting...')}</div>
+        <div className="activity-title" title={visibleText(activity.title)}>{visibleText(t(activity.title))}</div>
+        <div className="activity-status">{activity.status ? visibleText(t(activity.status)) : running ? t('Running') : t('Waiting...')}</div>
       </div>
       <div className="activity-progress">{running && <ProgressBar width="100%" />}</div>
       <Button label={t('Stop')} icon="stop" title={t('Stop this task')} onClick={() => cancel([activity])} />

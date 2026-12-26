@@ -10,7 +10,7 @@ import { toBackendError } from '../../../src/core/errors.ts'
 /*
  * Stateful pCloud built from https://docs.pcloud.com. It answers for both regions and for the download servers, told
  * apart by the Host header. Parameters that the documentation does not list for a method are recorded in `violations`.
- * The upload sessions follow pCloud's Swift and PHP SDKs. Ids and hashes need more than 53 bits, which the documentation
+ * The upload sessions follow pCloud's Swift and PHP SDKs and its C client. Ids and hashes need more than 53 bits, which the documentation
  * demands clients to support.
  */
 
@@ -18,6 +18,8 @@ const FILE = ['fileid', 'path'], FOLDER = ['folderid', 'path'], TARGET = ['topat
 const LINK = ['expire', 'maxdownloads', 'maxtraffic', 'shortlink', 'linkpassword']
 const PARAMETERS: Record<string, string[]> = {
   getdigest: [], logout: [],
+  // OAuth 2.0 clients also send the last two (RFC 6749 section 4.1.3), which pCloud does not mention.
+  oauth2_token: ['client_id', 'client_secret', 'code', 'grant_type', 'redirect_uri'],
   userinfo: ['getauth', 'logout', 'username', 'password', 'passworddigest', 'digest', 'device', 'deviceid', 'authexpire', 'authinactiveexpire', 'code'],
   tfa_login: ['getauth', 'token', 'code', 'trustdevice', 'device', 'deviceid', 'authexpire', 'authinactiveexpire'],
   listfolder: [...FOLDER, 'recursive', 'showdeleted', 'nofiles', 'noshares'],
@@ -41,7 +43,7 @@ const MESSAGES: Record<number, string> = {
   1016: 'No full topath or toname/tofolderid provided.', 1018: "Invalid 'fileid' provided.", 1035: "Please provide 'comment'.", 2000: 'Log in failed.', 2001: 'Invalid file/folder name.',
   2002: 'A component of parent directory does not exist.', 2003: 'Access denied. You do not have permissions to preform this operation.', 2004: 'File or folder alredy exists.',
   2005: 'Directory does not exist.', 2007: 'Cannot delete the root folder.', 2008: 'User is over quota.', 2009: 'File not found.', 2041: 'Connection broken.', 2043: 'Cannot move a folder to a subfolder of itself.',
-  2067: 'Upload not found.', 2094: "Invalid 'access_token' provided.", 4000: 'Too many login tries from this IP address.', 5000: 'Internal error. Try again later.', 5002: 'Internal error, no servers available. Try again later.',
+  2012: "Invalid 'code' provided.", 2023: 'You are trying to place shared folder into another shared folder.', 2321: 'Wrong location.', 1900: 'Upload not found.', 2067: 'Upload not found.', 2094: "Invalid 'access_token' provided.", 4000: 'Too many login tries from this IP address.', 5000: 'Internal error. Try again later.', 5002: 'Internal error, no servers available. Try again later.',
 }
 
 class ApiFailure extends Error { readonly result: number; constructor(result: number) { super(MESSAGES[result]); this.result = result } }
@@ -75,11 +77,19 @@ export class PCloudMock {
   quota = 10_000_000_000
   /** Results to answer before the method runs, first in, first out. */
   readonly failures: { method: string; result: number }[] = []
+  /** Result to answer instead of running the method; undefined runs it. */
+  intercept: ((method: string, query: Query) => number | undefined) | undefined
+  /** Methods that run, but whose answer gets lost with the connection; first in, first out. */
+  readonly lost: string[] = []
   /** Download servers that are down. */
   readonly brokenHosts = new Set<string>()
   ignoreRanges = false
   /** Closes the connection in the middle of a download. */
   breakDownloads = false
+  /** Falls silent in the middle of a download. */
+  stallDownloads = false
+  /** Connections that wait for the rest of a stalled transfer. */
+  readonly stalled = new Set<IncomingMessage>()
   readonly requests: Recorded[] = []
   readonly violations: string[] = []
   readonly sessions = new Set<string>()
@@ -335,6 +345,7 @@ export class PCloudMock {
   /** Returns the answer of a login, or undefined when the request is authorised in another way. */
   #authenticate(method: string, q: Query, authorization: string | undefined, local: boolean): Record<string, unknown> | undefined {
     const session = () => { const auth = randomUUID(); this.sessions.add(auth); return { auth, email: this.email } }
+    if (method === 'oauth2_token') return local && q.code === 'the-code' ? { access_token: this.oauthToken, token_type: 'bearer', uid: 1234 } : fail(2012)
     if (method === 'getdigest') { const digest = randomUUID(); this.#digests.add(digest); return { digest, expires: now() + 30 } }
     if (method === 'tfa_login') return local && q.token === 'tfa-token' && q.code === '123456' ? session() : fail(2012)
     if (q.username !== undefined) {
@@ -361,7 +372,9 @@ export class PCloudMock {
     try {
       if (/^c\d+\.pcloud\.com$/.test(host)) return this.#download(url, request, response)
       const chunks: Buffer[] = []
+      this.#track(request)
       for await (const chunk of request) chunks.push(chunk as Buffer)
+      this.stalled.delete(request)
       const body = Buffer.concat(chunks)
       const method = url.pathname.slice(1)
       const query = Object.fromEntries(url.searchParams)
@@ -373,32 +386,37 @@ export class PCloudMock {
       if (!allowed) { this.violations.push(`unknown method ${method}`); response.writeHead(404).end(); return }
       const q = { ...query, ...form }
       for (const name of Object.keys(q)) if (!allowed.includes(name) && !GLOBAL.includes(name)) this.violations.push(`${method} has no parameter ${name}`)
-      if (q.timeformat !== 'timestamp') this.violations.push(`${method} would answer with textual dates`)
+      if (q.timeformat !== 'timestamp' && method !== 'oauth2_token') this.violations.push(`${method} would answer with textual dates`)
       if (query.auth && request.headers.authorization) this.violations.push('two tokens')
       if ((method.startsWith('upload')) && request.headers['transfer-encoding']) this.violations.push('upload without Content-Length')
       this.#answer(response, () => {
         const i = this.failures.findIndex(f => f.method === method)
         if (i >= 0) fail(this.failures.splice(i, 1)[0]!.result)
+        const result = this.intercept?.(method, q)
+        if (result) fail(result)
         return this.#authenticate(method, q, request.headers.authorization, local) ?? this.#run(method, q, body, request)
-      })
+      }, this.lost[0] === method)
     } catch (e) {
       if (!request.destroyed) this.violations.push(String(e))
       response.destroy()
     }
   }
-  #answer(response: ServerResponse, run: () => Record<string, unknown>): void {
+  #track(request: IncomingMessage): void { this.stalled.add(request); request.once('close', () => { if (!request.complete) this.stalled.delete(request) }); request.socket.once('close', () => this.stalled.delete(request)) }
+  #answer(response: ServerResponse, run: () => Record<string, unknown>, lost: boolean): void {
     let answer: Record<string, unknown>
     try { answer = { result: 0, ...run() } } catch (e) {
       if (!(e instanceof ApiFailure)) throw e
       answer = { result: e.result, error: e.message }
       response.setHeader('x-error', String(e.result))
     }
+    if (lost) { this.lost.shift(); response.destroy(); return }
     response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(answer))
   }
   #download(url: URL, request: IncomingMessage, response: ServerResponse): void {
     const data = this.#downloads.get(url.pathname)
     if (request.headers.authorization || url.searchParams.has('auth')) this.violations.push('token sent to a download server')
     if (!data) return void response.writeHead(410).end()
+    if (this.stallDownloads) { this.#track(request); response.writeHead(200, { 'content-length': data.length }); response.write(data.subarray(0, 1000)); return }
     if (this.breakDownloads) { response.writeHead(200, { 'content-length': data.length }); response.write(data.subarray(0, 1000), () => response.destroy()); return }
     const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '')
     if (!range || this.ignoreRanges) return void response.writeHead(200, { 'content-length': data.length }).end(data)

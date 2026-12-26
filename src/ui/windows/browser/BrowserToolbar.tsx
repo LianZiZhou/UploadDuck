@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { command } from '../../../shared/commands.ts'
 import { t } from '../../../shared/i18n.ts'
-import { ComboBox, showContextMenu, Toolbar } from '../../kit/index.ts'
+import { ComboBox, showContextMenu, Toolbar, visibleText } from '../../kit/index.ts'
 import type { ToolbarItem } from '../../kit/index.ts'
 import { protocolIcon } from '../shared/protocols.ts'
 import { shortcutText } from './accelerators.ts'
@@ -13,12 +13,13 @@ import { backEntries, forwardEntries } from './history.ts'
 import type { History } from './history.ts'
 import { actionMenu, commandItems } from './menus.ts'
 import type { MenuSource } from './menus.ts'
+import { splitPassword } from '../bookmark/draft.ts'
 import { parseToolbar, toolbarLabel } from './toolbar-config.ts'
 
 /** Folders behind the back or forward button, nearest first. */
 export function historyMenu(source: MenuSource, history: History, direction: 1 | -1) {
   const entries = direction < 0 ? backEntries(history) : forwardEntries(history)
-  return entries.slice(0, 20).map((e, i) => ({ label: e.path.replace(/&/g, '&&'), icon: 'folder', onClick: () => { void source.controller.session.go(direction * (i + 1)) } }))
+  return entries.slice(0, 20).map((e, i) => ({ label: visibleText(e.path).replace(/&/g, '&&'), icon: 'folder', onClick: () => { void source.controller.session.go(direction * (i + 1)) } }))
 }
 
 export function BrowserToolbar({ source }: { source: MenuSource }) {
@@ -82,5 +83,5 @@ function QuickConnect() {
     setValue(full)
   }
   const items = completions(hosts, typed.current, descriptors, 20).map(c => ({ value: c.value, label: c.label, icon: protocolIcon(descriptorOf(c.host, descriptors) ?? { id: c.host.protocol }) }))
-  return <span ref={box}><ComboBox editable width={210} dropWidth={300} value={value} items={items} title={t('Quick Connect')} placeholder={t('Quick Connect')} onChange={onChange} onCommit={text => { typed.current = text; setValue(text); void controller.quickConnect(text) }} /></span>
+  return <span ref={box}><ComboBox editable width={210} dropWidth={300} value={value} items={items} title={t('Quick Connect')} placeholder={t('Quick Connect')} onChange={onChange} onCommit={text => { const { url } = splitPassword(text); typed.current = url; setValue(url); void controller.quickConnect(text) }} /></span>
 }

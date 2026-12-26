@@ -12,4 +12,6 @@
 .ud-properties { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; align-items: baseline; }
 .ud-properties > dd { margin: 0; min-width: 0; overflow-wrap: anywhere; user-select: text; }
 .ud-alert { appearance: none; border: 0; padding: 0; background: none; line-height: 0; cursor: pointer; }
+/* Value that the user has not entered. */
+.ud-suggested > input { font-style: italic; }
 .ud-cell { display: inline-flex; align-items: center; gap: 3px; vertical-align: top; }

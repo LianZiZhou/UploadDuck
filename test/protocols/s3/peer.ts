@@ -11,8 +11,8 @@ import { S3Session } from '../../../src/protocols/s3/session.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
 
-const python = fileURLToPath(new URL('../../../.venv-test/Scripts/python.exe', import.meta.url))
-export const available = existsSync(python)
+const python = ['Scripts/python.exe', 'bin/python'].map(p => fileURLToPath(new URL('../../../.venv-test/' + p, import.meta.url))).find(existsSync)
+export const available = python !== undefined
 if (!available) console.warn('Skipping S3 server tests: .venv-test with moto is missing')
 
 export const KEYS: Credentials = { username: 'AKIAIOSFODNN7EXAMPLE', password: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' }
@@ -24,7 +24,7 @@ export interface Peer { port: number; stop(): Promise<void>; set(state: Record<s
 
 /** moto behind the gate in `server.py`. */
 export async function startPeer(): Promise<Peer> {
-  const child: ChildProcess = spawn(python, [fileURLToPath(new URL('./server.py', import.meta.url))], {
+  const child: ChildProcess = spawn(python!, [fileURLToPath(new URL('./server.py', import.meta.url))], {
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONUNBUFFERED: '1', AWS_ACCESS_KEY_ID: 'x', AWS_SECRET_ACCESS_KEY: 'x' },
   })
   let errors = ''

@@ -15,6 +15,7 @@ import { factsOf, parentId } from './model.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt } from './run.ts'
+import { closed } from './streams.ts'
 
 const BLOCK = 512 * 1024
 const LARGEST_SEGMENT = 64 * 1024 * 1024
@@ -88,6 +89,7 @@ async function receive(run: Run, stream: Readable, writer: BlockWriter, file: Fi
         const piece = rest.subarray(0, run.throttle.down.piece)
         rest = rest.subarray(piece.length)
         await run.throttle.down.take(piece.length)
+        if (o.signal.aborted) throw new BackendError('canceled')
         o.hash?.(piece)
         file.add(piece.length)
         left -= piece.length
@@ -99,6 +101,7 @@ async function receive(run: Run, stream: Readable, writer: BlockWriter, file: Fi
     o.signal.removeEventListener('abort', abort)
     stream.destroy()
     await writer.flush()
+    await closed(stream)
   }
 }
 
@@ -107,6 +110,7 @@ export async function download(run: Run, unit: Unit, file: FileProgress): Promis
   const target = unit.local!, partial = partialPath(target)
   // The folder of a selected file may not exist yet, for example the download folder.
   if (parentId(unit.id) === undefined) await mkdir(dirname(target), { recursive: true }).catch(e => { throw localError(e, dirname(target)) })
+  if (unit.decision === 'append' && await askWhole(run, unit)) unit.decision = 'replace'
   if (unit.decision === 'append') {
     // The existing file is the beginning of this one, written by another program.
     await renameLocal(target, partial)
@@ -125,6 +129,12 @@ export async function download(run: Run, unit: Unit, file: FileProgress): Promis
   }
   await finish(run, unit, partial)
 }
+
+/** Encrypted files that only a complete read can check are never resumed or divided. */
+export async function readsWhole(run: Run, session: Session, unit: Unit): Promise<boolean> {
+  return unit.whole ??= await session.features.ranges?.(refOf(unit.remote), { signal: run.signal }) === false
+}
+const askWhole = (run: Run, unit: Unit) => attempt(run, () => run.source.use(run.signal, session => readsWhole(run, session, unit)))
 
 async function dropPartial(partial: string): Promise<void> {
   for (const path of [partial, partial + '.json']) await rm(path, { force: true }).catch(e => { throw localError(e, path) })
@@ -148,7 +158,13 @@ async function verify(run: Run, unit: Unit, path: string, hash: string | undefin
   const expected = unit.source.checksum
   if (!run.down.checksum || !expected) return true
   if (hash === undefined) run.message('Verifying checksum of {0}')
-  return sameHash(expected, hash === undefined ? await hashFile(path, expected.algorithm, run.signal) : { algorithm: expected.algorithm, hash })
+  const actual = hash ?? (await hashFile(path, expected.algorithm, run.signal)).hash
+  if (actual.length !== expected.hash.length) {
+    // Some servers label a checksum with the wrong algorithm.
+    run.deps.log.warn('Ignored an invalid checksum', { path: unit.remote.path, algorithm: expected.algorithm })
+    return true
+  }
+  return sameHash(expected, { algorithm: expected.algorithm, hash: actual })
 }
 
 /** Attributes are set before the file gets its final name, so that others never see it half-finished. */
@@ -172,14 +188,15 @@ interface Fetched { /** Checksum calculated on the way. */ hash?: string; /** Co
 /** Fetches the contents of `unit.remote` into the file `partial`. */
 export async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, append: boolean): Promise<Fetched> {
   const { size } = unit.source
-  const keep = size !== undefined && size >= RESUMABLE
+  let keep = size !== undefined && size >= RESUMABLE
   const state = new JsonFile<PartialState>(partial + '.json', run.deps.log)
   const identity = JSON.stringify([refOf(unit.remote), size, unit.source.modified, unit.source.etag, unit.source.checksum?.hash])
-  const have = append || (keep && !run.fresh) ? await stat(partial).then(s => s.size, () => 0) : 0
+  let have = append || (keep && !run.fresh) ? await stat(partial).then(s => s.size, () => 0) : 0
   const saved = have && !append ? await state.read() : undefined
   let start = append ? have : saved?.identity === identity ? have : 0
   if (size !== undefined && start > size) start = 0
-  const segments = run.options.getBoolean('queue.download.segments', true) && run.workers.size > 1 && size !== undefined && size >= run.options.getNumber('queue.download.segments.threshold', 10_485_760)
+  let segments = run.options.getBoolean('queue.download.segments', true) && run.workers.size > 1 && size !== undefined && size >= run.options.getNumber('queue.download.segments.threshold', 10_485_760)
+  if (!append && (have || segments) && await askWhole(run, unit)) { keep = segments = false; have = start = 0 }
   let handle: FileHandle | undefined
   try {
     handle = await open(partial, start ? 'r+' : 'w+').catch(e => { throw localError(e, partial) })
@@ -202,7 +219,7 @@ export async function fetch(run: Run, unit: Unit, file: FileProgress, partial: s
   } catch (e) {
     await handle?.close().catch(() => undefined)
     handle = undefined
-    if (!keep) await dropPartial(partial).catch(() => undefined)
+    if (!keep || unit.whole) await dropPartial(partial).catch(() => undefined)
     throw e
   } finally { await handle?.close() }
 }
@@ -221,7 +238,7 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
   await attempt(run, async n => {
     if (n && unit.source.size === undefined) await restart()
     await run.source.use(run.signal, async session => {
-      if (n && stored && await changed(run, session, unit)) await restart()
+      if (n && stored && (await readsWhole(run, session, unit) || await changed(run, session, unit))) await restart()
       if (stored && stored === unit.source.size) return
       let stream: Readable
       try { stream = await session.features.read(refOf(unit.remote), { signal: run.signal, ...(stored && { offset: stored }) }) } catch (e) {
@@ -239,7 +256,7 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
         unit.source = factsOf(now)
       }
     })
-  }, { position: () => unit.source.size === undefined ? 0 : stored })
+  }, { position: () => unit.source.size === undefined || unit.whole ? 0 : stored })
   return { resumed: start > 0, ...(hasher && unit.source.checksum && { hash: hasher.digest() }) }
 }
 

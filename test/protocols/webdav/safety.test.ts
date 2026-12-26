@@ -2,6 +2,8 @@ import { existsSync, readdirSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { Duplex } from 'node:stream'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { encodeHref, parseHref } from '../../../src/protocols/webdav/href.ts'
@@ -93,6 +95,10 @@ describe('safety', () => {
       await expect(names('/private', { href: '/private/', status: '403 Forbidden' })).rejects.toMatchObject({ code: 'access-denied' })
       await expect(names('/gone', { href: '/gone/', status: '404 Not Found' })).rejects.toMatchObject({ code: 'not-found' })
     })
+    it('shows items that may not be read, so that nobody takes them for deleted', async () => {
+      serve((req, res) => { req.resume(); multistatus(res, [dir('/mixed/'), { href: '/mixed/secret/', status: '403 Forbidden' }, { href: '/mixed/gone', status: '404 Not Found' }, { href: '/mixed/a' }]) })
+      expect((await listAll(s, folder('/mixed'))).map(i => [i.path, i.type, i.attributes.readable])).toEqual([['/mixed/secret', 'directory', false], ['/mixed/a', 'file', undefined]])
+    })
     it('gives up on an endless element', async () => {
       serve((req, res) => {
         req.resume(); res.writeHead(207); res.write('<D:multistatus xmlns:D="DAV:"><D:response><D:href>/')
@@ -150,6 +156,76 @@ describe('safety', () => {
       answer(true)
       expect((await put(large, {})).attributes.size).toBe(large.length)
     })
+    it('ends within a second when the source or the server stalls', async () => {
+      const stalled = (first: number) => Readable.from((async function* () { yield Buffer.alloc(first); await new Promise(() => {}) })(), { objectMode: false })
+      const { session, context } = await openSession(front.port)
+      const sockets: Duplex[] = [], { connect } = context.connector
+      context.connector.connect = async o => { const socket = await connect(o); sockets.push(socket); return socket }
+      serve((req, res) => { if (req.headers.expect) res.writeContinue(); req.resume() })
+      for (const [first, size] of [[10, 1000], [300_000, 1_000_000], [300_000, undefined], [0, 1000]] as const) {
+        const controller = new AbortController(), source = stalled(first)
+        const upload = session.features.write!(file('/f'), source, { ...(size !== undefined && { size }), signal: controller.signal })
+        setTimeout(() => controller.abort(), 200)
+        const start = Date.now()
+        await expect(upload).rejects.toMatchObject({ code: 'canceled' })
+        expect(Date.now() - start).toBeLessThan(1000)
+        expect(source.destroyed).toBe(true)
+      }
+      const controller = new AbortController()
+      const upload = session.features.write!(file('/f'), bufferStream(large), { size: large.length, signal: controller.signal })
+      setTimeout(() => controller.abort(), 200)
+      await expect(upload).rejects.toMatchObject({ code: 'canceled' })
+      // A reader that stops while the server stalls.
+      serve((_, res) => { res.writeHead(200, { 'content-length': 100 }); res.write('begin') })
+      const stream = await session.features.read(file('/f'))
+      await new Promise(done => stream.once('data', done))
+      stream.destroy()
+      await expect.poll(() => sockets.filter(x => !x.destroyed).length, { timeout: 1000 }).toBe(0)
+      await session.close()
+    })
+    it('gives a source that fails early a listener', async () => {
+      serve(async (req, res) => { if (req.headers.expect) res.writeContinue(); try { await readAll(req) } catch { return } res.writeHead(201).end() })
+      const source = new Readable({ read() {} })
+      const upload = s.features.write!(file('/f'), source, { size: large.length })
+      source.destroy(Object.assign(new Error('gone'), { code: 'ENOENT' }))
+      await expect(upload).rejects.toMatchObject({ code: 'local-not-found' })
+    })
+    it('finds out about `Content-Range` without touching the file', async () => {
+      // Replaces the content by the part, like the servers based on the WebDAV package of Go.
+      const files = new Map<string, Buffer>([['/f', Buffer.from('0123456789')]])
+      serve(async (req, res) => {
+        const { url = '' } = req, body = await readAll(req)
+        if (req.method === 'PUT') { files.set(url, body); return res.writeHead(201).end() }
+        if (req.method === 'DELETE') { files.delete(url); return res.writeHead(204).end() }
+        if (req.method === 'GET') return res.end(files.get(url))
+        multistatus(res, [{ href: url, folder: url === '/', props: `<D:getcontentlength>${files.get(url)?.length ?? 0}</D:getcontentlength>` }])
+      })
+      for (let i = 0; i < 2; i++) await expect(put(Buffer.from('abc'), { size: 3, append: true, offset: 10 })).rejects.toMatchObject({ code: 'unsupported' })
+      expect([...files].map(([name, data]) => [name, data.toString()])).toEqual([['/f', '0123456789']])
+      expect(log.filter(l => l.startsWith('PUT'))).toHaveLength(2)
+    })
+    it('does not fail because of attributes the server refuses', async () => {
+      serve(async (req, res) => { await readAll(req); if (req.method === 'PROPPATCH') return res.writeHead(403).end(); if (req.method === 'PUT') return res.writeHead(201).end(); root(res) })
+      await put(Buffer.from('x'), { size: 1, metadata: { 'not a name': '1' }, modified: Date.now() })
+      await put(Buffer.from('x'), { size: 1, metadata: { name: '1' } })
+      await expect(s.features.metadata!.set(file('/f'), { name: '1' })).rejects.toMatchObject({ code: 'access-denied' })
+    })
+    it('still stores dates after a file that must not be changed', async () => {
+      const { session } = await openSession(front.port)
+      let date = ''
+      serve(async (req, res) => {
+        const body = (await readAll(req)).toString()
+        if (req.method !== 'PROPPATCH') return multistatus(res, [{ href: req.url!, props: `<D:getlastmodified>${date}</D:getlastmodified>` }])
+        if (req.url === '/readonly') return res.writeHead(403).end()
+        date = /getlastmodified>([^<]+)</.exec(body)?.[1] ?? date
+        res.writeHead(200).end()
+      })
+      const modified = Date.UTC(2020, 1, 2), { timestamps } = session.features
+      await expect(timestamps!.set(file('/readonly'), { modified })).rejects.toMatchObject({ code: 'access-denied' })
+      await timestamps!.set(file('/normal'), { modified })
+      expect(date).toBe(new Date(modified).toUTCString())
+      await session.close()
+    })
     it('does not wait for permission to send small files', async () => {
       const { session } = await openSession(front.port)
       // Ignores the header instead of answering `100 Continue`.
@@ -169,7 +245,7 @@ describe('safety', () => {
         req.resume()
         if (req.method === 'PROPFIND') return items.includes(req.url!) ? multistatus(res, [{ href: req.url!, folder: req.url!.endsWith('/') }]) : res.writeHead(404).end()
         if (req.method !== method) return res.writeHead(500).end()
-        if (!lost) { lost = true; items = after; return void req.socket.destroy() }
+        if (!lost || before === after) { lost = true; items = after; return void req.socket.destroy() }
         res.writeHead(method === 'MKCOL' ? 405 : method === 'COPY' ? 412 : 404).end()
       })
     }
@@ -182,7 +258,8 @@ describe('safety', () => {
       expect(log.filter(l => l.startsWith('MOVE'))).toHaveLength(1)
     })
     it('does not report a rename that was not done', async () => {
-      lose('MOVE', ['/a', '/b'], ['/a', '/b'])
+      const unchanged = ['/a', '/b']
+      lose('MOVE', unchanged, unchanged)
       await expect(retrying.features.move!.run(file('/a'), file('/b'), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
     })
     it('repeats a deletion without complaining about the missing file', async () => {
@@ -196,17 +273,84 @@ describe('safety', () => {
     })
   })
 
-  it('survives the loss of a lock', async () => {
+  it('finishes a rename in two steps although it was canceled in between', async () => {
+    // Case-insensitive, and slow enough to be canceled.
+    let name = '/case.txt'
+    const moves: string[] = []
+    serve(async (req, res) => {
+      req.resume()
+      const same = req.url!.toLowerCase() === name.toLowerCase()
+      if (req.method === 'PROPFIND') return same ? multistatus(res, [{ href: req.url! }]) : res.writeHead(404).end()
+      const target = new URL(String(req.headers.destination)).pathname
+      moves.push(target)
+      if (!same) return res.writeHead(404).end()
+      name = target
+      await new Promise(r => setTimeout(r, 150))
+      res.writeHead(201).end()
+    })
+    const start = Date.now()
+    await expect(s.features.move!.run(file('/case.txt'), file('/CASE.txt'), { signal: AbortSignal.timeout(80) })).rejects.toMatchObject({ code: 'canceled' })
+    expect(Date.now() - start).toBeLessThan(1000)
+    await expect.poll(() => name).toBe('/CASE.txt')
+    expect(moves).toHaveLength(2)
+  })
+  it('does not let one canceled upload decide for the others', async () => {
     const { session } = await openSession(front.port)
+    const files = new Map<string, Buffer>([['/f', Buffer.from('01')], ['/g', Buffer.from('01')]])
+    serve(async (req, res) => {
+      const { url = '' } = req, body = await readAll(req)
+      const [, from] = /^bytes (\d+)-/.exec(String(req.headers['content-range'] ?? '')) ?? []
+      if (req.method === 'PUT') { await new Promise(r => setTimeout(r, 100)); files.set(url, from ? Buffer.concat([files.get(url)!.subarray(0, Number(from)), body]) : body); return res.writeHead(201).end() }
+      if (req.method === 'DELETE') { files.delete(url); return res.writeHead(204).end() }
+      if (req.method === 'GET') return res.end(files.get(url))
+      multistatus(res, [{ href: url, folder: url === '/', props: `<D:getcontentlength>${files.get(url)?.length ?? 0}</D:getcontentlength>` }])
+    })
+    const append = (path: string, signal?: AbortSignal) => session.features.write!(file(path), bufferStream('23'), { size: 2, append: true, offset: 2, ...(signal && { signal }) })
+    const first = expect(append('/f', AbortSignal.timeout(50))).rejects.toMatchObject({ code: 'canceled' })
+    await append('/g')
+    await first
+    expect([...files].map(([name, data]) => name + data)).toEqual(['/f01', '/g0123'])
+    await session.close()
+  })
+  it('submits the locks of everything a request changes', async () => {
+    // RFC 4918, sections 7.4 and 10.4.3. wsgidav refuses locked members even then, so a mock checks the header.
+    const headers: Record<string, string | undefined> = {}
     serve((req, res) => {
       req.resume()
+      if (req.method === 'OPTIONS') return res.writeHead(200, { dav: '1, 2' }).end()
+      if (req.method === 'LOCK') return res.writeHead(200, { 'lock-token': `<urn:${req.url}>` }).end()
+      if (req.method === 'PROPFIND') return multistatus(res, [{ href: req.url!, folder: req.url!.endsWith('/') }])
+      headers[req.method!] = req.headers.if as string
+      res.writeHead(204).end()
+    })
+    const { session } = await openSession(front.port)
+    const lock = (path: string) => session.features.lock!.lock(file(path))
+    const tag = (path: string) => `<http://127.0.0.1:${front.port}${path}> (<urn:${path}>)`
+    await lock('/dir/a%20b'.replace('%20', ' ')); await lock('/direct'); await lock('/target')
+    await session.features.copy!.run(file('/x'), file('/target'), { overwrite: true })
+    expect(headers.COPY).toBe(tag('/target'))
+    await session.features.move!.run(folder('/dir'), folder('/other'))
+    expect(headers.MOVE).toBe(tag('/dir/a%20b'))
+    await lock('/other/c')
+    await session.features.delete!.run([folder('/other')])
+    expect(headers.DELETE).toBe(tag('/other/c'))
+    await session.features.delete!.run([file('/direct')])
+    expect(headers.DELETE).toBe('(<urn:/direct>)')
+    // The locks are gone with the items.
+    await session.features.delete!.run([folder('/other'), folder('/dir')])
+    expect(headers.DELETE).toBeUndefined()
+    await session.close()
+  })
+  it('survives the loss of a lock', async () => {
+    serve((req, res) => {
+      req.resume()
+      if (req.method === 'OPTIONS') return res.writeHead(200, { dav: '1, 2' }).end()
       if (req.method !== 'LOCK') return root(res)
       if (req.headers.if) return res.writeHead(412).end()
       res.writeHead(200, { 'lock-token': '<opaquelocktoken:1>' }).end('<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:timeout>Second-0</D:timeout></D:activelock></D:lockdiscovery></D:prop>')
     })
-    await session.features.lock?.lock(file('/x'))
-    const lock = (session as unknown as { lock(f: object): Promise<string> }).lock
-    await lock.call(session, file('/x'))
+    const { session } = await openSession(front.port)
+    await session.features.lock!.lock(file('/x'))
     await session.ping()
     await session.ping()
     expect(log.filter(l => l === 'LOCK /x')).toHaveLength(2)
@@ -249,15 +393,6 @@ describe.skipIf(!hasPython)('safety with wsgidav', () => {
       expect(await text('locked.txt')).toBe('new')
       await s.features.lock!.unlock(file('/locked.txt'), token).catch(() => undefined)
     })
-    it('moves and deletes a folder with a file this session has locked', async () => {
-      await mkdir(at('holder')); await writeFile(at('holder/in.txt'), 'x')
-      await s.features.lock!.lock(file('/holder/in.txt'))
-      await s.features.move!.run(folder('/holder'), folder('/holder2'))
-      expect(await text('holder2/in.txt')).toBe('x')
-      await s.features.lock!.lock(file('/holder2/in.txt'))
-      await s.features.delete!.run([folder('/holder2')])
-      expect(existsSync(at('holder2'))).toBe(false)
-    })
     it('stores date and properties with a lock of another session', async () => {
       await writeFile(at('other.txt'), 'old')
       const token = await s.features.lock!.lock(file('/other.txt'))
@@ -271,12 +406,15 @@ describe.skipIf(!hasPython)('safety with wsgidav', () => {
     })
   })
 
-  it('passes a lock on when the server only accepts its own address', async () => {
+  it('remembers that the server only accepts paths as target', async () => {
     // Behind a proxy that ends TLS the server knows itself by another scheme and takes paths only.
-    const front = await startFront((req, res) => /^https?:/.test(String(req.headers.destination ?? '')) ? (req.resume(), res.writeHead(502, { 'content-length': 0 }).end()) : forward(server.port, req, res))
+    let refused = 0
+    const front = await startFront((req, res) => /^https?:/.test(String(req.headers.destination ?? '')) ? (refused++, req.resume(), res.writeHead(502, { 'content-length': 0 }).end()) : forward(server.port, req, res))
     const { session } = await openSession(front.port)
     await writeFile(at('behind.txt'), 'x')
     expect((await session.features.move!.run(file('/behind.txt'), file('/moved.txt'))).path).toBe('/moved.txt')
+    await session.features.move!.run(file('/moved.txt'), file('/again.txt'))
+    expect(refused).toBe(1)
     await session.close(); await front.stop()
   })
 })

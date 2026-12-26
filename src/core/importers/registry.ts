@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BackendError } from '../errors.ts'
+import { system32 } from '../preferences/files.ts'
 import { decodeText } from './text.ts'
 
 /** Registry key. Names of values and sub keys are lower case because the registry ignores case; `name` keeps the spelling. */
@@ -58,7 +59,7 @@ export function parseRegistryExport(text: string): RegistryKey {
 }
 
 function reg(...args: string[]): Promise<boolean> {
-  return new Promise(resolve => { execFile('reg.exe', args, { windowsHide: true, timeout: 15_000 }, error => resolve(!error)) })
+  return new Promise(resolve => { execFile(system32('reg.exe'), args, { windowsHide: true, timeout: 15_000 }, error => resolve(!error)) })
 }
 
 /** Reads from the registry of this machine. `reg export` is used because the console output of `reg query` loses characters outside the OEM code page. */

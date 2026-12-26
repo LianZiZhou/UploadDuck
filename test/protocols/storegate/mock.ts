@@ -36,6 +36,12 @@ export class MockStoregate {
   ignoreRange = false
   /** Another server that delivers the contents. */
   redirectDownloads: string | undefined
+  /** Sent instead of the contents of a file. */
+  content: { data: Buffer; chunked?: boolean; range?: string } | undefined
+  /** Sent instead of executing a request. */
+  answer: ((call: Call) => { status: number; body?: unknown } | undefined) | undefined
+  /** Executes the next request, but closes the connection instead of answering. */
+  dropAnswer = false
   /** Overrides the addresses in the user information. */
   userInfo: Record<string, unknown> | undefined
   /** Runs before a request is processed; a returned status is sent instead. */
@@ -128,9 +134,12 @@ export class MockStoregate {
       const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? '')?.[1]
       if (token === undefined || !this.tokens.has(token)) return send(401)
       if (call.path === '/identity/core/connect/userinfo') return send(200, this.userInfo ?? { sub: '1', web_url_api: `${this.origin}/api/`, web_url_web: 'https://web7.storegate.test/' })
+      const answer = this.answer?.(call)
+      if (answer) return send(answer.status, answer.body)
       const prefix = `/api/${this.version}/`
       if (!call.path.startsWith(prefix)) throw new Violation('Unknown address')
       const [code, value] = this.#route(call, call.path.slice(prefix.length).split('/'))
+      if (this.dropAnswer) { this.dropAnswer = false; return void response.destroy() }
       send(code, value)
     } catch (e) {
       if (!(e instanceof Refused)) { if (!response.headersSent) response.destroy(); return }
@@ -146,6 +155,11 @@ export class MockStoregate {
     const data = this.tickets.get(ticket)
     this.tickets.delete(ticket)
     if (!data) return void response.writeHead(404).end()
+    if (this.content) {
+      const { data, chunked, range } = this.content
+      response.writeHead(range ? 206 : 200, { ...(!chunked && { 'content-length': data.length }), ...(range && { 'content-range': range }) })
+      return void response.end(data)
+    }
     if (this.redirectDownloads) return void response.writeHead(302, { location: `${this.redirectDownloads}/${ticket}`, 'content-length': 0 }).end()
     const range = this.ignoreRange ? undefined : /^bytes=(\d+)-(\d*)$/.exec(call.headers.range ?? '')
     if (!range) return void response.writeHead(200, { 'content-length': data.length, 'content-type': 'application/octet-stream' }).end(data)

@@ -47,13 +47,14 @@ const OPTION_INFO = {
   assumeyes: { short: 'y', text: 'Answer questions with yes. Never accepts a changed host key' },
   quiet: { short: 'q', text: 'No progress messages' },
   verbose: { short: 'v', text: 'Print the protocol transcript' },
+  debug: { text: 'Print what the program does; the variable logging=debug, info, warn or error sets another level' },
   version: { short: 'V', text: 'Print the version' },
   help: { short: 'h', text: 'Print this help' },
 } satisfies Record<string, OptionInfo>
 
 /** Actions for `--existing`, with the names the transfer engine uses. */
 export const TRANSFER_ACTIONS = {
-  overwrite: ['overwrite', 'Replace existing files'],
+  overwrite: ['overwrite', 'Replace existing files. Those on this computer are not moved to the trash'],
   resume: ['resume', 'Append to existing files that are smaller, skip those of the same size'],
   rename: ['rename', 'Add a date to the name of the transferred file'],
   'rename-existing': ['rename-existing', 'Add a date to the name of the existing file'],
@@ -88,6 +89,7 @@ export interface Options {
   assumeyes: boolean
   quiet: boolean
   verbose: boolean
+  debug: boolean
 }
 export type Invocation = { command: Command; args: string[]; options: Options } | { command: 'help' } | { command: 'version' }
 
@@ -171,7 +173,7 @@ export function parseCommandLine(argv: string[]): Invocation {
       ...given('username'), ...given('password'), ...given('identity'), ...given('profile'), ...given('vault'), ...given('region'), ...given('application'),
       ...(existing !== undefined && { existing }), ...(parallel !== undefined && { parallel }), ...(throttle !== undefined && { throttle }), ...(retry !== undefined && { retry }),
       passwordStdin: values['password-stdin'] === true, nokeychain: values.nokeychain === true,
-      assumeyes: values.assumeyes === true, quiet: values.quiet === true, verbose: values.verbose === true,
+      assumeyes: values.assumeyes === true, quiet: values.quiet === true, verbose: values.verbose === true, debug: values.debug === true,
     },
   }
 }

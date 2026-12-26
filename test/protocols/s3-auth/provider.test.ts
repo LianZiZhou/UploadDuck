@@ -86,6 +86,14 @@ describe('shared credentials', () => {
     expect((await c).accessKeyId).toBe('ASIA1')
   })
 
+  test('credentials that look expired on arrival are used until the server rejects them', async () => {
+    let n = 0
+    const p = sharedProvider(() => ['clock'], async () => issue(++n, -HOUR))
+    for (let i = 0; i < 3; i++) expect((await p.get()).accessKeyId).toBe('ASIA1')
+    p.invalidate!(await p.get())
+    expect((await p.get()).accessKeyId).toBe('ASIA2')
+  })
+
   test('is found again after answers became part of the bookmark', async () => {
     let role: string | undefined
     const load = vi.fn<Load>(async () => { role = 'admin'; return issue(1) })

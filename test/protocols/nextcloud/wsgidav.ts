@@ -5,7 +5,7 @@ import { createServer, connect } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
 
-export const python = resolve('.venv-test/Scripts/python.exe')
+export const python = resolve(process.platform === 'win32' ? '.venv-test/Scripts/python.exe' : '.venv-test/bin/python')
 export const hasPython = existsSync(python)
 
 async function freePort(): Promise<number> {

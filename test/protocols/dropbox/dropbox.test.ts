@@ -152,6 +152,13 @@ describe('connection', () => {
     expect(c.context.lines.length).toBeGreaterThan(10)
     expect(c.context.lines.map(l => l.line).join('\n')).not.toContain('test-token')
   })
+  it('keeps the token out of errors when the server quotes it', async () => {
+    await setup()
+    mock.intercept('files/get_metadata', { status: 400, text: 'Error in call to API function "files/get_metadata": Invalid authorization value in HTTP header "Authorization": "Bearer test-token".' })
+    const error = await s.features.stat(file('/a.txt')).catch((e: unknown) => e as BackendError)
+    expect((error as BackendError).message).toContain('Invalid authorization value')
+    expect((error as BackendError).message).not.toContain('test-token')
+  })
   it('does not follow redirects, which would carry the token to another host', async () => {
     await setup()
     mock.intercept('files/get_metadata', { status: 307, headers: { location: 'https://evil.example/2/files/get_metadata' }, text: '' })
@@ -393,7 +400,7 @@ describe('upload', () => {
     await setup()
     const data = randomBytes(9 * MIB)
     const id = 'pid_upload_session:kept'
-    mock.sessions.set(id, { concurrent: false, parts: new Map([[0, data]]), size: data.length, closed: false, committed: false })
+    mock.sessions.set(id, { parts: new Map([[0, data]]), size: data.length, closed: false, committed: false })
     mock.intercept('files/upload', { status: 409, json: { error_summary: 'path/too_many_write_operations/', error: { '.tag': 'path', reason: { '.tag': 'too_many_write_operations' }, upload_session_id: id } } })
     await put('/a.bin', data)
     expect(mock.get('/a.bin')!.data.equals(data)).toBe(true)
@@ -423,50 +430,41 @@ describe('multipart', () => {
     }
     return { mp, upload, count, part, order: order ?? Array.from({ length: count }, (_, i) => i) }
   }
-  it('uploads parts in parallel', async () => {
-    await setup({ appendDelay: 100 })
+  it('appends parts in order', async () => {
+    await setup()
     const data = randomBytes(18 * MIB + 5)
-    const { mp, upload, part, order } = await send(data, 4 * MIB)
-    const parts = await Promise.all(order.map(part))
-    const result = await mp.complete(upload, parts)
-    expect(mock.maxActiveAppends).toBeGreaterThan(1)
+    const { mp, upload, count, part } = await send(data, 4 * MIB)
+    // The specification only promises that the final append may close a concurrent session. The transfer engine cannot guarantee that order.
+    expect(mp.parallel).toBe(false)
+    const parts = []
+    for (let i = 0; i < count; i++) parts.push(await part(i))
+    expect(await mp.complete(upload, parts)).toMatchObject({ ref: { path: '/large.bin', type: 'file' }, attributes: { size: data.length, modified: 1_600_000_000_000 } })
     expect(mock.get('/large.bin')!.data.equals(data)).toBe(true)
-    expect(result).toMatchObject({ ref: { path: '/large.bin', type: 'file' }, attributes: { size: data.length, modified: 1_600_000_000_000 } })
   })
-  it('closes the session with the last part of a multiple of the block size', async () => {
+  it('accepts the repetition of parts that the server has already', async () => {
     await setup()
-    const data = randomBytes(8 * MIB)
+    const data = randomBytes(9 * MIB)
     const { mp, upload, part } = await send(data, 4 * MIB)
-    await mp.complete(upload, [await part(0), await part(1)])
-    expect(mock.called('files/upload_session/append_v2').map(c => c.arg.close)).toEqual([false, true])
+    const parts = [await part(0), await part(1)]
+    // The record of the last parts got lost together with the program.
+    expect(await part(0)).toEqual(parts[0])
+    expect(await part(1)).toEqual(parts[1])
+    await mp.complete(upload, [...parts, await part(2)])
+    expect(mock.get('/large.bin')!.data.equals(data)).toBe(true)
   })
-  it('accepts the repetition of the closing part and detects missing parts', async () => {
+  it('asks to start again when the session is gone or incomplete', async () => {
     await setup()
     const { mp, upload, part } = await send(randomBytes(5 * MIB), 4 * MIB)
-    const last = await part(1)
-    expect(await part(1)).toEqual(last)
-    await expect(mp.complete(upload, [last])).rejects.toMatchObject({ code: 'interoperability' })
-  })
-  it('asks to start again when the session is gone', async () => {
-    await setup()
-    const { mp, upload, part } = await send(randomBytes(5 * MIB), 4 * MIB)
-    await part(1)
-    await expect(part(0)).rejects.toMatchObject({ code: 'not-found', message: expect.stringContaining('started again') as string })
-    const source = bufferStream(randomBytes(4 * MIB))
-    await expect(mp.uploadPart(upload, 1, source, { offset: 0, size: 4 * MIB })).rejects.toMatchObject({ code: 'not-found' })
-    expect(source.destroyed).toBe(true)
+    const again = { code: 'not-found', message: expect.stringContaining('started again') as string }
+    await expect(part(1)).rejects.toMatchObject(again)
+    await part(0)
+    await expect(mp.complete(upload, [])).rejects.toMatchObject(again)
     mock.sessions.clear()
-    await expect(part(0)).rejects.toMatchObject({ code: 'not-found' })
-    await expect(mp.complete(upload, [])).rejects.toMatchObject({ code: 'not-found' })
+    const source = bufferStream(randomBytes(MIB))
+    await expect(mp.uploadPart(upload, 2, source, { offset: 4 * MIB, size: MIB })).rejects.toMatchObject(again)
+    expect(source.destroyed).toBe(true)
+    await expect(mp.complete(upload, [])).rejects.toMatchObject(again)
     await mp.abort(upload)
-  })
-  it('has parts of other sizes rejected by the server', async () => {
-    await setup()
-    const mp = s.features.multipart!
-    const upload = await mp.create(file('/large.bin'), { size: 20 * MIB })
-    const size = 4 * MIB + 88
-    await expect(mp.uploadPart(upload, 1, bufferStream(randomBytes(size)), { offset: 0, size })).rejects.toMatchObject({ code: 'invalid-argument' })
-    await expect(mp.uploadPart(upload, 2, bufferStream(randomBytes(4 * MIB)), { offset: size, size: 4 * MIB })).rejects.toMatchObject({ code: 'invalid-argument' })
   })
   it('releases the source of a part that was never sent, and refuses parts of another length', async () => {
     await setup()
@@ -493,7 +491,8 @@ describe('multipart', () => {
   it('chooses part sizes within the limits', async () => {
     await setup()
     const mp = s.features.multipart!
-    expect(mp.partMultiple).toBe(4 * MIB)
+    // Parts of any size can be mixed, as vaults need it.
+    expect(mp.partMultiple).toBeUndefined()
     for (const size of [mp.threshold, 2 ** 30, 2 ** 34, 2 ** 37, 2 ** 41 - 2 ** 22]) {
       const part = mp.partSize(size)
       expect(part % (4 * MIB)).toBe(0)
@@ -547,7 +546,7 @@ describe('move, copy and delete', () => {
       expect(mock.get('/b.txt')!.data.toString()).toBe('b')
       expect(await roots()).toEqual(['a.txt', 'b.txt'])
     })
-    it.each(['move', 'copy'] as const)('loses nothing when the reply to the %s is lost', async kind => {
+    it.each(['move', 'copy'] as const)('loses nothing when the reply to the %s is lost and the source is only known by its path', async kind => {
       await setup()
       mock.put('/a.txt', 'a'); mock.put('/b.txt', 'b')
       // The first request is refused, the second one makes room, the third one takes effect without a reply.
@@ -556,6 +555,18 @@ describe('move, copy and delete', () => {
       await expect(run).rejects.toMatchObject({ code: 'conflict', message: expect.stringMatching(/previous contents are in “\/b\.txt\.\w+”/) as string })
       expect(contents()).toEqual(kind === 'move' ? ['a', 'b'] : ['a', 'a', 'b'])
       expect(mock.get('/b.txt')!.data.toString()).toBe('a')
+    })
+    it.each([0, 1, 2])('recognises the result by the id when reply %s is lost', async n => {
+      await setup()
+      mock.put('/a.txt', 'a'); mock.put('/b.txt', 'b')
+      const source = await s.features.stat(file('/a.txt'))
+      if (n === 0) mock.drop('/b.txt')
+      mock.loseAfter('files/move_v2', n)
+      expect(await s.features.move!.run(source, file('/b.txt'), { overwrite: true })).toMatchObject({ path: '/b.txt', fileId: source.fileId })
+      expect(contents()).toEqual(['a'])
+      expect(await roots()).toEqual(['b.txt'])
+      // Refused, moved aside, moved. Nothing is sent twice.
+      expect(mock.called('files/move_v2').length).toBe(n === 0 ? 1 : 3)
     })
     it('recognises a file that an earlier attempt has moved', async () => {
       await setup()
@@ -583,14 +594,28 @@ describe('move, copy and delete', () => {
       expect(mock.get('/old/x.txt')!.data.toString()).toBe('new')
       expect(await roots()).toEqual(['new', 'old', 'shared'])
     })
-    it('gives a folder its name back when the reply to the first step is lost', async () => {
+    it('gives a folder its name back when nobody can tell whether it stepped aside', async () => {
       await setup({ polls: 0 })
       mock.put('/new/x.txt', 'new'); mock.put('/old/y.txt', 'old')
-      mock.loseAfter('files/move_batch_v2', 0)
-      await expect(s.features.copy!.run(folder('/new'), folder('/old'), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
+      const run = () => s.features.copy!.run(folder('/new'), folder('/old'), { overwrite: true })
+      mock.loseResponse('files/move_batch_v2'); mock.loseResponse('files/get_metadata')
+      await expect(run()).rejects.toMatchObject({ code: 'connection-lost' })
       expect(await roots()).toEqual(['new', 'old'])
       expect(mock.get('/old/y.txt')!.data.toString()).toBe('old')
+      // Its temporary name proves that it did.
+      mock.loseResponse('files/move_batch_v2')
+      await run()
+      expect(await roots()).toEqual(['new', 'old'])
+      expect(contents()).toEqual(['new', 'new'])
     })
+    it('can be cancelled while the server limits the number of requests', async () => {
+      await setup()
+      mock.put('/a.txt', 'a'); mock.put('/b.txt', 'b')
+      mock.intercept('files/move_v2', conflict)
+      mock.intercept('files/move_v2', { status: 429, headers: { 'retry-after': '100' }, text: 'too_many_requests' })
+      await expect(s.features.move!.run(file('/a.txt'), file('/b.txt'), { overwrite: true, signal: AbortSignal.timeout(200) })).rejects.toMatchObject({ code: 'canceled' })
+      expect(await roots()).toEqual(['a.txt', 'b.txt'])
+    }, 5000)
     it('gives a folder its name back when it is cancelled', async () => {
       await setup({ polls: 3 })
       mock.put('/new/x.txt', 'new'); mock.put('/old/y.txt', 'old')
@@ -620,12 +645,16 @@ describe('move, copy and delete', () => {
       expect(error).toMatchObject({ code: 'conflict', retriable: false, message: expect.stringMatching(/“\/b\.txt\.\w+”/) as string })
       expect(mock.get('/b.txt')!.data.toString()).toBe('a')
     })
-    it('gives a file its name back when only the case was to be changed', async () => {
+    it('changes the case despite lost replies, and otherwise gives the file its name back', async () => {
       await setup()
       mock.put('/readme.txt', 'x')
-      mock.loseAfter('files/move_v2', 0)
-      await expect(s.features.move!.run(file('/readme.txt'), file('/README.txt'))).rejects.toMatchObject({ code: 'connection-lost' })
+      const run = () => s.features.move!.run(file('/readme.txt'), file('/README.txt'))
+      mock.loseResponse('files/move_v2'); mock.loseResponse('files/get_metadata')
+      await expect(run()).rejects.toMatchObject({ code: 'connection-lost' })
       expect(await roots()).toEqual(['readme.txt'])
+      mock.loseResponse('files/move_v2'); mock.loseAfter('files/move_v2', 0)
+      await run()
+      expect(await roots()).toEqual(['README.txt'])
     })
   })
   it('never deletes the source to make room for it', async () => {
@@ -655,6 +684,17 @@ describe('move, copy and delete', () => {
     expect(deleted.sort()).toEqual(items.map(i => i.path).sort())
     expect(await listAll(s, folder('/many'))).toEqual([])
     expect(mock.called('files/delete_batch').map(c => c.arg.entries.length)).toEqual([1000, 1, 5])
+  })
+  it('does not mistake its own deletions for missing files after a lost reply', async () => {
+    await setup({}, { options: { 'connection.retry': '1' } })
+    for (const n of ['a', 'b', 'c']) mock.put(`/${n}.txt`, n)
+    const deleted: string[] = [], onDeleted = (i: PathRef) => { deleted.push(i.path) }
+    mock.loseResponse('files/delete_v2')
+    await s.features.delete!.run([file('/a.txt')], { onDeleted })
+    mock.loseResponse('files/delete_batch')
+    await s.features.delete!.run([file('/b.txt'), file('/c.txt')], { onDeleted })
+    expect(deleted).toEqual(['/a.txt', '/b.txt', '/c.txt'])
+    await expect(s.features.delete!.run([file('/a.txt')])).rejects.toMatchObject({ code: 'not-found' })
   })
   it('reports the file that could not be deleted', async () => {
     await setup()

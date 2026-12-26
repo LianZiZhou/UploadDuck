@@ -55,8 +55,8 @@ function localFile(key: string, member: 'identityFile' | 'downloadFolder' | 'cli
 }
 
 const TRANSFER: Record<TransferConnectionMode, string> = { browser: 'browser', single: 'newconnection', multiple: 'concurrent' }
-const transferModes: Record<string, TransferConnectionMode> = { browser: 'browser', newconnection: 'single', concurrent: 'multiple' }
-const connectModes: Record<string, FtpConnectMode> = { active: 'active', port: 'active', passive: 'passive', pasv: 'passive' }
+const transferModes = new Map<string | undefined, TransferConnectionMode>([['browser', 'browser'], ['newconnection', 'single'], ['concurrent', 'multiple']])
+const connectModes = new Map<string | undefined, FtpConnectMode>([['active', 'active'], ['port', 'active'], ['passive', 'passive'], ['pasv', 'passive']])
 
 const FIELDS: Field[] = [
   field('Protocol', 'protocol'),
@@ -87,14 +87,14 @@ const FIELDS: Field[] = [
     keys: ['Transfer Connection', 'Maximum Connections'],
     read(dict) {
       // Old versions stored the number of connections instead.
-      const mode = transferModes[text(dict['Transfer Connection']) ?? ''] ?? (text(dict['Maximum Connections']) === '1' ? 'single' : undefined)
+      const mode = transferModes.get(text(dict['Transfer Connection'])) ?? (text(dict['Maximum Connections']) === '1' ? 'single' : undefined)
       return { transferMode: mode }
     },
     write: host => ({ 'Transfer Connection': host.transferMode && TRANSFER[host.transferMode] }),
   },
   {
     keys: ['FTP Connect Mode'],
-    read: dict => ({ ftpConnectMode: connectModes[text(dict['FTP Connect Mode'])?.toLowerCase() ?? ''] }),
+    read: dict => ({ ftpConnectMode: connectModes.get(text(dict['FTP Connect Mode'])?.toLowerCase()) }),
     write: host => ({ 'FTP Connect Mode': host.ftpConnectMode === 'default' ? undefined : host.ftpConnectMode }),
   },
   field('Encoding', 'encoding'),

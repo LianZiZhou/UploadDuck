@@ -3,6 +3,7 @@ import { pipeline } from 'node:stream/promises'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { CountingStream } from '../../core/util/streams.ts'
 import type { Transfer } from './connection.ts'
+import { isPositive } from './reply.ts'
 import { createWatchdog } from './watchdog.ts'
 
 export interface DownloadOptions {
@@ -81,21 +82,24 @@ export function downloadStream(transfer: Transfer, o: DownloadOptions): Readable
 export async function upload(transfer: Transfer, source: Readable, timeout: number): Promise<number> {
   const { socket } = transfer
   const stop = new AbortController()
+  // A failure of one stream destroys the others, so only the first one counts.
+  let origin: 'source' | 'socket' | 'halt' | undefined
+  const halt = (reason: BackendError) => { origin ??= 'halt'; transfer.drop(); stop.abort(reason) }
   const counter = new CountingStream()
   // A slow source is fine, a connection that takes no data is not.
   let flushed = -1
   const watchdog = setInterval(() => {
     const now = counter.bytes - socket.writableLength
-    if (socket.writableLength > 0 && now === flushed) stop.abort(new BackendError('connection-timeout', 'The data transfer has stalled'))
+    if (socket.writableLength > 0 && now === flushed) halt(new BackendError('connection-timeout', 'The data transfer has stalled'))
     flushed = now
   }, timeout)
-  // The server may refuse the rest, for instance because of a full disk.
-  const early = () => stop.abort(new BackendError('connection-lost', 'The server ended the transfer'))
-  transfer.final().then(early, early)
-  // A failure of one stream destroys the others, so only the first one counts.
-  let origin: 'source' | 'socket' | undefined = source.destroyed ? 'source' : undefined
-  source.once('close', () => { if (!source.readableEnded) origin ??= 'source' })
-  source.once('error', () => { origin ??= 'source' })
+  // The server may refuse the rest, for instance because of a full disk. Its confirmation may be faster than our notice that everything was sent.
+  const early = () => halt(new BackendError('connection-lost', 'The server ended the transfer'))
+  transfer.final().then(reply => { if (!isPositive(reply) || !socket.writableEnded) early() }, early)
+  const sourceFailed = () => { if (!origin) { origin = 'source'; transfer.drop() } }
+  if (source.destroyed) sourceFailed()
+  source.once('close', () => { if (!source.readableEnded) sourceFailed() })
+  source.once('error', sourceFailed)
   socket.once('error', () => { origin ??= 'socket' })
   socket.once('close', () => { origin ??= 'socket' })
   try {
@@ -103,7 +107,7 @@ export async function upload(transfer: Transfer, source: Readable, timeout: numb
   } catch (e) {
     const cause = stop.signal.aborted ? stop.signal.reason : e
     const error = await transfer.fail(cause)
-    throw origin === 'source' && !stop.signal.aborted ? toBackendError(source.errored ?? cause, { fallback: 'local-io' }) : error
+    throw origin === 'source' ? toBackendError(source.errored ?? cause, { fallback: 'local-io' }) : error
   } finally {
     clearInterval(watchdog)
   }

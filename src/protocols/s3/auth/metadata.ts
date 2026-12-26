@@ -3,6 +3,8 @@ import { isIP } from 'node:net'
 import { BackendError, toBackendError } from '../../../core/errors.ts'
 import { createConnector } from '../../../core/net/connector.ts'
 import { HttpClient } from '../../../core/net/http.ts'
+import type { HttpResponse } from '../../../core/net/http.ts'
+import { learnTime, localTime } from './clock.ts'
 import type { Loaded } from './provider.ts'
 import type { AuthEnv } from './types.ts'
 
@@ -17,9 +19,11 @@ async function withClient<T>(env: AuthEnv, fn: (http: HttpClient) => Promise<T>)
   try { return await fn(http) } finally { http.close() }
 }
 
-function parse(c: RoleCredentials | undefined): Loaded['credentials'] {
+async function parse(response: HttpResponse): Promise<Loaded['credentials']> {
+  learnTime(response)
+  const c = await response.json<RoleCredentials | undefined>()
   if (!c?.AccessKeyId || !c.SecretAccessKey) throw new BackendError('login-failure', c?.Message ?? 'The metadata service returned no credentials.')
-  const expiresAt = Date.parse(c.Expiration ?? '')
+  const expiresAt = localTime(Date.parse(c.Expiration ?? ''), response.url)
   return { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, ...(c.Token && { sessionToken: c.Token }), ...(Number.isFinite(expiresAt) && { expiresAt }) }
 }
 
@@ -27,7 +31,8 @@ function parse(c: RoleCredentials | undefined): Loaded['credentials'] {
 export function instanceCredentials(env: AuthEnv, url: string | undefined, signal?: AbortSignal): Promise<Loaded> {
   return withClient(env, async http => {
     const base = new URL(url || INSTANCE)
-    const common = { timeout: TIMEOUT, retries: 1, ...(signal && { signal }) }
+    // The answer of another server must not be taken for credentials.
+    const common = { timeout: TIMEOUT, retries: 1, redirect: 'manual' as const, ...(signal && { signal }) }
     let token: string | undefined
     try {
       const r = await http.request({ ...common, method: 'PUT', url: new URL('/latest/api/token', base), headers: { 'x-aws-ec2-metadata-token-ttl-seconds': 21600 }, allow: [403, 404, 405] })
@@ -44,7 +49,7 @@ export function instanceCredentials(env: AuthEnv, url: string | undefined, signa
       const role = await get(base).then(r => r.text()).catch(e => { throw toBackendError(e).code === 'not-found' ? new BackendError('login-failure', 'No IAM role is attached to this EC2 instance.') : e })
       target = base.href.replace(/\/?$/, '/') + encodeURIComponent(role.trim().split('\n')[0]!)
     }
-    const credentials = parse(await get(target).then(r => r.json<RoleCredentials>()))
+    const credentials = await parse(await get(target))
     const region = await get('/latest/meta-data/placement/region').then(r => r.text(), () => '')
     return { credentials, ...(/^[a-z0-9-]+$/.test(region) && { region }) }
   })
@@ -61,9 +66,10 @@ export async function containerCredentials(env: AuthEnv, url: string | undefined
   const host = target.hostname.replace(/^\[|\]$/g, '')
   const local = CONTAINER_HOSTS.has(host) || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'))
   if (target.protocol !== 'https:' && !local) throw new BackendError('invalid-argument', `Container credentials are not requested from ${host} without encryption.`)
-  const authorization = file ? (await readFile(file, 'utf8').catch(e => { throw toBackendError(e, { fallback: 'local-io', path: file }) })).trim() : value
-  const credentials = await withClient(env, async http => parse(await http.json<RoleCredentials>({
-    url: target, headers: { accept: 'application/json', authorization }, timeout: TIMEOUT, retries: 2, ...(signal && { signal }),
+  // The token belongs to the address in the environment, not to one that a connection profile names.
+  const authorization = url ? undefined : file ? (await readFile(file, 'utf8').catch(e => { throw toBackendError(e, { fallback: 'local-io', path: file }) })).trim() : value
+  const credentials = await withClient(env, async http => parse(await http.request({
+    url: target, headers: { accept: 'application/json', authorization }, timeout: TIMEOUT, retries: 2, redirect: 'manual', ...(signal && { signal }),
   })))
   return { credentials }
 }

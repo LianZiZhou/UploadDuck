@@ -24,6 +24,7 @@ export interface Row {
   version_id?: string
   is_latest?: boolean
   storage_policy?: string
+  symlink_path?: string
 }
 
 const CACHE_MS = 60_000
@@ -125,9 +126,10 @@ export class SwiftStore {
 
   /** Pages of a container listing, or of the containers of an account. */
   async *rows(place: Place, query: { prefix?: string; delimiter?: string; versions?: string }, signal?: AbortSignal): AsyncGenerator<Row[]> {
-    const { listingLimit } = place.region.capabilities
+    const { listingLimit, accountLimit } = place.region.capabilities
     // A limit above that of the server is an error, so none is sent when it is unknown.
-    const limit = listingLimit === undefined ? undefined : Math.min(PAGE, listingLimit)
+    const maximum = place.container === undefined ? accountLimit : listingLimit
+    const limit = maximum === undefined ? undefined : Math.min(PAGE, maximum)
     let marker: string | undefined, versionMarker: string | undefined
     for (;;) {
       const response = await this.request({ region: place.region, ...(place.container !== undefined && { container: place.container }) }, {

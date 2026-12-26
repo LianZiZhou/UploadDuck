@@ -3,9 +3,10 @@ import { BackendError } from '../../core/errors.ts'
 import { childrenOf, escapeXml, textOf } from '../../core/net/xml.ts'
 import { mapLimit } from '../../core/util/async.ts'
 import { isFolder, isRoot, keyOf } from '../../core/util/paths.ts'
+import { isAddressable } from './endpoints.ts'
 import { hasCode, s3Error } from './errors.ts'
 import type { S3Error } from './errors.ts'
-import { listPages, prefixOf } from './listing.ts'
+import { listPages, prefixOf, versionPages } from './listing.ts'
 import { promptMfa } from './mfa.ts'
 import { abortUpload } from './multipart.ts'
 import { bucketOf, isBucket, xmlBody } from './objects.ts'
@@ -38,7 +39,7 @@ async function deleteBatch(s: S3Session, bucket: string, items: KeyVersion[], mf
 
 /** Deletes any number of objects or versions of one bucket. */
 export async function deleteKeys(s: S3Session, bucket: string, items: KeyVersion[], options: OpOptions = {}): Promise<void> {
-  const bulk = items.length > 1 && s.bulkDelete ? items.filter(i => inXml(i.key)) : []
+  const bulk = s.bulkDelete && (items.length > 1 || !items.every(i => isAddressable(i.key))) ? items.filter(i => inXml(i.key)) : []
   const single = bulk.length === items.length ? [] : items.filter(i => !bulk.length || !inXml(i.key))
   for (let i = 0; i < bulk.length; i += BATCH) {
     const batch = bulk.slice(i, i + BATCH)
@@ -77,6 +78,36 @@ async function deleteTree(s: S3Session, directory: PathRef, options: OpOptions &
   }
 }
 
+/**
+ * Old versions keep a bucket from being deleted. That has to be known before anything else is deleted, because afterwards all
+ * files would be gone and the bucket still there. Returns whether the user agreed to lose them.
+ */
+async function confirmVersions(s: S3Session, bucket: string, options: OpOptions): Promise<boolean> {
+  const signal = options.signal && { signal: options.signal }
+  try {
+    const status = textOf(await s.xml({ bucket, query: { versioning: '' }, ...signal }), 'Status')
+    if (!status) return false
+    let found = false
+    for await (const page of versionPages(s, { bucket, prefix: '', pageSize: 1, ...signal })) if (found = page.items.length > 0) break
+    if (!found) return false
+  } catch (e) {
+    if (options.signal?.aborted || hasCode(e, 'NoSuchBucket')) throw e
+    s.context.log.info('Versioning of the bucket is unknown', { bucket, reason: String(e) })
+    return false
+  }
+  if (await s.context.login.confirm('Delete bucket', `The bucket ${bucket} keeps previous versions of its files. Delete all versions permanently together with the bucket?`, { ok: 'Delete' })) return true
+  throw new BackendError('canceled')
+}
+
+async function deleteBucket(s: S3Session, item: PathRef, options: OpOptions & { onDeleted?: (item: PathRef) => void }): Promise<void> {
+  const bucket = bucketOf(item)
+  const signal = options.signal && { signal: options.signal }
+  if (await confirmVersions(s, bucket, options)) {
+    for await (const page of versionPages(s, { bucket, prefix: '', ...signal })) await deleteKeys(s, bucket, page.items, options)
+  } else await deleteTree(s, item, options)
+  await s.send({ method: 'DELETE', bucket, ...signal })
+}
+
 export function deleteFeature(s: S3Session): DeleteFeature {
   return {
     recursive: true,
@@ -103,10 +134,7 @@ export function deleteFeature(s: S3Session): DeleteFeature {
       for (const item of items) {
         if (!isBucket(item) && !isFolder(item)) continue
         if (item.versionId !== undefined) await deleteKeys(s, bucketOf(item), [{ key: keyOf(item.path) + '/', versionId: item.versionId }], options)
-        else {
-          await deleteTree(s, item, options)
-          if (isBucket(item)) await s.send({ method: 'DELETE', bucket: bucketOf(item), ...(options.signal && { signal: options.signal }) })
-        }
+        else await (isBucket(item) ? deleteBucket : deleteTree)(s, item, options)
         options.onDeleted?.(item)
       }
     },

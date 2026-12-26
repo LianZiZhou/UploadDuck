@@ -1,13 +1,20 @@
 import { DEFAULTS } from '../../../shared/defaults.ts'
 import { t } from '../../../shared/i18n.ts'
-import { boolean, byteList, decimal, email, integer, number, octal, oneOf, pattern, proxyUrl, regex, webUrl } from './validate.ts'
+import { boolean, byteList, decimal, email, integer, number, octal, oneOf, optional, pattern, proxyUrl, regex, webUrl } from './validate.ts'
 import type { Validator } from './validate.ts'
 
 const ACTIONS = ['ask', 'overwrite', 'resume', 'rename', 'rename-existing', 'skip', 'compare']
 const BANDWIDTH = integer(-1, Number.MAX_SAFE_INTEGER)
 
+/** Without a default: while they are not set, the protocol decides by the server. */
+export const AUTOMATIC: string[] = ['ftp.tls.implicit', 'webdav.basic.preemptive', 's3.upload.multipart.parts', 's3.storage.class.options', 's3.acl.default']
+
 /** Values with a fixed set of choices. The first list entry is not necessarily the default. */
 export const ENUMS: Record<string, string[]> = {
+  'browser.appearance.scheme': ['95', '2000'],
+  'ftp.tls.implicit': ['', 'true', 'false'], 'webdav.basic.preemptive': ['', 'true', 'false'],
+  // The login is repeated with the other one if the server refuses it.
+  'http.credentials.encoding': ['UTF-8', 'ISO-8859-1'],
   'browser.default.view': ['list', 'outline'],
   'bookmark.icon.size': ['16', '32', '64'],
   'logging.level': ['debug', 'info', 'warn', 'error'],
@@ -25,6 +32,10 @@ export const ENUMS: Record<string, string[]> = {
 
 /** Checks used by the pages as well as by the Advanced page. */
 export const VALIDATORS: Record<string, Validator> = {
+  'browser.logdrawer.size': integer(50, 2000),
+  'rendezvous.notification.limit': integer(0, 1000),
+  'connection.keepalive.seconds': integer(0, 3600), 'connection.pool.idle.seconds': integer(0, 86_400),
+  'sftp.read.maxunconfirmed': integer(1, 1024), 'sftp.write.maxunconfirmed': integer(1, 1024),
   'browser.duplicate.format': pattern('{0}', '{1}'),
   'browser.font.size': integer(8, 24),
   'browser.springload.delay.seconds': decimal(0, 10),
@@ -54,6 +65,12 @@ export const VALIDATORS: Record<string, Validator> = {
   's3.upload.multipart.size': integer(5_242_880, 5_368_709_120), 's3.upload.multipart.threshold': integer(5_242_880, 5_368_709_120),
   'googlestorage.url.expire.seconds': integer(1, 604_800),
   'googlestorage.upload.multipart.size': integer(5_242_880, 5_368_709_120), 'googlestorage.upload.multipart.threshold': integer(5_242_880, 5_368_709_120),
+  's3.upload.multipart.parts': optional(integer(1, 10_000)),
+  's3.listing.chunksize': integer(1, 1000), 's3.connections.limit': integer(1, 1000),
+  'openstack.upload.largeobject.threshold': integer(1, 5_368_709_120), 'openstack.upload.largeobject.size': integer(1_048_576, 5_368_709_120),
+  'storegate.listing.chunksize': integer(1, 500), 'storegate.lock.hours': integer(1, 8760),
+  'dracoon.listing.chunksize': integer(1, 500),
+  'dracoon.upload.multipart.chunksize': integer(5_242_880, 5_368_709_120), 'dracoon.upload.multipart.threshold': integer(5_242_880, 5_368_709_120),
   'update.check.interval': integer(3600, 31_536_000),
 }
 
@@ -95,6 +112,7 @@ const DESCRIPTIONS: Record<string, string> = {
   'browser.duplicate.format': 'Name of duplicated files: {0} is the name, {1} the time and {2} the extension.',
   'browser.font.size': 'Font size of the file list in pixels.',
   'browser.springload': 'Open folders when files are dragged over them.',
+  'browser.appearance.scheme': 'Colours of the windows: 95 for Windows 95, 2000 for Windows 2000.',
   'browser.springload.delay.seconds': 'Seconds until a folder opens while dragging.',
   'browser.columns': 'Visible columns of the file list.',
   'browser.toolbar': 'Buttons of the browser toolbar.',
@@ -155,8 +173,8 @@ const DESCRIPTIONS: Record<string, string> = {
   'queue.upload.priority.regex': 'Regular expression for files that are uploaded first.',
   'queue.download.include.regex': 'Regular expression for files that are downloaded. Empty includes all files.',
   'queue.upload.include.regex': 'Regular expression for files that are uploaded. Empty includes all files.',
-  'queue.download.file.rename.format': 'New name of downloads when the file exists: {0} is the name, {1} a number and {2} the extension.',
-  'queue.upload.file.rename.format': 'New name of uploads when the file exists: {0} is the name, {1} a number and {2} the extension.',
+  'queue.download.file.rename.format': 'New name of downloads when the file exists: {0} is the name, {1} the date and time and {2} the extension.',
+  'queue.upload.file.rename.format': 'New name of uploads when the file exists: {0} is the name, {1} the date and time and {2} the extension.',
   'path.symboliclink.resolve': 'Follow symbolic links on the server and download the files they point to.',
   'local.symboliclink.resolve': 'Follow local symbolic links and upload the files they point to.',
   'queue.download.permissions.change': 'Set permissions of downloaded files.',
@@ -194,6 +212,34 @@ const DESCRIPTIONS: Record<string, string> = {
   'googlestorage.location': 'Location of new buckets.',
   'googlestorage.storageclass': 'Storage class of uploaded files.',
   'googlestorage.acl.default': 'Canned ACL of uploaded files and new buckets.',
+  'ftp.tls.implicit': 'Encrypt FTPS connections from the start instead of on request. Automatic does so on port 990 only.',
+  'webdav.expect-continue': 'Wait for the approval of the WebDAV server before file contents are sent.',
+  'webdav.basic.preemptive': 'Send user name and password with the first request instead of waiting until the server asks. Automatic does so on encrypted connections only.',
+  'http.credentials.encoding': 'Character set of user names and passwords sent to WebDAV servers.',
+  'webdav.microsoftiis.header.translate': 'Ask Microsoft servers for the source of files instead of the result of scripts.',
+  'webdav.ntlm.environment': 'Use the domain and the computer name of this Windows session for NTLM logins.',
+  'webdav.ntlm.domain': 'Domain for NTLM logins.',
+  'webdav.ntlm.workstation': 'Computer name sent with NTLM logins.',
+  'smb.encrypt': 'Encrypt SMB connections when the server supports it.',
+  'smb.sign': 'Sign SMB messages to protect them against changes on the way.',
+  'smb.dfs.enable': 'Follow links of the distributed file system (DFS) to other servers.',
+  'smb.names.map': 'Replace characters that Windows does not allow in file names by the substitutes used by macOS and Linux.',
+  'smb.domain.default': 'Domain or workgroup for user names without one.',
+  'openstack.upload.largeobject': 'Upload large files to OpenStack Swift in segments.',
+  'openstack.upload.largeobject.threshold': 'Smallest file size in bytes for uploads in segments.',
+  'openstack.upload.largeobject.size': 'Size of a segment in bytes.',
+  'openstack.delete.largeobject.segments': 'Delete the segments of large files together with the file.',
+  'storegate.api.version': 'Version of the Storegate API.',
+  'storegate.listing.chunksize': 'Number of files requested at once when a folder is listed.',
+  'storegate.lock.hours': 'Hours until the lock of an edited file expires.',
+  'sharepoint.groups.enable': 'Show the Groups folder of SharePoint. An administrator has to approve the permission.',
+  'dracoon.listing.chunksize': 'Number of files requested at once when a data room is listed.',
+  'dracoon.upload.multipart.chunksize': 'Part size of uploads in bytes.',
+  'dracoon.upload.multipart.threshold': 'Smallest file size in bytes for uploads in several parts.',
+  'dracoon.upload.sharelinks.keep': 'Keep the share links of a file when it is replaced by an upload.',
+  's3.upload.multipart.parts': 'Largest number of parts of a multipart upload. Automatic uses the limit of the provider.',
+  's3.storage.class.options': 'Storage classes offered for selection, separated by commas. Automatic offers those of the provider.',
+  's3.acl.default': 'Canned ACL of uploaded files under the name that Cyberduck uses. The option s3.default.acl comes first.',
   'ftp.command.mlsd': 'List folders with the command MLSD.',
   'ftp.command.stat': 'List folders with the command STAT.',
   'ftp.command.lista': 'List folders with the command LIST -a.',
@@ -249,6 +295,14 @@ const DESCRIPTIONS: Record<string, string> = {
   'browser.toolbar.labels': 'Show text below the toolbar buttons.',
   'browser.logdrawer.size': 'Height of the log drawer in pixels.',
   'connection.pool.idle.seconds': 'Seconds until an unused connection is closed.',
+  'ssh.config.file': 'Configuration file of OpenSSH that is used for SFTP connections. Empty uses ~/.ssh/config.',
+  'ssh.authentication.agent.enable': 'Log in with the keys of a running SSH agent.',
+  'ssh.authentication.publickey.default.enable': 'Try the keys with the default names in ~/.ssh when a bookmark names no private key.',
+  'ssh.algorithms.legacy.enable': 'Connect to servers that only support outdated encryption without asking.',
+  'ssh.compression.enable': 'Compress SFTP connections. This helps on slow lines only.',
+  'ssh.shell.enable': 'Ask SFTP servers for a shell. Commands, archives and checksums need one.',
+  'sftp.read.maxunconfirmed': 'Number of blocks requested at once when files are downloaded with SFTP.',
+  'sftp.write.maxunconfirmed': 'Number of blocks sent without waiting for an answer when files are uploaded with SFTP.',
   'ssh.knownhosts': 'File with accepted host keys of SFTP servers.',
   'ssh.knownhosts.hostname.hash': 'Store host names in hashed form in the file with accepted host keys.',
   'terminal.command.ssh': 'Command line of Open in Terminal. Empty is automatic.',

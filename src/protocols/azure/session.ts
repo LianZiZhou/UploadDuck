@@ -1,15 +1,15 @@
 import type { Credentials, OpOptions, SessionFeatures } from '../../core/contracts/index.ts'
-import type { PathRef, RemoteItem } from '../../core/contracts/item.ts'
+import type { ItemAttributes, PathRef, RemoteItem } from '../../core/contracts/item.ts'
 import { BackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { throwIfAborted } from '../../core/util/async.ts'
 import { isFolder, isRoot, makeItem, normalizePath, ROOT, volumeOf } from '../../core/util/paths.ts'
-import { accountOf, AzureClient, blobName, resolveEndpoint } from './client.ts'
-import type { Endpoint } from './client.ts'
+import { accountOf, AzureClient, blobName, createdSince, resolveEndpoint } from './client.ts'
+import type { BlobName, Endpoint } from './client.ts'
 import { copyBlob, listVersions, revertVersion } from './copy.ts'
 import { createDirectory, isHierarchical, permissionFeature, renamePath } from './datalake.ts'
 import { isCode } from './errors.ts'
-import { findFolder, hasChildren, listContainers, listFolder } from './list.ts'
+import { findFolder, hasChildren, listBlobs, listContainers, listFolder, listsPermissions } from './list.ts'
 import { credentialAuthorization, resolveOAuth, TokenSource } from './login.ts'
 import { multipartFeature } from './multipart.ts'
 import { folderAttributes, FOLDER_MARKER, isFolderMarker, parseDefaultMetadata, responseAttributes, responseMetadata } from './properties.ts'
@@ -88,12 +88,24 @@ export class AzureSession extends BaseSession {
         const info = await client.send({ ...target, query: { restype: 'account', comp: 'properties' }, ...(signal && { signal }) })
         this.#hierarchical = info.header('x-ms-is-hns-enabled') === 'true'
       } catch (e) {
-        // The permission to read account information is not part of the usual data roles.
-        if (!isCode(e, 'access-denied') && !(isCode(e, 'login-failure') && authorization.kind === 'sas' && authorization.sas.resourceTypes === undefined && !target)) throw e
+        // The permission to read account information is not part of the usual data roles, and it is unclear whether signatures for
+        // a container or blob cover it. What they do cover shows whether they are valid.
+        const service = authorization.kind === 'sas' && authorization.sas.resourceTypes === undefined
+        if (!isCode(e, 'access-denied') && !(isCode(e, 'login-failure') && service)) throw e
+        if (isCode(e, 'login-failure') && scope) await this.#probeSignature(client, scope, signal)
         this.#hierarchical = await this.#probeNamespace(client, container, signal)
       }
     }
     this.#client = client
+  }
+
+  /** Rejects when the server does not accept the signature. That something else is refused proves that it does. */
+  async #probeSignature(client: AzureClient, scope: BlobName, signal?: AbortSignal): Promise<void> {
+    const single = client.authorization.kind === 'sas' && client.authorization.sas.resource === 'b'
+    try {
+      if (single) await client.head(scope, signal)
+      else await listBlobs(client, scope.container, { prefix: scope.key, maxresults: 1, ...(signal && { signal }) }).next()
+    } catch (e) { if (!isCode(e, 'access-denied', 'not-found')) throw e }
   }
 
   /** Public containers may permit reading files without permitting anything else, so only the connection is certain. */
@@ -103,10 +115,14 @@ export class AzureSession extends BaseSession {
   }
 
   async #probeNamespace(client: AzureClient, container: string | undefined, signal?: AbortSignal): Promise<boolean> {
+    const { authorization } = client
+    // Only such accounts have signatures for a directory.
+    if (authorization.kind === 'sas' && authorization.sas.resource === 'd') return true
     try {
       for await (const found of container ? [[makeItem(`/${container}`, 'volume')]] : listContainers(client, signal ? { signal } : {})) {
         const candidate = found.find(c => !c.attributes.hidden)
-        if (candidate) return await isHierarchical(client, candidate.name, signal)
+        // Signatures for a container do not cover its properties, but they may permit the list.
+        if (candidate) return await isHierarchical(client, candidate.name, signal).catch(e => { if (isCode(e, 'access-denied', 'login-failure')) return listsPermissions(client, candidate.name, signal); throw e })
       }
     } catch (e) {
       throwIfAborted(signal)
@@ -123,7 +139,7 @@ export class AzureSession extends BaseSession {
     const urls = new UrlBuilder(client)
     const settings: UploadSettings = {
       type: parseBlobType(options.getString('azure.upload.blobtype', 'BLOCK_BLOB')),
-      defaults: parseDefaultMetadata(options.getString('azure.metadata.default', '')),
+      defaults: parseDefaultMetadata(options.getString('azure.metadata.default', '')), hierarchical,
     }
     const stat = (path: PathRef, o?: OpOptions) => this.#stat(client, path, o?.signal)
     const versions = { deletable: true, versions: (file: PathRef, o?: OpOptions) => listVersions(client, file, hierarchical, o?.signal) }
@@ -154,7 +170,7 @@ export class AzureSession extends BaseSession {
       mkdir: (directory, o) => this.#mkdir(client, directory, o?.signal),
       copy: {
         recursive: false,
-        supported: (source, target) => [source, target].every(ref => !isRoot(ref) && blobName(ref).key !== '' && !isFolder(ref)),
+        supported: (source, target) => [source, target].every(ref => !isRoot(ref) && !blobName(ref).root && !isFolder(ref)),
         run: async (source, target, o = {}) => {
           await copyBlob(client, blobName(source), blobName({ path: target.path, type: 'file' }), o)
           return stat({ path: target.path, type: 'file' }, o)
@@ -164,7 +180,7 @@ export class AzureSession extends BaseSession {
         multipart: multipartFeature(client, {
           threshold: options.getNumber('azure.upload.multipart.threshold', 100 * 1024 * 1024),
           partSize: options.getNumber('azure.upload.multipart.size', 10 * 1024 * 1024),
-          headers: (path, o) => blobHeaders(path, o, settings.defaults),
+          headers: (path, o) => blobHeaders(path, o, settings.defaults), hierarchical,
         }),
       }),
       metadata: metadataFeature(client, hierarchical),
@@ -182,7 +198,7 @@ export class AzureSession extends BaseSession {
       ...(hierarchical && may(/[cwm]/) && {
         move: {
           recursive: true,
-          supported: (source, target) => [source, target].every(ref => !isRoot(ref) && blobName(ref).key !== '') && source.versionId === undefined,
+          supported: (source, target) => [source, target].every(ref => !isRoot(ref) && !blobName(ref).root) && source.versionId === undefined,
           run: async (source, target, o = {}) => {
             await renamePath(client, blobName(source), blobName({ path: target.path, type: 'file' }), { ...o, folder: isFolder(source) })
             return stat({ path: target.path, type: source.type }, o)
@@ -209,9 +225,8 @@ export class AzureSession extends BaseSession {
     throwIfAborted(signal)
     if (isRoot(path)) return makeItem('/', 'directory')
     const name = blobName(path), options = signal && { signal }
-    if (!name.key) {
-      const response = await client.send({ method: 'HEAD', container: name.container, query: { restype: 'container' }, ...options })
-      return makeItem(path.path, 'volume', responseAttributes(response))
+    if (name.root) {
+      return makeItem(path.path, 'volume', await this.#containerAttributes(client, name.container, signal))
     }
     if (isFolder(path)) {
       const marker = await findFolder(client, name, this.#hierarchical, signal)
@@ -226,20 +241,38 @@ export class AzureSession extends BaseSession {
     return makeItem(path.path, 'file', { ...attributes, ...(previous && { previousVersion: true }) }, previous ? { versionId: name.versionId! } : {})
   }
 
+  async #containerAttributes(client: AzureClient, container: string, signal?: AbortSignal): Promise<ItemAttributes> {
+    try {
+      return responseAttributes(await client.send({ method: 'HEAD', container, query: { restype: 'container' }, ...(signal && { signal }) }))
+    } catch (e) {
+      if (!isCode(e, 'access-denied') || client.authorization.kind !== 'sas') throw e
+      // Signatures for a container do not cover its properties. The list shows as well that it exists, if it is permitted.
+      try { await listBlobs(client, container, { maxresults: 1, ...(signal && { signal }) }).next() } catch (inner) { if (!isCode(inner, 'access-denied')) throw inner }
+      return {}
+    }
+  }
+
   async #mkdir(client: AzureClient, directory: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
     const name = blobName(directory), options = signal && { signal }
-    if (!name.key) {
+    if (name.root) {
       if (!CONTAINER_NAME.test(name.container)) {
         throw new BackendError('invalid-filename', 'Container names have 3 to 63 characters and consist of lower-case letters, digits and single hyphens', { path: directory.path })
       }
-      await client.send({ method: 'PUT', container: name.container, query: { restype: 'container' }, ...options })
+      const query = { restype: 'container' }
+      await client.once({ method: 'PUT', container: name.container, query, ...options }, async started => {
+        const found = await client.send({ method: 'HEAD', container: name.container, query, ...options })
+        return createdSince(started, found) ? found : undefined
+      })
       return this.#stat(client, { path: directory.path, type: 'volume' }, signal)
     }
     if (this.#hierarchical) await createDirectory(client, name, signal)
     else {
-      await client.send({
+      await client.once({
         method: 'PUT', container: name.container, key: name.key, ...options,
         headers: { 'x-ms-blob-type': 'BlockBlob', 'if-none-match': '*', [`x-ms-meta-${FOLDER_MARKER}`]: 'true' },
+      }, async started => {
+        const found = await client.head(name, signal)
+        return createdSince(started, found) && isFolderMarker(responseMetadata(found)) ? found : undefined
       })
     }
     return this.#stat(client, { path: directory.path, type: 'directory' }, signal)

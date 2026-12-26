@@ -1,14 +1,15 @@
 import { child, textOf, type XmlNode } from '../net/xml.ts'
 import { BackendError } from '../errors.ts'
 import { below, firstExisting, parseXmlFile, readText, type ImporterDefinition } from './definition.ts'
-import { createSite, type ImportedSite, type ImportProtocol } from './site.ts'
+import { createSite, pick, type ImportedSite, type ImportProtocol, type Skip } from './site.ts'
 
 /** `Protocol` element. Web, Storj and Azure Files entries have no counterpart. */
 const PROTOCOLS: Record<string, ImportProtocol> = {
   0: 'ftp', 1: 'sftp', 3: 'ftps', 4: 'ftps', 6: 'ftp', 7: 's3', 9: 'davs', 11: 'azure', 12: 'swift', 13: 'googlestorage', 14: 'googledrive',
   15: 'dropbox', 16: 'onedrive', 17: 'b2', 18: 'box', 19: 'dav', 20: 'swift', 22: 's3', 23: 'googlestorage', 24: 's3',
 }
-const IMPLICIT_TLS = '3'
+/** `Protocol` elements for FTP over TLS. */
+const TLS: Record<string, 'implicit' | 'explicit'> = { 3: 'implicit', 4: 'explicit' }
 const LOGON = { anonymous: '0', keyFile: '5' }
 
 /** `<type> <prefix length>[ <prefix>]( <length> <segment>)*`, e.g. `1 0 4 home 7 my site`. */
@@ -62,18 +63,18 @@ function password(server: XmlNode): string | undefined {
   }
 }
 
-function read(server: XmlNode, labels: string[]): ImportedSite | undefined {
+function read(server: XmlNode, labels: string[], skip: Skip): ImportedSite | undefined {
   const get = (name: string) => textOf(server, name)?.trim() || undefined
   const type = get('Protocol') ?? '0'
-  const protocol = PROTOCOLS[type]
-  if (!protocol) return undefined
+  const protocol = pick(PROTOCOLS, type)
+  const tls = pick(TLS, type)
   const ftp = protocol === 'ftp' || protocol === 'ftps'
   const logon = get('Logontype')
   const mode = get('PasvMode')
   const encoding = get('EncodingType')
   return createSite({
     protocol, labels,
-    hostname: get('Host'), port: get('Port') ?? (type === IMPLICIT_TLS ? 990 : undefined),
+    hostname: get('Host'), port: get('Port'), implicit: tls && tls === 'implicit',
     username: get('User'), password: password(server),
     anonymous: ftp && logon === LOGON.anonymous,
     nickname: get('Name') ?? server.text.trim(),
@@ -86,7 +87,7 @@ function read(server: XmlNode, labels: string[]): ImportedSite | undefined {
     timezone: ftp ? timezone(Number(get('TimezoneOffset') ?? 0)) : undefined,
     // A server limited to one connection cannot open another one for transfers.
     transferMode: get('MaximumMultipleConnections') === '1' ? 'browser' : undefined,
-  })
+  }, skip)
 }
 
 export const filezilla: ImporterDefinition = {
@@ -99,7 +100,7 @@ export const filezilla: ImporterDefinition = {
     below(env.home, '.filezilla', 'sitemanager.xml'),
     below(env.home, '.var', 'app', 'org.filezillaproject.Filezilla', 'config', 'filezilla', 'sitemanager.xml'),
   ),
-  async read(path) {
+  async read(path, _env, skip) {
     const root = parseXmlFile(await readText(path))
     if (!root.name.startsWith('FileZilla')) throw new BackendError('interoperability', 'The file is not a FileZilla site list')
     const sites: ImportedSite[] = []
@@ -107,7 +108,7 @@ export const filezilla: ImporterDefinition = {
       for (const entry of node.children) {
         if (entry.name === 'Folder') visit(entry, [...labels, entry.text.trim()])
         if (entry.name !== 'Server') continue
-        const site = read(entry, labels)
+        const site = read(entry, labels, skip)
         if (site) sites.push(site)
       }
     }

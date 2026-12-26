@@ -79,7 +79,8 @@ function errorCode(code: number, text: string, unavailable: BackendErrorCode): B
   switch (code) {
     case 501: case 554: return 'invalid-argument'
     case 530: case 532: case 553: return 'access-denied'
-    case 550: return unavailable
+    // 551 stands for pages of TENEX files, which nobody has; goftp servers send it for missing files.
+    case 550: case 551: return unavailable
     default: return code >= 400 && code < 500 ? 'retriable' : 'interoperability'
   }
 }

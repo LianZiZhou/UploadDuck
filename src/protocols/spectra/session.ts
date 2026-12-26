@@ -254,8 +254,11 @@ export class SpectraSession extends S3Session {
       }
       const target: PathRef = { path: '/' + bucket + '/' + key, type: file.type }
       const remove = policy.versioning === 'NONE' && file.type === 'file' ? async () => {
+        // Not found: an upload of somebody else is under way, and not an existing file that is in the way.
+        await this.#head(target, signal)
         await upload.source.open(size)
-        await this.#deleteObject(target, signal)
+        // The repetition of a deletion whose answer was lost finds nothing.
+        await this.#deleteObject(target, signal).catch(e => { if (toBackendError(e).status !== 404) throw e })
         replaced = true
         this.context.transcript('info', `Deleted ${file.path}, because the data policy keeps only one version of a file`)
       } : undefined

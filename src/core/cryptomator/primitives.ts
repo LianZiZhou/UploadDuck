@@ -55,6 +55,9 @@ export function hmac(algorithm: 'sha256' | 'sha384' | 'sha512', key: Uint8Array,
 export function sha1(data: Uint8Array | string): Buffer { return createHash('sha1').update(data).digest() }
 export function equal(a: Uint8Array, b: Uint8Array): boolean { return a.length === b.length && timingSafeEqual(a, b) }
 
+/** Bytes of a passphrase in its normal form. The caller overwrites them after use; the string itself is out of reach. */
+export function passphraseBytes(passphrase: string): Buffer { return Buffer.from(passphrase.normalize('NFC'), 'utf8') }
+
 export function scrypt(password: Uint8Array, salt: Uint8Array, cost: number, blockSize: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const maxmem = 128 * blockSize * (cost + 16)

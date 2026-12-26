@@ -21,8 +21,6 @@ export interface Terminal {
   status(text: string | undefined): void
   /** Undefined when the user ends the input. */
   ask(question: string, options?: { secret?: boolean; signal?: AbortSignal | undefined }): Promise<string | undefined>
-  /** Whether somebody is typing an answer. */
-  readonly asking: boolean
   flush(): Promise<void>
 }
 
@@ -43,7 +41,6 @@ export function createTerminal(o: { signal: AbortSignal; onInterrupt: () => void
   const terminal: Terminal = {
     interactive: input !== undefined && stderr.isTTY === true,
     live: stderr.isTTY === true && process.env.TERM !== 'dumb',
-    get asking() { return asking },
     async print(line) {
       if (stdout.isTTY) clear()
       if (!stdout.write(line + '\n')) await drained(stdout)
@@ -70,7 +67,8 @@ export function createTerminal(o: { signal: AbortSignal; onInterrupt: () => void
       asking = true
       try { return await readLine(input, printableLines(question), secret, signal, o.onInterrupt) } finally { asking = false }
     }),
-    async flush() { await Promise.all([drained(stdout), drained(stderr)]) },
+    // Pipes are asynchronous on Windows: ending the process would cut the output off.
+    async flush() { await Promise.all([stdout, stderr].map(stream => new Promise<void>(resolve => { stream.write('', () => resolve()) }))) },
   }
   return terminal
 }

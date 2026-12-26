@@ -50,6 +50,14 @@ export interface ServerConfig {
   extensions?: string[]
   /** Bytes that one read returns at most. */
   longestRead?: number
+  /** Names may consist of any bytes; those above 0x7f are stored as `=E4`. */
+  raw?: boolean
+  /** Added to every listing. One character per byte. */
+  names?: string[]
+  /** Seconds. */
+  renameDelay?: number
+  /** Offset at which one write fails. Those after it succeed. */
+  failWrite?: number
   forward?: boolean
   /** Arguments of `asyncssh.create_server`. */
   options?: Record<string, unknown>

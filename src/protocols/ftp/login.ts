@@ -1,9 +1,8 @@
-import { readFile } from 'node:fs/promises'
 import net from 'node:net'
-import { createSecureContext } from 'node:tls'
-import type { Credentials, TlsOptions } from '../../core/contracts/index.ts'
+import type { Credentials } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { throwIfAborted } from '../../core/util/async.ts'
+import { certificateRequired, loadCertificate } from '../webdav/certificate.ts'
 import type { FtpConnection } from './connection.ts'
 import { fromNative, parsePwd } from './dialect.ts'
 import { WANTED_FACTS } from './listing/mlsx.ts'
@@ -15,8 +14,26 @@ const IMPLICIT_PORT = 990
 
 /** Opens the connection up to the point where credentials can be sent. FTPS is encrypted by then, or this fails. */
 export async function openConnection(c: FtpConnection, signal?: AbortSignal): Promise<void> {
-  const secure = c.descriptor.secure
-  if (secure) c.tls = await clientCertificate(c)
+  const { descriptor, host, context: { login } } = c
+  if (descriptor.secure && !c.certificate) {
+    const stored = await login.stored(host, descriptor)
+    const path = stored.clientCertificate ?? host.clientCertificate
+    if (path) await useCertificate(c, path, stored.clientCertificatePassphrase)
+  }
+  try {
+    await greet(c, signal)
+  } catch (e) {
+    if (c.certificate || !descriptor.certificateConfigurable || !certificateRequired(toBackendError(e))) throw e
+    throwIfAborted(signal)
+    const answer = await login.prompt(host, descriptor, { title: 'Client certificate', reason: 'The server requires a certificate for authentication.', fields: { certificate: true, save: true } })
+    if (!answer.clientCertificate) throw e
+    await useCertificate(c, answer.clientCertificate, answer.clientCertificatePassphrase)
+    await greet(c, signal)
+  }
+}
+
+async function greet(c: FtpConnection, signal?: AbortSignal): Promise<void> {
+  const { secure } = c.descriptor
   throwIfAborted(signal)
   await c.open(secure && c.context.options.getBoolean('ftp.tls.implicit', c.host.port === IMPLICIT_PORT), signal)
   // `120 Service ready in nnn minutes` precedes the greeting.
@@ -39,25 +56,21 @@ async function startTls(c: FtpConnection): Promise<void> {
   c.encrypted = true
 }
 
-/** Loads the PKCS#12 file of the bookmark and asks for its passphrase when necessary. */
-async function clientCertificate(c: FtpConnection): Promise<TlsOptions> {
-  const { login } = c.context
-  const stored = await login.stored(c.host, c.descriptor)
-  const path = stored.clientCertificate ?? c.host.clientCertificate
-  if (!path) return {}
-  const pfx = await readFile(path).catch(e => { throw toBackendError(e, { path }) })
-  let passphrase = stored.clientCertificatePassphrase ?? ''
+/** Loads a PKCS#12 file and asks for its passphrase when necessary. */
+async function useCertificate(c: FtpConnection, path: string, passphrase?: string): Promise<void> {
   for (;;) {
     try {
-      createSecureContext({ pfx, passphrase })
-      return { pfx, passphrase }
+      c.tls = await loadCertificate(path, passphrase)
+      c.certificate = { clientCertificate: path, ...(passphrase !== undefined && { clientCertificatePassphrase: passphrase }) }
+      return
     } catch (e) {
-      const { message } = toBackendError(e)
-      if (!/mac verify|password|decrypt/i.test(message)) throw new BackendError('ssl-failure', `The client certificate cannot be used: ${message}`, { path, cause: e })
-      const answer = await login.prompt(c.host, c.descriptor, {
-        title: 'Certificate Passphrase', reason: `Enter the passphrase for the client certificate ${path}.`, fields: { password: { label: 'Passphrase', secret: true } },
+      const error = toBackendError(e)
+      if (error.code !== 'login-failure') throw error
+      const answer = await c.context.login.prompt(c.host, c.descriptor, {
+        title: 'Client certificate', reason: `${error.message}.`, fields: { password: { label: 'Passphrase', secret: true }, save: true },
       })
-      passphrase = answer.clientCertificatePassphrase ?? answer.password ?? ''
+      passphrase = answer.clientCertificatePassphrase ?? answer.password
+      if (passphrase === undefined) throw error
     }
   }
 }
@@ -137,8 +150,12 @@ export async function negotiate(c: FtpConnection): Promise<void> {
 
 async function protectData(c: FtpConnection): Promise<void> {
   const { options } = c.context
-  if (options.getString('ftp.tls.datachannel', 'P').toUpperCase() === 'C') return
   await c.command('PBSZ 0')
+  if (options.getString('ftp.tls.datachannel', 'P').toUpperCase() === 'C') {
+    // The default of explicit TLS, but not of implicit TLS.
+    await c.command('PROT C')
+    return
+  }
   const reply = await c.command('PROT P')
   if (isPositive(reply)) { c.protectData = true; return }
   if (options.getBoolean('ftp.tls.datachannel.failOnError', true)) {

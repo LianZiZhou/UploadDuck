@@ -44,6 +44,8 @@ export class DriveServer {
   readonly requests: LoggedRequest[] = []
   readonly violations: string[] = []
   readonly tokens = new Set(['test-token'])
+  /** Ids handed out in advance, with the kind of item they may be used for. */
+  readonly reserved = new Map<string, string>()
   readonly rootId = '0A' + token(17)
   /** Upper bound of the page size, to make lists span several pages. */
   maxPage = 1000
@@ -92,6 +94,8 @@ export class DriveServer {
   }
   /** Item of somebody else, shown under `Shared with me`. */
   foreign(file: MockFile, edit = false): MockFile { delete file.parent; file.foreign = { edit, shared: true }; return file }
+  /** Folder in a shared drive of others, which only the folder itself was shared from. */
+  guest(name: string): MockFile { return this.foreign(this.#add({ name, mimeType: FOLDER, driveId: '0A' + token(17) }), true) }
   document(name: string, type: string, content: string, parent = this.rootId): MockFile { return this.#add({ name, mimeType: GOOGLE + type, parent }, Buffer.from(content)) }
   shortcut(name: string, target: string, parent = this.rootId): MockFile { return this.#add({ name, mimeType: SHORTCUT, parent, target }) }
   drive(name: string, hidden = false): string {
@@ -142,7 +146,7 @@ export class DriveServer {
       createdTime: f.createdTime, modifiedTime: f.modifiedTime, version: String(f.revisions.length + 1), size: head ? String(head.data.length) : undefined, headRevisionId: blob ? head!.id : undefined,
       md5Checksum: hash('md5'), sha1Checksum: hash('sha1'), sha256Checksum: hash('sha256'), webViewLink: this.#link(f), resourceKey: f.resourceKey, exportLinks: this.#exportLinks(f),
       ...(f.driveId ? {} : { ownedByMe: !foreign, owners: [{ displayName: foreign ? 'Somebody' : 'Me', emailAddress: foreign ? 'somebody@example.com' : 'me@example.com' }] }),
-      capabilities: { canEdit: edit, canDownload: f.mimeType !== FOLDER, canAddChildren: f.mimeType === FOLDER && edit, canListChildren: f.mimeType === FOLDER },
+      capabilities: { canEdit: edit, canDownload: f.mimeType !== FOLDER, canAddChildren: f.mimeType === FOLDER && edit, canListChildren: f.mimeType === FOLDER, canReadRevisions: edit && f.mimeType !== FOLDER && f.mimeType !== SHORTCUT },
       ...(Object.keys(f.properties).length && { properties: f.properties }), ...(Object.keys(f.appProperties).length && { appProperties: f.appProperties }),
       ...(f.target !== undefined && { shortcutDetails: { targetId: f.target, targetMimeType: target?.mimeType ?? 'text/plain', targetResourceKey: target?.resourceKey } }),
     }
@@ -263,6 +267,11 @@ export class DriveServer {
         if (!q.has('fields')) throw new Violation(400, 'required', "The 'fields' parameter is required for this method.")
         return this.#json('About', { user: { displayName: 'Me', emailAddress: 'me@example.com' }, storageQuota: { limit: this.limit, usage: '250000' } }, call, '')
       case 'files.get': return media ? this.#media(file(), undefined, call) : fileReply(file())
+      case 'files.generateIds': {
+        const ids = Array.from({ length: Number(q.get('count') ?? 10) }, () => '1' + token(32))
+        for (const id of ids) this.reserved.set(id, q.get('type') ?? 'files')
+        return this.#json('GeneratedIds', { kind: 'drive#generatedIds', space: 'drive', ids }, call, 'kind,space,ids')
+      }
       case 'files.list': return this.#list(call)
       case 'files.create': {
         const body = this.#body(call)
@@ -278,6 +287,7 @@ export class DriveServer {
         const parent = this.#onlyParent(body, call, all) ?? source.parent
         const { target, properties, mimeType } = source
         return fileReply(this.#add({
+          ...this.#reservedId(body, mimeType),
           name: body.name === undefined ? `Copy of ${source.name}` : String(body.name), mimeType, properties: { ...properties }, ...(parent !== undefined && { parent }),
           ...(target !== undefined && { target }), ...(body.modifiedTime !== undefined && { modifiedTime: time(body.modifiedTime) }),
         }, source.revisions.at(-1)?.data))
@@ -412,7 +422,7 @@ export class DriveServer {
     const files = [...this.files.values()].filter(f => {
       if (f.id === this.rootId || this.drives.has(f.id) || this.unlisted.has(f.id)) return false
       // Items of shared drives that the user has never opened are not part of the user corpus.
-      if (corpora === 'drive' ? f.driveId !== driveId : corpora === 'user' && f.driveId && !f.foreign?.shared) return false
+      if (corpora === 'drive' ? f.driveId !== driveId : corpora === 'user' && f.driveId && this.drives.has(f.driveId) && !f.foreign?.shared) return false
       // Files protected by a resource key are found by nobody who has not opened them before.
       const parents = f.parent === undefined ? [] : [f.parent, ...(f.parent === this.rootId ? ['root'] : [])]
       return query.test({ name: f.name, text: f.mimeType === FOLDER ? '' : f.revisions.at(-1)?.data.toString('utf8', 0, 4096) ?? '', mimeType: f.mimeType, trashed: this.#trashed(f), sharedWithMe: f.foreign?.shared === true, parents })
@@ -421,6 +431,15 @@ export class DriveServer {
     return this.#page(files.map(f => this.#resource(f)), 'files', 'FileList', Math.min(Number(p.get('pageSize') ?? 100), this.maxPage), call, 'kind,nextPageToken,incompleteSearch,files(kind,id,name,mimeType,resourceKey)')
   }
 
+  /** A file with a reserved id is created once, however often the request arrives. */
+  #reservedId(body: Record<string, unknown>, mimeType: string): { id?: string } {
+    if (body.id === undefined) return {}
+    const id = String(body.id)
+    if (mimeType.startsWith(GOOGLE) && mimeType !== FOLDER && mimeType !== SHORTCUT) throw new Violation(400, 'invalid', 'Generated IDs are not supported for Google Workspace files')
+    if (this.reserved.get(id) !== (mimeType === SHORTCUT ? 'shortcuts' : 'files')) throw new Violation(400, 'invalid', `The provided file ID is not usable: ${id}`)
+    if (this.files.has(id)) throw new ApiError(409, 'fileIdInUse', 'A file already exists with the provided ID.')
+    return { id }
+  }
   #onlyParent(body: Record<string, unknown>, call: Call, all: boolean): string | undefined {
     const parents = body.parents as string[] | undefined
     if (parents === undefined) return undefined
@@ -436,6 +455,7 @@ export class DriveServer {
     if (data && mimeType.startsWith(GOOGLE)) throw new Violation(400, 'badRequest', 'The upload would be converted to a Google document')
     const target = (body.shortcutDetails as { targetId?: string } | undefined)?.targetId
     return this.#add({
+      ...this.#reservedId(body, mimeType),
       name: String(body.name ?? 'Untitled'), mimeType, parent, properties: properties({}, body.properties), appProperties: properties({}, body.appProperties),
       ...(target !== undefined && { target }), ...(body.createdTime !== undefined && { createdTime: time(body.createdTime) }), ...(body.modifiedTime !== undefined && { modifiedTime: time(body.modifiedTime) }),
     }, data ?? (mimeType.startsWith(GOOGLE) ? undefined : Buffer.alloc(0)))

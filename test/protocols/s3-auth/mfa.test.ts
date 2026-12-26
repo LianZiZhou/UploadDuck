@@ -53,6 +53,26 @@ describe.skipIf(!hasPython)('multi-factor authentication', () => {
     await expect(awsLogin(host, descriptor, context).provider(KEYS)!.get()).rejects.toMatchObject({ code: 'access-denied', message: expect.stringContaining('not authorized to perform: sts:AssumeRole') })
   })
 
+  test('asks again whatever the words of the rejection are, and not for codes that cannot be right', async () => {
+    const messages = ['MultiFactorAuthentication failed, unable to validate MFA code. Please verify your MFA serial number is valid and associated with this user.', 'Etwas ganz anderes']
+    const service = await serveQuery(loadModel('sts', '2011-06-15'), ({ input }) => messages.length ? { status: 403, code: 'AccessDenied', message: messages.shift()! }
+      : { result: `<Credentials><AccessKeyId>${input.TokenCode}</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>${new Date(Date.now() + 3_600_000).toISOString()}</Expiration></Credentials>` })
+    try {
+      const { host, descriptor, context } = authEnv(folder.path, { options: { 's3.sts.endpoint': service.url }, answers: ['111111', '12345', 'abcdef', '222222', '333333'].map(password => ({ password })) }, variant('aws-profile'))
+      expect((await awsLogin(host, descriptor, context).provider({ username: 'admin' })!.get()).accessKeyId).toBe('333333')
+      expect(context.prompts.map(p => p.reason.slice(0, 20))).toEqual(['Enter the current cod', 'MultiFactorAuthentic', 'The code of an MFA d', 'The code of an MFA d', 'Etwas ganz anderes'].map(r => r.slice(0, 20)))
+      expect(service.calls).toHaveLength(3)
+      expect(service.problems).toEqual([])
+    } finally { await service.stop() }
+  })
+
+  test('a connection profile with role and MFA assumes the role', async () => {
+    const profile = { ...variant('aws-role'), authorization: 'AWS4', vendor: 'corp', properties: { 's3.mfa.configurable': 'true', role_arn: ROLE, mfa_serial: DEVICE } }
+    const { host, descriptor, context } = authEnv(folder.path, { options: { 's3.sts.endpoint': sts.url, ...profile.properties }, answers: [{ password: '177777' }] }, profile)
+    await awsLogin(host, descriptor, context).provider(KEYS)!.get()
+    expect(sts.calls.map(c => [c.operation, c.input.RoleArn, c.input.SerialNumber])).toEqual([['AssumeRole', ROLE, DEVICE]])
+  })
+
   test('GetSessionToken', async () => {
     const { host, descriptor, context } = authEnv(folder.path, { options: { 's3.sts.endpoint': sts.url }, answers: [{ username: DEVICE, password: '122222' }] }, variant('aws-mfa'))
     const c = await awsLogin(host, descriptor, context).provider(KEYS)!.get()

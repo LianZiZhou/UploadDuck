@@ -4,7 +4,7 @@
 
 Some services do not accept a user name and password from UploadDuck. You log in on their website instead, and the service then gives UploadDuck a token. For this it wants to know which application is asking: the application needs a **client ID**, and with some services a **client secret** as well.
 
-UploadDuck contains no client IDs and does not use those of other programs. You register your own client once with each service that you use. This page tells you how.
+UploadDuck contains no client IDs and does not use those of other programs. You register your own client once with each service that you use. This page tells you how. **Without a client you cannot use Google Drive, OneDrive, SharePoint, Dropbox, Box, Storegate, DeepBox, ownCloud Infinite Scale, OpenCloud, and Azure with Microsoft Entra ID.** This differs from Cyberduck, which brings its own clients along.
 
 > **How far this is verified.** The steps, redirect URIs and scopes were compared with the source code of UploadDuck and with the public documentation of the vendors in December 2026. Nobody has logged in to the real services with UploadDuck yet. Where the vendor's documentation leaves something open, the section says so.
 
@@ -15,17 +15,17 @@ UploadDuck contains no client IDs and does not use those of other programs. You 
 | [Google Drive](#google-drive-and-google-cloud-storage) | `googledrive` | none | yes | you |
 | [Google Cloud Storage](#google-drive-and-google-cloud-storage) | `googlestorage` | none | yes | you |
 | [Microsoft OneDrive](#microsoft-onedrive-and-sharepoint) | `onedrive` | `http://localhost/callback` | no | you |
-| [Microsoft SharePoint](#microsoft-onedrive-and-sharepoint) | `sharepoint` | `http://localhost/callback` | no | you, an administrator has to agree |
+| [Microsoft SharePoint](#microsoft-onedrive-and-sharepoint) | `sharepoint` | `http://localhost/callback` | no | you |
 | [Microsoft SharePoint Site](#microsoft-onedrive-and-sharepoint) | `sharepoint-site` | `http://localhost/callback` | no | you |
-| [Azure Blob Storage with Entra ID](#azure-blob-storage-with-microsoft-entra-id) | `azure` | `http://localhost/callback` | no | you |
+| [Azure Blob Storage with Entra ID](#azure-blob-storage-with-microsoft-entra-id) | `azure-entra` | `http://localhost/callback` | no | you |
 | [Dropbox](#dropbox) | `dropbox` | `http://localhost:38927/callback` | no | you |
 | [Box](#box) | `box` | `http://127.0.0.1/callback` | yes | you |
 | [DRACOON](#dracoon) | `dracoon` | `x-uploadduck-action:oauth` | as registered | configuration manager of the server |
 | [pCloud](#pcloud) | `pcloud` | `http://127.0.0.1:38927/callback` | yes | you |
 | [Storegate](#storegate) | `storegate` | `http://localhost:38927/callback` | as issued | Storegate |
 | [DeepBox](#deepbox) | `deepbox` | `http://localhost/callback` | as issued | DeepCloud |
-| [ownCloud Infinite Scale](#owncloud-infinite-scale-and-opencloud) | `owncloud` | `http://127.0.0.1/` | no | administrator of the server |
-| [OpenCloud](#owncloud-infinite-scale-and-opencloud) | `owncloud` | `http://127.0.0.1/` | no | administrator of the server |
+| [ownCloud Infinite Scale](#owncloud-infinite-scale-and-opencloud) | `owncloud-ocis` | `http://127.0.0.1/` | no | administrator of the server |
+| [OpenCloud](#owncloud-infinite-scale-and-opencloud) | `owncloud-opencloud` | `http://127.0.0.1/` | no | administrator of the server |
 | [Amazon S3 with OpenID Connect](#amazon-s3-with-openid-connect) | `s3-s3-oidc-entra`, `s3-s3-oidc-google` | depends on the provider | depends on the provider | you, plus an administrator of the AWS account |
 
 No client is needed for FTP, SFTP, WebDAV, SMB, iRODS, Nextcloud and ownCloud 10 (app password), Backblaze B2, OpenStack Swift, Files.com, for S3 with access keys, and for the AWS logins *IAM Identity Center* and *AWS Console Sign-In*. Three of the services above also have a login without a client: [Google Cloud Storage](#service-account-instead-of-a-client) (service account), [DRACOON](#dracoon) and [pCloud](#pcloud) (password).
@@ -33,14 +33,14 @@ No client is needed for FTP, SFTP, WebDAV, SMB, iRODS, Nextcloud and ownCloud 10
 ## Entering the client in UploadDuck
 
 1. Open **Edit > Preferences** and choose the page **OAuth Clients**.
-2. Select the service. The page shows the redirect address and a button that opens the registration page of the vendor.
+2. Select the service. The page shows the redirect address, short instructions and a button that opens the registration page of the vendor. Services from connection profiles appear here after you have enabled them on the page **Profiles**.
 3. Paste the client ID, and the client secret if the table above says that there is one. Leave the secret empty otherwise.
 
 If you connect without having done this, UploadDuck asks for the client ID and the secret and offers to save them.
 
 The values are ordinary preferences: `<prefix>.oauth.clientid` and `<prefix>.oauth.clientsecret`, for example `dropbox.oauth.clientid`. They are stored **unencrypted** in `preferences.json` in the [application folder](installation.md#files-and-folders). The tokens that you get by logging in are kept in the credential store of the operating system.
 
-A connection profile can have a client of its own. Its prefix is `<protocol>-<vendor>`, for example `azure-entra` or `owncloud-opencloud`. UploadDuck looks there first and then under the plain protocol. You can create such keys on the page **Advanced** with **New**.
+The prefix of a connection profile is `<protocol>-<vendor>`, for example `owncloud-opencloud`. If there is no client under it, UploadDuck uses the one of the plain protocol, here `owncloud`.
 
 The command line client uses the same preferences. For a single run, set an environment variable with the name of the preference; see [Command line](cli.md#preferences).
 
@@ -78,7 +78,7 @@ Sources: [OAuth 2.0 for desktop apps](https://developers.google.com/identity/pro
 
 ## Microsoft OneDrive and SharePoint
 
-One registration can serve OneDrive, SharePoint, SharePoint Site and Azure Blob Storage. Enter its ID under each of them.
+One registration can serve OneDrive, SharePoint, SharePoint Site and Azure Blob Storage. Enter its ID under each of them. *SharePoint Site* is a profile for sites that SharePoint does not list; you enable it on the page **Profiles**.
 
 1. Sign in to the [Microsoft Entra admin center](https://entra.microsoft.com/) and open **Entra ID > App registrations > New registration**.
 2. Choose a name. Under **Supported account types** choose **Any Entra ID Tenant + Personal Microsoft accounts**. UploadDuck logs in at the address that is common to all accounts, and Microsoft rejects registrations for a single tenant there.
@@ -89,12 +89,13 @@ One registration can serve OneDrive, SharePoint, SharePoint Site and Azure Blob 
    | --- | --- | --- | --- |
    | `Files.ReadWrite.All` | yes | yes | yes |
    | `Sites.ReadWrite.All` | | yes | yes |
-   | `GroupMember.Read.All` | | yes | |
+   | `GroupMember.Read.All` | | only for groups, see below | |
    | `User.Read` | yes | yes | yes |
    | `offline_access` | yes | yes | yes |
 
-5. `GroupMember.Read.All` needs the consent of an administrator of the tenant: **Grant admin consent**. Without it the SharePoint login fails. If nobody can give it, use the profile *Microsoft SharePoint Site*, which you enable under **Preferences > Profiles**.
-6. Copy the **Application (client) ID** from the overview page. Create no client secret and leave the field empty in UploadDuck: Microsoft refuses secrets from desktop applications.
+5. Copy the **Application (client) ID** from the overview page. Create no client secret and leave the field empty in UploadDuck: Microsoft refuses secrets from desktop applications.
+
+**Groups:** SharePoint can also show the libraries of your Microsoft 365 groups. Set the option `sharepoint.groups.enable` to `true` on the page **Advanced**. UploadDuck then requests the permission `GroupMember.Read.All`, which an administrator of the tenant has to agree to with **Grant admin consent**.
 
 To use a registration for a single tenant, [make a connection profile](#connection-profile-with-other-addresses) with the addresses of your tenant.
 
@@ -109,7 +110,7 @@ This is for the protocol *Microsoft Azure Blob Storage (Microsoft Entra ID)*. Ac
 1. Register an application as described for [OneDrive](#microsoft-onedrive-and-sharepoint), with the same redirect URI `http://localhost/callback`. A registration for a single tenant is sufficient here if the storage account belongs to that tenant, because UploadDuck asks the storage account for its tenant.
 2. Under **API permissions** add **Azure Storage > Delegated permissions > user_impersonation**. UploadDuck requests the scopes `https://storage.azure.com/user_impersonation` and `offline_access`.
 3. Give your user a role for the data in the storage account, under **Access Control (IAM)**: *Storage Blob Data Contributor* to read and write, *Storage Blob Data Reader* to read only. Being the owner of the account is not enough.
-4. Enter the client ID under **Azure**, without a secret.
+4. Enter the client ID under *Microsoft Azure Blob Storage (Microsoft Entra ID)*, without a secret.
 
 Sources: [authorise with Microsoft Entra ID](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory), [roles for blob data](https://learn.microsoft.com/en-us/azure/storage/blobs/assign-azure-role-data-access)
 
@@ -217,7 +218,7 @@ The identity provider ignores the port. OpenCloud's documentation shows the entr
 
 With another identity provider such as Keycloak, create a public client with the authorisation code flow and PKCE and the redirect URI `http://127.0.0.1/`. UploadDuck requests the scopes `openid`, `offline_access`, `email` and `profile` and reads the addresses from the server.
 
-Users enter the client ID (`UploadDuck` in the example) under **ownCloud**. This entry applies to both kinds of server. If you use both with different clients, create the keys `owncloud-ocis.oauth.clientid` and `owncloud-opencloud.oauth.clientid` on the page **Advanced**.
+Users enter the client ID (`UploadDuck` in the example) on the page **OAuth Clients**, where each of the two profiles has an entry of its own once it is enabled.
 
 ## Amazon S3 with OpenID Connect
 
@@ -230,7 +231,7 @@ UploadDuck can log in at an OpenID Connect provider and exchange the token for t
 | *AWS S3+STS (Google OpenID Connect)* | [Google](#google-drive-and-google-cloud-storage), type *Desktop app*, no API needed | none | `openid`, `email`, `profile` | `s3-s3-oidc-google` |
 | *AWS S3+STS (Microsoft Entra ID)* | [Microsoft](#microsoft-onedrive-and-sharepoint), platform *Mobile and desktop applications*, not for a single tenant | `http://localhost/callback` | `openid`, `profile`, `offline_access` | `s3-s3-oidc-entra` |
 
-The page *OAuth Clients* has one entry for all S3 profiles. If you use both, create the four keys with the prefixes above on the page **Advanced**.
+Each profile has an entry of its own on the page **OAuth Clients** once it is enabled.
 
 **AWS account.** An administrator does this in the IAM console:
 

@@ -1,4 +1,5 @@
-import type { Credentials, Host, PathRef, RemoteItem } from '../core/contracts/index.ts'
+import type { OpenEdit } from '../core/editor/index.ts'
+import type { Credentials, Host, ListOptions, PathRef, RemoteItem } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import type { SerializedError } from '../core/errors.ts'
 import { resolvePath } from '../core/host/index.ts'
@@ -24,6 +25,9 @@ export interface Change {
   trees?: string[]
   /** New items to highlight. */
   select?: string[]
+  /** Folders that are gone, and with them the vaults in them. */
+  removed?: string[]
+  moved?: { from: string; to: string }[]
 }
 
 /** A browser window with its connection. */
@@ -54,7 +58,8 @@ export class Browser {
   state(): BrowserState {
     const { host, descriptor } = this.connection
     if (!this.capabilities) throw new BackendError('connection-lost', 'Not connected')
-    return { id: this.id, host, descriptor, home: this.home, workdir: this.workdir, capabilities: this.capabilities, secure: this.connection.secure }
+    const vault = this.connection.vaults.service.find(this.workdir.path)?.directory.path
+    return { id: this.id, host, descriptor, home: this.home, workdir: this.workdir, capabilities: this.capabilities, secure: this.connection.secure, ...(vault !== undefined && { vault }) }
   }
 
   /** Logs in and finds the first folder. Returns a problem with the configured path, and the file it points to. */
@@ -90,19 +95,24 @@ export class Browser {
   async list(directory: PathRef, options: { refresh?: boolean; versions?: boolean } = {}): Promise<RemoteItem[]> {
     const { cache, vaults } = this.connection
     const versions = options.versions === true
-    const cached = options.refresh ? undefined : cache.get(directory.path, versions)
+    const cached = options.refresh ? undefined : cache.get(directory, versions)
     if (cached) return vaults.mark(cached)
     // The generation keeps a request made after a change from joining a listing that began before it.
-    const key = [versions, cache.generation, directory.path].join(' ')
+    const key = `${cache.generation} ${cache.key(directory, versions)}`
     let running = this.#listings.get(key)
     if (!running) {
-      running = this.task(`Listing directory ${basename(directory.path)}`, remote => this.#read(remote, directory, versions)).finally(() => this.#listings.delete(key))
+      let unreadable = 0
+      const onUnreadable = (entry: { path: string; reason: string }) => { unreadable++; this.#context.log.warn('An entry of a folder cannot be read', entry) }
+      running = this.task(`Listing directory ${basename(directory.path)}`, remote => { unreadable = 0; return this.#read(remote, directory, versions, onUnreadable) }).finally(() => this.#listings.delete(key))
+      void running.then(() => {
+        if (unreadable) this.#context.hub.emitTo(this.id, 'browser.message', { browser: this.id, message: unreadable === 1 ? '1 item could not be read' : `${unreadable} items could not be read`, busy: false })
+      }, () => undefined)
       this.#listings.set(key, running)
     }
     return vaults.mark(await running)
   }
 
-  async #read(remote: Remote, directory: PathRef, versions: boolean): Promise<RemoteItem[]> {
+  async #read(remote: Remote, directory: PathRef, versions: boolean, onUnreadable: NonNullable<ListOptions['onUnreadable']>): Promise<RemoteItem[]> {
     const { cache, vaults } = this.connection
     const generation = cache.generation
     let pending: RemoteItem[] = []
@@ -115,7 +125,7 @@ export class Browser {
     const timer = setInterval(flush, CHUNK_MS)
     try {
       const items = await listFolder(remote, directory, {
-        versions,
+        versions, onUnreadable,
         onChunk: chunk => {
           // Encrypted names of a vault that is about to be unlocked would only flash by.
           if (first) { first = false; locked = vaults.detected(directory, chunk) }
@@ -127,15 +137,16 @@ export class Browser {
         try {
           if (await vaults.unlock(remote, directory, this.prompts)) {
             cache.invalidate(directory.path)
+            if (this.capabilities) this.#context.hub.emitTo(this.id, 'browser.state', this.state())
             this.#context.hub.emitTo(this.id, 'browser.reload', { browser: this.id, directories: [dirname(directory.path)] })
-            return await this.#read(remote, directory, versions)
+            return await this.#read(remote, directory, versions, onUnreadable)
           }
         } catch (e) {
           if (remote.signal.aborted) throw e
           this.#context.hub.emitTo(this.id, 'browser.error', { browser: this.id, error: toBackendError(e).toJSON() })
         }
       }
-      cache.set(directory.path, versions, items, generation)
+      cache.set(directory, versions, items, generation)
       return items
     } finally { clearInterval(timer) }
   }
@@ -148,6 +159,8 @@ export class Browsers {
   readonly #open = new Map<BrowserId, Browser>()
   readonly #connections = new Set<Connection>()
   readonly #bookmarks = new Mutex()
+  /** The last request to connect or disconnect a window counts. */
+  readonly #requests = new Map<BrowserId, object>()
   /** Set by the transfers, which are created later. */
   vaultHeld: (connection: Connection, vault: string) => boolean = () => false
 
@@ -162,7 +175,11 @@ export class Browsers {
 
   async connect(id: BrowserId, host: Host, credentials?: Credentials): Promise<BrowserState> {
     const { profiles, hub, platform, activities } = this.#context
-    await this.disconnect(id)
+    const request = {}
+    this.#requests.set(id, request)
+    await this.#close(id)
+    // The window may have gone while its last connection was being closed.
+    if (this.#requests.get(id) !== request) throw new BackendError('canceled')
     const descriptor = profiles.find(host.protocol, host.vendor)
     if (!descriptor) throw new BackendError('unsupported', `The protocol ${host.protocol} is not available`)
     const connection = this.#connection(host, descriptor, id, credentials)
@@ -214,7 +231,11 @@ export class Browsers {
   }
 
   /** Closes the window's connection; editors and transfers may go on using it. */
-  async disconnect(id: BrowserId, error?: SerializedError): Promise<void> {
+  disconnect(id: BrowserId, error?: SerializedError): Promise<void> {
+    this.#requests.delete(id)
+    return this.#close(id, error)
+  }
+  async #close(id: BrowserId, error?: SerializedError): Promise<void> {
     const browser = this.#open.get(id)
     if (!browser) return
     const { activities, hub } = this.#context
@@ -226,7 +247,9 @@ export class Browsers {
   }
 
   setWorkdir(browser: Browser, directory: PathRef): void {
+    const { vault } = browser.state()
     browser.workdir = refOf(directory)
+    if (browser.state().vault !== vault) this.publish(browser)
     this.#workspace.set(browser.id, { ...browser.connection.host, workdir: directory.path })
   }
 
@@ -246,6 +269,9 @@ export class Browsers {
       if (!sameServer(connection.host, host)) continue
       for (const path of change.trees ?? []) connection.cache.invalidate(path)
       for (const path of directories) connection.cache.invalidateFolder(path)
+      // Every connection has its own keys. With those of a vault that is gone, files would be lost.
+      for (const path of change.removed ?? []) connection.vaults.forget(path)
+      for (const { from, to } of change.moved ?? []) void connection.vaults.moved(from, to)
     }
     for (const browser of this.#open.values()) {
       if (!browser.capabilities || !sameServer(browser.connection.host, host)) continue
@@ -256,18 +282,19 @@ export class Browsers {
   /** Content below `path` was exchanged as a whole, because its vault was locked, unlocked or created. */
   vaultChanged(browser: Browser, path: string): void {
     this.changed(browser.connection.host, { folders: [dirname(path), path], trees: [path] })
-    if (!isDescendant(browser.workdir.path, path) || browser.connection.vaults.service.find(path)) return
-    this.setWorkdir(browser, { path, type: 'directory' })
+    const { path: workdir } = browser.workdir
+    if (workdir !== path && !isDescendant(workdir, path)) return
+    if (workdir !== path && !browser.connection.vaults.service.find(path)) this.setWorkdir(browser, { path, type: 'directory' })
     this.publish(browser)
   }
 
-  /** An open connection to the server, preferably that of a browser window. */
-  existing(host: Host): Connection | undefined {
-    return this.all().map(b => b.connection).find(c => sameServer(c.host, host)) ?? [...this.#connections].find(c => c.inUse && sameServer(c.host, host))
+  /** Open connections to the server, those of browser windows first. */
+  to(host: Host): Connection[] {
+    return [...new Set([...this.all().map(b => b.connection), ...this.#connections])].filter(c => c.inUse && sameServer(c.host, host))
   }
-  /** Connection for transfers: an existing one, or one of their own. */
-  shared(host: Host): Connection {
-    const existing = this.existing(host)
+  /** Connection for transfers: an existing one, preferably one that `suits`, or one of their own. */
+  shared(host: Host, suits: (connection: Connection) => boolean): Connection {
+    const open = this.to(host), existing = open.find(suits) ?? open[0]
     if (existing) return existing
     const descriptor = this.#context.profiles.find(host.protocol, host.vendor)
     if (!descriptor) throw new BackendError('unsupported', `The protocol ${host.protocol} is not available`)
@@ -276,6 +303,11 @@ export class Browsers {
   async release(connection: Connection, holder: unknown): Promise<void> {
     await connection.release(holder)
     if (!connection.inUse) this.#connections.delete(connection)
+  }
+  /** Keeps the connection until the file is not edited anymore: it may be saved long after the window is gone. */
+  track(connection: Connection, edit: OpenEdit): void {
+    connection.edits.add(edit)
+    void edit.closed.then(() => { connection.edits.delete(edit); return this.release(connection, edit) })
   }
 
   #connection(host: Host, descriptor: Browser['connection']['descriptor'], id: BrowserId | undefined, credentials?: Credentials): Connection {
@@ -288,14 +320,16 @@ export class Browsers {
     return connection
   }
 
-  /** Takes over what the login has found out, such as the user name. */
-  async loggedIn(host: Host, username: string | undefined): Promise<void> {
+  /** Takes over what the login has found out: the user name, and files with keys or certificates that were chosen in a prompt. */
+  async loggedIn(host: Host, login: Pick<Credentials, 'username' | 'identityFile' | 'clientCertificate'>): Promise<void> {
+    const { username, identityFile, clientCertificate } = login
     const user = username && !host.anonymous && !host.username ? { username } : {}
+    const files = { ...(identityFile && { identityFile }), ...(clientCertificate && { clientCertificate }) }
     for (const connection of this.#connections) {
       // In place: sessions share the object and add further findings to it.
-      if (connection.host.uuid === host.uuid && !connection.host.username) Object.assign(connection.host, user)
+      if (connection.host.uuid === host.uuid) Object.assign(connection.host, !connection.host.username && user, files)
     }
-    await this.updateBookmark(host.uuid, b => ({ ...b, ...(!b.username && user), ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
+    await this.updateBookmark(host.uuid, b => ({ ...b, ...(!b.username && user), ...files, ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
   }
 
   all(): Browser[] { return [...this.#open.values()].filter(b => b.capabilities) }

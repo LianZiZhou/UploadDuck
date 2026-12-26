@@ -47,16 +47,22 @@ export function versionQuery(ref: PathRef): { versionId: string } | undefined { 
 const STANDARD = ['Cache-Control', 'Content-Disposition', 'Content-Encoding', 'Content-Language', 'Content-Type', 'Expires', 'x-amz-website-redirect-location']
 export const METADATA_SUGGESTIONS = STANDARD.slice(0, 6)
 const PREFIX = 'x-amz-meta-'
-/** Modification date in seconds, the same convention as rclone, s3fs and others. */
+/** Dates of the original file in seconds, the same convention as rclone, s3fs and others. */
 const MTIME = 'mtime'
+const BTIME = 'btime'
 
 /** S3 stores other than ASCII characters in the encoding of RFC 2047. */
 function encodeValue(value: string): string {
   const clean = value.trim().replace(/[\r\n\t]+/g, ' ')
   return /^[\x20-\x7e]*$/.test(clean) ? clean : `=?UTF-8?B?${Buffer.from(clean).toString('base64')}?=`
 }
+/** Other programs and stores use plain UTF-8, whose bytes arrive as Latin-1 characters. */
+function decodeBytes(value: string): string {
+  if (!/[\x80-\xff]/.test(value)) return value
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(value, 'latin1')) } catch { return value }
+}
 function decodeValue(value: string): string {
-  return value.replace(/\?=\s+=\?/g, '?==?').replace(/=\?utf-8\?([bq])\?([^?]*)\?=/gi, (_all, kind: string, text: string) => kind.toLowerCase() === 'b'
+  return decodeBytes(value).replace(/\?=\s+=\?/g, '?==?').replace(/=\?utf-8\?([bq])\?([^?]*)\?=/gi, (_all, kind: string, text: string) => kind.toLowerCase() === 'b'
     ? Buffer.from(text, 'base64').toString('utf8')
     : Buffer.from(text.replace(/_/g, ' ').replace(/=([0-9a-f]{2})/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16))), 'latin1').toString('utf8'))
 }
@@ -85,8 +91,8 @@ export function metadataFrom(response: HttpResponse): Record<string, string> {
   return metadata
 }
 
-function modifiedFrom(metadata: Record<string, string>): number | undefined {
-  const seconds = Number(metadata[MTIME] ?? NaN)
+function dateFrom(metadata: Record<string, string>, name: string): number | undefined {
+  const seconds = Number(metadata[name] ?? NaN)
   return Number.isFinite(seconds) && seconds > 0 && seconds < 1e11 ? Math.round(seconds * 1000) : undefined
 }
 
@@ -138,11 +144,13 @@ export function uploadHeaders(s: S3Session, path: string, o: WriteAttributes): R
   const metadata = { ...defaultMetadata(s.options.getString('s3.metadata.default', '')), ...o.metadata }
   const headers = metadataHeaders(metadata)
   const type = o.contentType ?? headers['content-type'] ?? mime.getType(basename(path)) ?? 'application/octet-stream'
-  const mtime = o.modified !== undefined && s.options.getBoolean('s3.timestamp.enable', true) ? { [PREFIX + MTIME]: String(o.modified / 1000) } : {}
+  const dates = s.options.getBoolean('s3.timestamp.enable', true) ? {
+    ...(o.modified !== undefined && { [PREFIX + MTIME]: String(o.modified / 1000) }), ...(o.created !== undefined && { [PREFIX + BTIME]: String(o.created / 1000) }),
+  } : {}
   const storageClass = o.storageClass ?? s.options.getString('s3.default.storageclass', '')
   const acl = o.acl ?? (defaultAcl(s) ? { entries: [], canned: defaultAcl(s)! } : undefined)
   return {
-    ...headers, 'content-type': type, ...mtime, ...storageClassHeaders(storageClass),
+    ...headers, 'content-type': type, ...dates, ...storageClassHeaders(storageClass),
     ...encryptionHeaders(o.encryption ?? defaultEncryption(s.options.getString('s3.default.encryption', ''))),
     ...(acl && acl.canned !== 'private' && grantHeaders(acl)),
   }
@@ -169,33 +177,37 @@ export function attributesFrom(s: S3Session, response: HttpResponse): ItemAttrib
   const range = /\/(\d+)$/.exec(response.header('content-range') ?? '')
   const size = Number(range?.[1] ?? response.header('content-length') ?? NaN)
   const metadata = metadataFrom(response)
-  const modified = (s.options.getBoolean('s3.timestamp.enable', true) ? modifiedFrom(metadata) : undefined) ?? Date.parse(response.header('last-modified') ?? '')
+  const dates = s.options.getBoolean('s3.timestamp.enable', true)
+  const modified = (dates ? dateFrom(metadata, MTIME) : undefined) ?? Date.parse(response.header('last-modified') ?? '')
+  const created = dates ? dateFrom(metadata, BTIME) : undefined
   const etag = unquote(response.header('etag'))
   const checksum = (etagIsMd5(response) ? md5FromEtag(etag) : undefined) ?? checksumFrom(a => response.header('x-amz-checksum-' + a), response.header('x-amz-checksum-type'))
   const encryption = encryptionFrom(response)
   const custom: Record<string, string> = {}
-  for (const [name, header] of [['s3.restore', 'x-amz-restore'], ['s3.lock.mode', 'x-amz-object-lock-mode'], ['s3.lock.until', 'x-amz-object-lock-retain-until-date'], ['s3.lock.hold', 'x-amz-object-lock-legal-hold'], ['s3.replication', 'x-amz-replication-status']] as const) {
+  for (const [name, header] of [['s3.restore', 'x-amz-restore'], ['s3.archive', 'x-amz-archive-status'], ['s3.lock.mode', 'x-amz-object-lock-mode'], ['s3.lock.until', 'x-amz-object-lock-retain-until-date'], ['s3.lock.hold', 'x-amz-object-lock-legal-hold'], ['s3.replication', 'x-amz-replication-status']] as const) {
     const value = response.header(header)
     if (value) custom[name] = value
   }
   return {
-    ...(Number.isFinite(size) && { size }), ...(Number.isFinite(modified) && { modified }), ...(etag && { etag }), ...(checksum && { checksum }),
+    ...(Number.isFinite(size) && { size }), ...(Number.isFinite(modified) && { modified }), ...(created !== undefined && { created }), ...(etag && { etag }), ...(checksum && { checksum }),
     storageClass: response.header('x-amz-storage-class') ?? 'STANDARD', ...(encryption && { encryption }), metadata,
     ...(metadata['Content-Type'] && { contentType: metadata['Content-Type'] }), ...(Object.keys(custom).length > 0 && { custom }),
   }
 }
 
-/** Item for a `Contents`, `Version` or `DeleteMarker` element. A key that ends with a slash is a folder. */
-export function itemFrom(node: XmlNode, bucket: string, key: string, etagsAreMd5: boolean): RemoteItem {
+/**
+ * Item for a `Contents`, `Version` or `DeleteMarker` element. A key that ends with a slash is a folder. The ETag is not taken
+ * for a checksum: it has the form of an MD5 also for files encrypted with KMS, and listings do not tell which these are.
+ */
+export function itemFrom(node: XmlNode, bucket: string, key: string): RemoteItem {
   const folder = key.endsWith('/')
   const text = (name: string) => textOf(node, name) || undefined
   const size = Number(text('Size') ?? NaN)
   const modified = Date.parse(text('LastModified') ?? '')
   const etag = unquote(text('ETag'))
-  const checksum = etagsAreMd5 ? md5FromEtag(etag) : undefined
   const owner = textOf(node, 'Owner', 'DisplayName') || textOf(node, 'Owner', 'ID')
   return makeItem(`/${bucket}/${folder ? key.slice(0, -1) : key}`, folder ? 'directory' : 'file', {
-    ...(Number.isFinite(size) && !folder && { size }), ...(Number.isFinite(modified) && { modified }), ...(etag && !folder && { etag }), ...(checksum && !folder && { checksum }),
+    ...(Number.isFinite(size) && !folder && { size }), ...(Number.isFinite(modified) && { modified }), ...(etag && !folder && { etag }),
     ...(text('StorageClass') && { storageClass: text('StorageClass')! }), ...(owner && { owner }),
   })
 }

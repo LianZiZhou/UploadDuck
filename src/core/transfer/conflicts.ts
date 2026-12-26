@@ -5,11 +5,13 @@ import { basename, dirname, joinPath, refOf } from '../util/paths.ts'
 import { hashFile } from './checksum.ts'
 import type { Side } from './compare.ts'
 import { decide } from './compare.ts'
+import { isMissing } from './errors.ts'
 import { lstatLocal, renameLocal, statLocal } from './files.ts'
 import { relate } from './identity.ts'
 import type { Facts, Unit } from './model.ts'
 import { numbered, renamed } from './names.ts'
 import type { Run } from './run.ts'
+import { attempt } from './run.ts'
 import { LocalNames, findRemote } from './walk.ts'
 
 export const targetPath = (unit: Unit): string => unit.way === 'down' ? unit.local! : (unit.target ?? unit.remote).path
@@ -99,13 +101,16 @@ async function freeName(run: Run, unit: Unit): Promise<string> {
 async function moveAside(run: Run, unit: Unit, to: string): Promise<boolean> {
   if (unit.way === 'down') { await renameLocal(unit.local!, to); return true }
   const from = refOf(unit.target ?? unit.remote), target: PathRef = { path: to, type: from.type }
-  const moved = await run.target.use(run.signal, async ({ features: { move, copy, delete: remove } }) => {
+  const moved = await attempt(run, n => run.target.use(run.signal, async ({ features: { stat, move, copy, delete: remove } }) => {
     const o = { signal: run.signal }
+    const missing = (file: PathRef) => stat(file, o).then(() => false, e => { if (isMissing(e)) return true; throw e })
+    // The answer to an earlier attempt may have been lost.
+    if (n && await missing(from) && !await missing(target)) return true
     if (move?.supported(from, target) && (!unit.folder || move.recursive)) await move.run(from, target, o)
     else if (!unit.folder && copy?.supported(from, target) && remove) { await copy.run(from, target, o); await remove.run([from], o) }
     else return false
     return true
-  })
+  }))
   // The identifier now belongs to the renamed file.
   if (moved) redirect(unit, from.path)
   return moved

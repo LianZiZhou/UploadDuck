@@ -5,17 +5,19 @@ import { pipeline } from 'node:stream/promises'
 import type { ArchiveFormat, PathRef, RemoteItem } from '../core/contracts/index.ts'
 import { BackendError } from '../core/errors.ts'
 import { mapLimit } from '../core/util/async.ts'
-import { basename, dirname, isDescendant, isFolder, isRoot, joinPath, refOf } from '../core/util/paths.ts'
+import { basename, dirname, isFolder, isRoot, joinPath, refOf } from '../core/util/paths.ts'
 import { emptyStream } from '../core/util/streams.ts'
 import { renamed, sanitizeLocalName } from '../core/transfer/names.ts'
 import { isCustomVersion } from '../core/versioning/index.ts'
 import type { EngineMethods } from '../shared/api.ts'
 import type { Browser, Browsers } from './browsers.ts'
-import { confirm, confirmDecryption, quoted } from './context.ts'
+import { sameServer } from './context.ts'
 import type { EngineContext } from './context.ts'
-import { copyTree, deleteTree, findItem, isServerSide, measure, moveTree, statItem, walk } from './tree.ts'
+import { checkCrossings, outermost, relocate } from './relocate.ts'
+import { create, deleteTree, findItem, measure, statItem, walk } from './tree.ts'
 import type { Remote } from './tree.ts'
 import { urlsOf } from './urls.ts'
+import type { Crossing } from './vaults.ts'
 
 type FileMethods = Pick<EngineMethods, Extract<keyof EngineMethods, `files.${string}`>>
 
@@ -35,64 +37,36 @@ export function fileMethods(context: EngineContext, browsers: Browsers, previews
 
   /**
    * Listings with versions give the current file a version id as well. Deleting it by that id would destroy it for good
-   * instead of hiding it behind a delete marker, therefore the id is dropped unless it belongs to an old version.
+   * instead of hiding it behind a delete marker, therefore the id is dropped when it belongs to the current file.
    */
-  function deletable(browser: Browser, ref: PathRef): PathRef {
+  async function deletable(browser: Browser, remote: Remote, ref: PathRef): Promise<PathRef> {
     if (ref.versionId === undefined) return refOf(ref)
-    const listed = browser.connection.cache.get(dirname(ref.path), true) ?? browser.connection.cache.get(dirname(ref.path))
-    const item = listed?.find(i => i.path === ref.path && i.versionId === ref.versionId)
-    if (!item || item.attributes.previousVersion || item.attributes.deleteMarker) return refOf(ref)
-    const { versionId: _, ...current } = refOf(ref)
-    return current
+    const { versionId, ...current } = refOf(ref)
+    const { cache } = browser.connection
+    const listed = (cache.get(dirname(ref.path), true) ?? cache.get(dirname(ref.path)))?.find(i => i.path === ref.path && i.versionId === versionId)
+    const isCurrent = listed ? !listed.attributes.previousVersion && !listed.attributes.deleteMarker : (await findItem(remote, current))?.versionId === versionId
+    return isCurrent ? current : refOf(ref)
   }
 
-  /** Asks once for all targets that exist. Resolves with their paths, or rejects when the user declines. */
-  async function existing(browser: Browser, remote: Remote, pairs: { source: PathRef; target: PathRef }[]): Promise<Set<string>> {
-    const found = (await mapLimit(pairs, remote.parallel, async ({ source, target }) => {
-      // A change of case addresses the very same file on such servers.
-      if (!browser.connection.descriptor.caseSensitive && source.path.toLowerCase() === target.path.toLowerCase()) return undefined
-      return findItem(remote, target)
-    })).filter(i => i !== undefined)
-    if (found.length) {
-      const message = found.length === 1 ? `${found[0]!.name} already exists in this folder. Do you want to replace it?` : `These items already exist in this folder: ${quoted(found)}. Do you want to replace them?`
-      if (!await confirm(browser.prompts, 'Overwrite', message, 'Replace', remote.signal)) throw new BackendError('canceled')
-    }
-    return new Set(found.map(i => i.path))
-  }
-
-  async function relocate(browser: Browser, how: 'move' | 'copy', pairs: { source: PathRef; target: PathRef }[]): Promise<RemoteItem[]> {
+  async function transfer(browser: Browser, how: 'move' | 'copy', pairs: Crossing[]): Promise<RemoteItem[]> {
+    const { vaults, descriptor: { caseSensitive }, host } = browser.connection
     const work = pairs.filter(p => p.source.path !== p.target.path)
-    for (const { source, target } of work) {
-      if (isDescendant(target.path, source.path)) throw new BackendError('invalid-argument', `${basename(source.path)} cannot be placed into itself`, { path: source.path })
-    }
     if (!work.length) return []
-    return browser.task(`${how === 'move' ? 'Moving' : 'Copying'} ${label(work.map(p => p.source))}`, async remote => {
-      const { vaults } = browser.connection
-      const exposed: string[] = []
-      for (const { source, target } of work) {
-        if (vaults.openWithin(source.path) && !vaults.service.find(target.path) && !await isServerSide(remote, how, source, target)) exposed.push(source.path)
-      }
-      await confirmDecryption(browser.prompts, exposed, remote.signal)
-      const overwrite = await existing(browser, remote, work)
-      const sources = work.map(p => p.source)
+    checkCrossings(work, caseSensitive)
+    const sources = work.map(p => p.source)
+    return browser.task(`${how === 'move' ? 'Moving' : 'Copying'} ${label(sources)}`, async remote => {
       const done: string[] = []
-      const release = vaults.hold(sources.filter(i => !exposed.includes(i.path)).map(i => i.path))
       try {
-        const items: RemoteItem[] = []
-        for (const { source, target } of work) {
-          await (how === 'move' ? moveTree : copyTree)(remote, await statItem(remote, source), target, overwrite.has(target.path))
-          if (how === 'move') browser.connection.vaults.forget(source.path)
-          items.push(await statItem(remote, target))
+        return await relocate({ remote, vaults, prompts: browser.prompts, caseSensitive }, how, work, (source, target) => {
           done.push(target.path)
-        }
-        return items
+          if (how === 'move') context.editor.moved(h => sameServer(h, host), source, target)
+        })
       } finally {
-        release()
         changed(browser, { folders: [...(how === 'move' ? parents(sources) : []), ...work.map(p => dirname(p.target.path))], trees: [...sources, ...work.map(p => p.target)].map(p => p.path), select: done })
       }
     })
   }
-  const into = (items: PathRef[], directory: PathRef) => items.map(source => {
+  const into = (items: PathRef[], directory: PathRef): Crossing[] => outermost(items).map(source => {
     const { versionId: _, ...current } = refOf(source)
     return { source: current, target: child(directory, basename(source.path), source.type === 'volume' ? 'directory' : source.type) }
   })
@@ -120,7 +94,7 @@ export function fileMethods(context: EngineContext, browsers: Browsers, previews
       const browser = browsers.get(id)
       const target = child(parent, name, browser.connection.descriptor.volumesAtRoot && isRoot(parent) ? 'volume' : 'directory')
       return browser.task(`Creating folder ${name}`, async remote => {
-        const item = await remote.use(async s => {
+        const item = await create(remote, target, async s => {
           if (!s.features.mkdir) throw new BackendError('unsupported', 'Folders cannot be created on this server')
           return s.features.mkdir(target, { signal: remote.signal, ...(options.region && { region: options.region }) })
         })
@@ -147,13 +121,14 @@ export function fileMethods(context: EngineContext, browsers: Browsers, previews
       const target = child(parent, name, 'file')
       return browser.task(`Creating file ${name}`, async remote => {
         if (await findItem(remote, target)) throw new BackendError('conflict', `${name} already exists`, { path: target.path })
-        await remote.use(async s => {
-          if (s.features.touch) return void await s.features.touch(target, { signal: remote.signal })
+        const item = await create(remote, target, async s => {
+          if (s.features.touch) return s.features.touch(target, { signal: remote.signal })
           if (!s.features.write) throw new BackendError('unsupported', 'Files cannot be created on this server')
           await s.features.write(target, emptyStream(), { size: 0, exists: false, signal: remote.signal })
+          return s.features.stat(target, { signal: remote.signal })
         })
         changed(browser, { folders: [parent.path], select: [target.path] })
-        return statItem(remote, target)
+        return item
       })
     },
 
@@ -162,7 +137,7 @@ export function fileMethods(context: EngineContext, browsers: Browsers, previews
       const folder: PathRef = { path: dirname(target.path), type: 'directory' }
       const link = child(folder, name, 'symlink')
       return browser.task(`Creating link ${name}`, async remote => {
-        const item = await remote.use(async s => {
+        const item = await create(remote, link, async s => {
           if (!s.features.symlink) throw new BackendError('unsupported', 'Links cannot be created on this server')
           // Relative, so that the link survives when the folder is moved.
           return s.features.symlink(link, basename(target.path), { signal: remote.signal })
@@ -174,30 +149,30 @@ export function fileMethods(context: EngineContext, browsers: Browsers, previews
 
     async 'files.rename'(id, item, name) {
       const target = child({ path: dirname(item.path), type: 'directory' }, name, item.type)
-      const [renamed] = await relocate(browsers.get(id), 'move', [{ source: refOf(item), target }])
+      const [renamed] = await transfer(browsers.get(id), 'move', [{ source: refOf(item), target }])
       return renamed ?? browsers.get(id).task(`Reading ${name}`, remote => statItem(remote, item))
     },
-    async 'files.move'(id, items, directory) { return relocate(browsers.get(id), 'move', into(items, directory)) },
+    async 'files.move'(id, items, directory) { return transfer(browsers.get(id), 'move', into(items, directory)) },
     async 'files.copy'(id, items, directory) {
       const browser = browsers.get(id)
       const format = browser.connection.options.getString('browser.duplicate.format', '{0} ({1}){2}')
       // Pasted into the same folder: the copy gets a name of its own.
-      return relocate(browser, 'copy', into(items, directory).map(({ source, target }) =>
+      return transfer(browser, 'copy', into(items, directory).map(({ source, target }) =>
         source.path === target.path ? { source, target: child(directory, renamed(basename(source.path), format, Date.now()), target.type) } : { source, target }))
     },
     async 'files.duplicate'(id, item, name) {
       const target = child({ path: dirname(item.path), type: 'directory' }, name, item.type)
       if (target.path === item.path) throw new BackendError('invalid-argument', 'The copy needs another name', { path: item.path })
-      return (await relocate(browsers.get(id), 'copy', [{ source: refOf(item), target }]))[0]!
+      return (await transfer(browsers.get(id), 'copy', [{ source: refOf(item), target }]))[0]!
     },
 
     async 'files.delete'(id, items, options = {}) {
       const browser = browsers.get(id)
       const trash = options.trash ?? browser.connection.options.getBoolean('browser.delete.trash', true)
-      // Items inside of other selected folders are gone with them.
-      const refs = items.filter(i => !items.some(o => isFolder(o) && isDescendant(i.path, o.path))).map(i => deletable(browser, i))
-      if (!refs.length) return
-      await browser.task(`Deleting ${label(refs)}`, async remote => {
+      const wanted = outermost(items)
+      if (!wanted.length) return
+      await browser.task(`Deleting ${label(wanted)}`, async remote => {
+        const refs = await mapLimit(wanted, remote.parallel, i => deletable(browser, remote, i))
         try {
           await deleteTree(remote, refs, trash)
           for (const ref of refs) if (isFolder(ref)) browser.connection.vaults.forget(ref.path)

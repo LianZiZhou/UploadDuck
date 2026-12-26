@@ -1,3 +1,4 @@
+import { basename, dirname } from 'node:path'
 import type { AppPaths, PlatformServices } from '../core/contracts/index.ts'
 import { createBookmarks, createHistory } from '../core/bookmarks/index.ts'
 import { createCredentialStore } from '../core/credentials/index.ts'
@@ -14,7 +15,9 @@ export async function createServices(paths: AppPaths, platform: PlatformServices
   const preferences = createPreferences(paths)
   const log = createFileLogger({ directory: paths.logs, level: parseLogLevel(preferences.get('logging.level')) })
   preferences.onChange(key => { if (key === 'logging.level') log.level = parseLogLevel(preferences.get(key)) })
-  const bookmarks = createBookmarks(paths, { log })
+  const bookmarks = createBookmarks(paths, {
+    log, onDamaged: path => platform.notify('Damaged bookmark', `${basename(path)} cannot be read. The file is kept in ${dirname(path)}`),
+  })
   const history = createHistory(paths, { log })
   const profiles = createProfileRegistry({ paths, preferences, bookmarks, log })
   // The registry looks at the bookmarks to find the profiles in use.

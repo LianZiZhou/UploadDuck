@@ -19,6 +19,9 @@ export class WireReader {
   rest(): Buffer { return this.bytes(this.remaining) }
 }
 
+/** Text from a server without control characters, which could imitate other output of a terminal or log. */
+export const printable = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+
 export const uint8 = (value: number): Buffer => Buffer.of(value)
 export function uint32(value: number): Buffer {
   const b = Buffer.allocUnsafe(4)

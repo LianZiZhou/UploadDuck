@@ -60,7 +60,10 @@ jobs:
           node-version: 24
           # No cache: a release must not depend on what other runs have stored.
       - name: Install packages
-        run: npm ci
+        run: |
+          npm ci
+          # Otherwise the first test that needs Electron downloads it, and several at the same time get in each other's way.
+          npx --no install-electron
       - name: Install the native library of the other architecture
         run: |
           version=$(node -p "require('@napi-rs/keyring/package.json').version")

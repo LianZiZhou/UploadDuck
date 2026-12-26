@@ -4,7 +4,7 @@ import { BackendError, toBackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, isFolder, joinPath, makeItem, refOf, ROOT, volumeOf } from '../../core/util/paths.ts'
-import { emptyStream } from '../../core/util/streams.ts'
+import { abortable, emptyStream } from '../../core/util/streams.ts'
 import { parseDate, withPath } from '../storegate/shared.ts'
 import { DeepBoxApi } from './api.ts'
 import { fileForm } from './form.ts'
@@ -109,14 +109,16 @@ export class DeepBoxSession extends BaseSession {
       requireNode(path)
       if (areaOf(path) === 'Trash') throw new BackendError('unsupported', 'Files cannot be uploaded into the trash')
       if (size !== undefined && size > MAX_FILE_SIZE) throw new BackendError('invalid-argument', 'DeepBox does not accept files that are larger than 2 GB')
+      // First, because this notices when the folder is another one now.
+      const folder = await this.#tree.folder(parentOf(path), signal)
       const existing = await this.#occupant(file, signal, options.exists)
       if (existing?.type === 'folder') throw new BackendError('conflict', 'There is a folder with this name')
       demand(existing?.policy, 'canRevision', 'You are not allowed to replace the content of this file')
-      const form = (field: string) => fileForm(field, basename(path), source, { ...(size !== undefined && { size }), ...(contentType !== undefined && { contentType }) })
+      const form = (field: string) => fileForm(field, basename(path), abortable(source, signal), { ...(size !== undefined && { size }), ...(contentType !== undefined && { contentType }) })
       const request = { ...(signal && { signal }) }
       const stored = existing
         ? await this.#api.json<Node>({ ...request, ...form('file'), method: 'PUT', resource: `nodes/${existing.nodeId}/revisions` })
-        : (await this.#api.json<Node[]>({ ...request, ...form('files'), method: 'POST', resource: addressOf(await this.#tree.folder(parentOf(path), signal)) }))[0]
+        : (await this.#api.json<Node[]>({ ...request, ...form('files'), method: 'POST', resource: addressOf(folder) }))[0]
       if (!stored) throw new BackendError('interoperability', 'DeepBox did not report the uploaded file')
       if (size !== undefined && stored.size !== undefined && stored.size !== size) throw new BackendError('interoperability', `DeepBox stored ${stored.size} of ${size} bytes`)
       // Upload forms cannot represent every name.
@@ -166,10 +168,13 @@ export class DeepBoxSession extends BaseSession {
     if (!existing || existing.nodeId === source.nodeId) return change()
     if (!overwrite) throw new BackendError('conflict', undefined, { path: target })
     demand(existing.policy, 'canDelete', 'You are not allowed to replace the existing item')
-    await this.#api.send({ method: 'DELETE', resource: `nodes/${existing.nodeId}`, query: { purge: false }, ...(signal && { signal }) })
-    this.#tree.forget(target)
-    try { return await change() } catch (e) {
-      await this.#api.send({ method: 'POST', resource: `nodes/${existing.nodeId}/revert` }).catch((r: unknown) => this.context.log.warn('Cannot restore the replaced item', { error: r }))
+    try {
+      await this.#api.send({ method: 'DELETE', resource: `nodes/${existing.nodeId}`, query: { purge: false }, ...(signal && { signal }) })
+      this.#tree.forget(target)
+      return await change()
+    } catch (e) {
+      // Also when the answer to the deletion got lost. Independent of `signal`, which may be the reason for getting here.
+      await this.#api.send({ method: 'POST', resource: `nodes/${existing.nodeId}/revert`, signal: AbortSignal.timeout(10_000) }).catch((r: unknown) => this.context.log.warn('Cannot restore the replaced item', { error: r }))
       throw e
     }
   }

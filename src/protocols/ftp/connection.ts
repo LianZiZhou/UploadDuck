@@ -1,6 +1,7 @@
-import type { Socket } from 'node:net'
+import { Socket } from 'node:net'
 import type { Duplex } from 'node:stream'
-import type { Host, PathRef, ProtocolDescriptor, SessionContext, TlsOptions } from '../../core/contracts/index.ts'
+import { TLSSocket } from 'node:tls'
+import type { Credentials, Host, PathRef, ProtocolDescriptor, SessionContext, TlsOptions } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { Mutex, throwIfAborted } from '../../core/util/async.ts'
 import { isFolder } from '../../core/util/paths.ts'
@@ -32,11 +33,17 @@ export interface Transfer {
   finish(): Promise<void>
   /** Drops the data connection and returns the best explanation for the failure. */
   fail(cause: unknown): Promise<BackendError>
+  /** Breaks the data connection. After an orderly end the server would take a truncated upload for a complete file. */
+  drop(): void
   /** The final reply as soon as it arrives. */
   final(): Promise<Reply>
 }
 
-export interface TransferOptions extends ReplyErrorOptions { offset?: number }
+export interface TransferOptions extends ReplyErrorOptions {
+  offset?: number
+  /** Do not resume the TLS session of the control connection. */
+  newSession?: boolean
+}
 
 /** Protocol engine of one session: control connection, data connections and the lock that serialises operations. */
 export class FtpConnection {
@@ -53,8 +60,9 @@ export class FtpConnection {
   system = ''
   dialect: Dialect = 'unix'
   home = '/'
-  /** Client certificate. */
+  /** Client certificate, loaded and as it is stored with the login. */
   tls: TlsOptions = {}
+  certificate: Pick<Credentials, 'clientCertificate' | 'clientCertificatePassphrase'> | undefined
   /** The control connection uses TLS. */
   encrypted = false
   /** Data connections use TLS. */
@@ -238,21 +246,28 @@ export class FtpConnection {
       setup.close()
       throw e
     }
-    const fail = async (cause: unknown, socket?: Duplex): Promise<BackendError> => {
-      this.#interrupt = undefined
-      // An orderly end would make a truncated upload look complete.
-      if (socket && !this.protectData) (socket as Partial<Socket>).resetAndDestroy?.()
+    let raw: Duplex | undefined
+    let socket: Duplex | undefined
+    const drop = () => {
+      // Many servers do not mind when only the end of the TLS stream is missing.
+      if (raw instanceof Socket && !(raw instanceof TLSSocket) && !raw.destroyed) raw.resetAndDestroy()
       socket?.destroy()
       setup.close()
+    }
+    const fail = async (cause: unknown): Promise<BackendError> => {
+      this.#interrupt = undefined
+      // The end of the control connection also closes the data connection.
+      const lost = this.control.error
+      drop()
       const reply = nextFinal()
       this.control.deadline(ABORT_GRACE)
       const { code, error } = await reply.then(r => ({ code: r.code, error: r.code >= 400 ? replyError(r, o) : undefined }), () => ({ code: 0, error: undefined }))
+      if (lost) return lost
       if (this.control.error?.code === 'canceled') return this.control.error
       if (cause instanceof BackendError && cause.code !== 'connection-lost' && cause.code !== 'ssl-failure') return cause
       if (code === 425) return new DataConnectionError(error!, 'connection-refused')
       return error ?? toBackendError(cause, { fallback: 'connection-lost' })
     }
-    let raw: Duplex | undefined
     try {
       // The server may give up instead of connecting to us.
       raw = await (mode !== 'active' ? setup.accept() : Promise.race([setup.accept(), nextFinal().then(r => {
@@ -262,33 +277,33 @@ export class FtpConnection {
     } catch (e) {
       throw await fail(e)
     }
-    let socket = raw
+    let connected = raw
     if (this.protectData) {
-      const session = this.#reuseSession ? this.control.tlsSession : undefined
+      const session = this.#reuseSession && !o.newSession ? this.control.tlsSession : undefined
       try {
-        socket = await this.context.connector.upgrade(raw, this.host.hostname, { ...this.tls, ...(session && { session }) })
-        socket.on('error', () => { /* seen by the reader or writer of the stream */ })
+        connected = await this.context.connector.upgrade(raw, this.host.hostname, { ...this.tls, ...(session && { session }) })
+        connected.on('error', () => { /* seen by the reader or writer of the stream */ })
       } catch (e) {
-        const error = await fail(e, raw)
+        const error = await fail(e)
         throwIfAborted(this.#signal)
         if (!session || !this.control.alive || error.code === 'certificate-rejected') throw error
         this.context.log.debug('TLS session was not accepted for the data connection', { error: error.message })
-        this.#reuseSession = false
-        return this.#start(mode, command, argument, o)
+        // Other failures say nothing about the session, and some servers insist on it.
+        if (error.code === 'ssl-failure') this.#reuseSession = false
+        return this.#start(mode, command, argument, { ...o, newSession: true })
       }
     }
-    this.#interrupt = () => { socket.destroy(); setup.close() }
+    socket = connected
+    this.#interrupt = drop
     return {
-      socket,
-      final: nextFinal,
-      fail: cause => fail(cause, socket),
+      socket: connected, final: nextFinal, fail, drop,
       finish: async () => {
         const pending = nextFinal()
         this.control.deadline(COMPLETION_TIMEOUT)
         const reply = await pending
         this.#interrupt = undefined
         setup.close()
-        socket.destroy()
+        connected.destroy()
         if (!isPositive(reply)) throw replyError(reply, o)
       },
     }

@@ -4,6 +4,7 @@ import type { ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { main } from '../../src/cli/main.ts'
 
 export const python = [resolve('.venv-test/Scripts/python.exe'), resolve('.venv-test/bin/python')].find(p => existsSync(p))
 if (!python) console.warn('Skipping tests of uduck against real servers: .venv-test is missing')
@@ -21,7 +22,7 @@ export async function bundle(): Promise<string> {
 }
 
 export interface Result { code: number | null; stdout: string; stderr: string }
-export interface RunOptions { env?: Record<string, string>; input?: string; cwd?: string }
+export interface RunOptions { env?: Record<string, string>; input?: string; /** The end of the input never comes. */ keepOpen?: boolean; cwd?: string }
 
 /** A user of the computer with folders of its own: the real profile, keys and passwords are out of reach. */
 export interface Home {
@@ -57,7 +58,7 @@ export function createHome(cli: string): Home {
     child.stdout.setEncoding('utf8').on('data', d => { output.stdout += d })
     child.stderr.setEncoding('utf8').on('data', d => { output.stderr += d })
     child.stdin.on('error', () => undefined)
-    child.stdin.end(o.input ?? '')
+    if (o.keepOpen) child.stdin.write(o.input ?? ''); else child.stdin.end(o.input ?? '')
     return { child, result: new Promise((done, fail) => { child.on('error', fail); child.on('close', code => done({ code, ...output })) }) }
   }
   return {
@@ -76,8 +77,15 @@ export function createHome(cli: string): Home {
 export interface Dialogue { output: string; code: number; /** Pattern that never appeared. */ missing: string | null }
 /** Runs uduck in a terminal. Every step waits for a pattern in the output and then types the text. The console of Windows omits spaces at the end. */
 export async function converse(home: Home, args: string[], steps: [pattern: string, input: string][], options: RunOptions & { timeout?: number } = {}): Promise<Dialogue> {
-  const { TERM: _, ...env } = { ...home.env, ...options.env }
-  const config = { command: [process.execPath, home.cli, ...args], cwd: options.cwd ?? home.file('.'), steps, timeout: options.timeout ?? 15 }
+  const env = { ...home.env, ...options.env }
+  let command = [process.execPath, home.cli, ...args]
+  if (process.versions.electron && process.platform === 'win32') {
+    // A program for windows joins the console of the program that starts it, like in build/cli/uduck.cmd.
+    const script = join(home.path, 'uduck.cmd')
+    writeFileSync(script, `@"${process.execPath}" "${home.cli}" %*\r\n`)
+    command = [process.env.ComSpec!, '/d', '/c', script, ...args]
+  }
+  const config = { command, cwd: options.cwd ?? home.file('.'), steps, timeout: options.timeout ?? 15 }
   const child = spawn(python!, [resolve('test/cli/terminal.py'), JSON.stringify(config)], { env: { ...env, TERM: 'xterm-256color', PYTHONUTF8: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   let output = '', errors = ''
   child.stdout.setEncoding('utf8').on('data', d => { output += d })
@@ -85,6 +93,25 @@ export async function converse(home: Home, args: string[], steps: [pattern: stri
   await new Promise(done => child.on('close', done))
   if (!output) throw new Error(`The pseudo terminal failed: ${errors}`)
   return JSON.parse(output) as Dialogue
+}
+
+/** Runs uduck in this process with a user who gives `answers`. Its saved passwords are kept in `secrets`, because no test may reach the credential store of the computer. */
+export async function runInside(home: Home, args: string[], o: { secrets?: Map<string, string>; answers?: string[]; env?: Record<string, string> } = {}): Promise<{ code: number; output: string[]; messages: string[]; questions: string[] }> {
+  const { secrets = new Map<string, string>(), answers = [] } = o
+  const { UPLOADDUCK_CONNECTION_LOGIN_KEYCHAIN: _, ...env } = home.env
+  const output: string[] = [], messages: string[] = [], questions: string[] = [], left = [...answers]
+  const code = await main(args, {
+    env: { ...env, 'ssh.config.file': join(home.path, '.ssh', 'config'), 'ssh.knownhosts': join(home.path, '.ssh', 'known_hosts'), ...o.env }, signal: new AbortController().signal,
+    secrets: {
+      get: async (service, account) => secrets.get(`${service}|${account}`), set: async (service, account, secret) => { secrets.set(`${service}|${account}`, secret) },
+      delete: async (service, account) => { secrets.delete(`${service}|${account}`) },
+    },
+    terminal: {
+      interactive: answers.length > 0, live: false, name: t => t, status: () => {}, flush: async () => {}, print: async line => { output.push(line) }, message: text => { messages.push(text) },
+      ask: async question => { questions.push(question); return left.shift() },
+    },
+  })
+  return { code, output, messages, questions }
 }
 
 export interface PythonServer { port: number; root: string; lines: string[]; stop(): Promise<void> }

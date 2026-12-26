@@ -9,9 +9,13 @@ export const RESOURCES = ['demoResc', 'otherResc', 'replResc']
 export interface User { id: number; name: string; zone: string; type: 'rodsuser' | 'rodsadmin' | 'rodsgroup'; password?: string; pam?: string; members?: number[] }
 export interface Avu { id: number; attribute: string; value: string; units: string }
 interface Entity { id: number; owner: User; created: number; modified: number; acl: Map<number, number>; avus: Avu[] }
-export interface Collection extends Entity { path: string; inherit: boolean }
-/** Status: 0 stale, 1 good, 2 intermediate, 3 read-locked, 4 write-locked. */
-export interface Replica { number: number; resource: string; status: number; checksum: string; modified: number; created: number; content: Buffer; size: number; token?: string }
+/** `type` and `target` belong to links (`linkPoint`) and mount points (`mountPoint`). */
+export interface Collection extends Entity { path: string; inherit: boolean; type?: string; target?: string }
+/**
+ * Status: 0 stale, 1 good, 2 intermediate, 3 read-locked, 4 write-locked. `before` is the status to restore. `size` is what
+ * the catalog says, `stored` what is in the vault; `content` may be larger than both.
+ */
+export interface Replica { number: number; resource: string; status: number; before?: number; checksum: string; modified: number; created: number; content: Buffer; size: number; stored: number; token?: string }
 export interface DataObject extends Entity { collection: string; name: string; replicas: Replica[] }
 
 export const now = (): number => Math.floor(Date.now() / 1000)

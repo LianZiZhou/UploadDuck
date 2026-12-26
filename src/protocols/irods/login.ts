@@ -14,12 +14,31 @@ import { textOf } from './packing.ts'
  */
 const tokens = new Map<string, string>()
 
+/** Users who agreed to go on without encryption, by server. One answer serves all connections of a transfer. */
+const consents = new Map<string, Promise<boolean>>()
+
 export interface Entrance { context: SessionContext; host: string; port: number; config: Config }
 
 export interface Admission {
   connection: IrodsConnection
   /** Opens another connection for the same user without asking. */
   another(signal?: AbortSignal): Promise<IrodsConnection>
+}
+
+/** The native scheme does not send the password, but what it sends allows others to try passwords, and files are readable. */
+async function requireConsent({ context, host, port }: Entrance): Promise<void> {
+  if (!context.options.getBoolean('connection.unsecure.warning', true)) return
+  const key = `${host}:${port}`
+  let consent = consents.get(key)
+  if (!consent) {
+    consents.set(key, consent = context.login.confirm('Unsecured iRODS connection',
+      `The connection to ${host} is not encrypted. Others on the network can read the transferred files and try to guess your password.`,
+      { ok: 'Continue', cancel: 'Disconnect', suppressKey: `connection.unsecure.${host}` }))
+  }
+  const agreed = await consent.catch(e => { consents.delete(key); throw e })
+  if (agreed) return
+  consents.delete(key)
+  throw new BackendError('login-canceled')
 }
 
 /** Opens a connection and authenticates. */
@@ -33,6 +52,8 @@ export async function enter(entrance: Entrance, login: Login): Promise<Admission
   const native = async (password: string, signal = login.signal): Promise<IrodsConnection> => {
     const connection = await open(signal)
     try {
+      // The anonymous user has no password that could be found out.
+      if (!connection.secure && password) await requireConsent(entrance)
       await loginNative(connection, { ...login, signal }, password)
       return connection
     } catch (e) {

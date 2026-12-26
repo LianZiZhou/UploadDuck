@@ -48,6 +48,7 @@ export function sealAll(cipher: ContentCipher, type: NodeType, clear: Buffer, mi
   const out = [header]
   const chunks = Math.max(minChunks, Math.ceil(clear.length / cipher.chunkSize) + (cipher.terminated && clear.length && clear.length % cipher.chunkSize === 0 ? 1 : 0))
   for (let i = 0; i < chunks; i++) out.push(cipher.sealChunk(file, i, clear.subarray(i * cipher.chunkSize, (i + 1) * cipher.chunkSize)))
+  file.key.fill(0)
   return Buffer.concat(out)
 }
 /** Decrypts a small file. */
@@ -57,6 +58,7 @@ export function openAll(cipher: ContentCipher, type: NodeType, sealed: Buffer): 
   const out: Buffer[] = []
   const step = cipher.chunkSize + cipher.overhead
   for (let i = 0, at = cipher.headerSize; at < sealed.length; i++, at += step) out.push(cipher.openChunk(file, i, sealed.subarray(at, at + step)))
+  file.key.fill(0)
   return Buffer.concat(out)
 }
 

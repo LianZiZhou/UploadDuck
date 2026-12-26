@@ -150,7 +150,13 @@ test('platform services for the engine', async () => {
   await control(page, 'platform', 'openExternal', `https://login.example.net/authorize?redirect_uri=${encodeURIComponent('x-uploadduck-action:oauth')}`)
   await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.pdf').replaceAll('\\', '/')}`)
   await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.exe').replaceAll('\\', '/')}`)
+  // Only recorded: the trash belongs to the person at the computer.
+  await control(page, 'platform', 'trash', join(home, 'report.txt'))
+  const refused = async (path: string) => (await attempt(page, 'engine', 'browser.command', 'x', JSON.stringify(['platform', 'trash', path]), {})).error?.code
+  expect([await refused('report.txt'), await refused(join(home, 'nothing.txt'))]).toEqual(['invalid-argument', 'local-not-found'])
+  if (process.platform === 'win32') expect(await refused('\\Windows\\win.ini')).toBe('invalid-argument')
   const made = await calls(app)
+  expect(made.filter(c => c[0] === 'trashItem')).toEqual([['trashItem', join(home, 'report.txt')]])
   expect(made.find(c => c[0] === 'setAsDefaultProtocolClient')?.[1]).toBe('x-uploadduck-action')
   expect(made).toContainEqual(['openPath', join(home, 'a.pdf')])
   expect(made).toContainEqual(['showItemInFolder', join(home, 'a.exe')])

@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url'
 import type { Host, Logger } from '../core/contracts/index.ts'
 import type { EngineMethods, EngineEvents, RpcClient } from '../shared/api.ts'
 import type { OpenTarget } from './targets.ts'
-import type { WindowManager } from './windows.ts'
+import type { ShellWindow, WindowManager } from './windows.ts'
 
 export interface OpenerOptions {
   engine: RpcClient<EngineMethods, EngineEvents>
@@ -13,6 +13,12 @@ export interface OpenerOptions {
 
 /** Handles URLs and files handed over by the operating system. */
 export function createOpener({ engine, windows, log, onError }: OpenerOptions) {
+  /** Most recent browser window with a connection. */
+  async function connected(): Promise<ShellWindow | undefined> {
+    for (const w of windows.list('browser')) if (await engine.call('browser.state', w.id).catch(() => undefined)) return w
+    return undefined
+  }
+
   /** Uses a browser window without a connection, else a new one. */
   async function connect(host: Host): Promise<void> {
     for (const w of windows.list('browser')) {
@@ -41,8 +47,9 @@ export function createOpener({ engine, windows, log, onError }: OpenerOptions) {
     async open(targets: OpenTarget[]): Promise<void> {
       const uploads = targets.flatMap(x => x.kind === 'upload' ? [x.path] : [])
       if (uploads.length) {
-        const w = windows.list('browser')[0] ?? windows.open('browser')
+        const w = await connected() ?? windows.list('browser')[0] ?? windows.open('browser')
         w.send('command', { command: 'file.upload', args: uploads })
+        w.win.focus()
       }
       for (const target of targets) {
         if (target.kind === 'upload') continue

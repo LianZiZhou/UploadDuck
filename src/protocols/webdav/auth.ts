@@ -32,6 +32,8 @@ export class HttpAuth implements DavAuth {
   #digest: DigestState | undefined
   #encoding: BufferEncoding
   #verified = false
+  /** A password in the clear is accepted, or the connection is encrypted. */
+  #consent = false
   #ntlm: 'NTLM' | 'Negotiate' | undefined
 
   constructor(credentials: Credentials, options: HttpAuthOptions = {}) {
@@ -48,6 +50,10 @@ export class HttpAuth implements DavAuth {
 
   async authorize(request: OutgoingRequest): Promise<void> {
     const { username = '', password = '' } = this.#credentials
+    if (this.#scheme === 'basic' && !this.#consent) {
+      if (this.#options.confirmInsecure && !await this.#options.confirmInsecure()) throw new BackendError('login-canceled')
+      this.#consent = true
+    }
     if (this.#scheme === 'basic') request.headers.authorization = 'Basic ' + Buffer.from(`${username}:${password}`, this.#encoding).toString('base64')
     else if (this.#scheme === 'digest') request.headers.authorization = await this.#digest!.header(request, username, password, this.#encoding)
   }
@@ -59,7 +65,8 @@ export class HttpAuth implements DavAuth {
     if (digest) {
       // A nonce that was accepted before may expire without the server saying so.
       const repeat = this.#scheme !== 'digest' || this.#verified || digest.params.stale?.toLowerCase() === 'true'
-      this.#digest = new DigestState(digest)
+      // The count of a nonce must go on, or the server takes the next request for a replayed one.
+      if (this.#scheme !== 'digest' || digest.params.nonce !== this.#digest!.nonce) this.#digest = new DigestState(digest)
       this.#scheme = 'digest'
       return repeat
     }
@@ -70,7 +77,6 @@ export class HttpAuth implements DavAuth {
     // Some servers forget the challenge.
     if (!basic && offered.length) return false
     if (this.#scheme !== 'basic') {
-      if (this.#options.confirmInsecure && !await this.#options.confirmInsecure()) throw new BackendError('login-canceled')
       this.#scheme = 'basic'
       if (basic?.params.charset?.toUpperCase() === 'UTF-8') this.#encoding = 'utf8'
       return true

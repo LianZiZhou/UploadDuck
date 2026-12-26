@@ -3,7 +3,7 @@ import type { Credentials } from '../contracts/host.ts'
 import type { CredentialStore, PlatformServices } from '../contracts/services.ts'
 import { createSingleFlight } from '../auth/single-flight.ts'
 import type { SingleFlight } from '../auth/single-flight.ts'
-import { BackendError } from '../errors.ts'
+import { BackendError, isCanceled } from '../errors.ts'
 import { createConnector } from '../net/connector.ts'
 import type { ConnectorOptions, ProxySettings } from '../net/connector.ts'
 import { environmentProxy, isBypassed, isLoopback, parsePac, parseProxyUrl } from './rules.ts'
@@ -52,6 +52,8 @@ export function createProxyConnector(config: ProxyConnectorOptions): Connector {
       return [proxy]
     }
     const fromEnvironment = config.environment && environmentProxy(target, config.environment)
+    // Going on without it could bypass a proxy that is there to protect the user.
+    if (fromEnvironment === 'invalid') throw new BackendError('proxy-failure', 'The proxy address in the environment is not valid')
     if (fromEnvironment) return [fromEnvironment]
     const url = `${target.port === 80 ? 'http' : 'https'}://${target.host.includes(':') ? `[${target.host}]` : target.host}:${target.port}/`
     const system = await config.platform.resolveSystemProxy(url).catch((e: unknown) => { log.warn('Cannot read the system proxy settings', { error: e }); return 'DIRECT' })
@@ -60,38 +62,51 @@ export function createProxyConnector(config: ProxyConnectorOptions): Connector {
     return list.length ? [...list.filter(p => !down(p)), ...list.filter(down)] : ['direct']
   }
 
+  const open = (settings: ProxySettings, o: ConnectOptions) => leaveOnAbort(createConnector({ ...base, proxy: async () => settings }).connect(o), o.signal)
+
   async function connectThrough(proxy: ProxySettings, o: ConnectOptions): ReturnType<Connector['connect']> {
     const key = addressOf(proxy)
-    const known = state.logins.get(key)
-    let settings = proxy.password === undefined && known ? { ...proxy, ...known } : proxy
     for (;;) {
-      try {
-        const { kind, host, port, username, password } = settings
-        const socket = await leaveOnAbort(createConnector({ ...base, proxy: async () => ({ kind, host, port, ...(username !== undefined && { username }), ...(password !== undefined && { password }) }) }).connect(o), o.signal)
-        const login = state.logins.get(key)
-        if (login?.save) {
-          login.save = false
-          await credentials.setSecret(SECRET_SERVICE, key, JSON.stringify([login.username, login.password])).catch((e: unknown) => log.warn('Cannot save the proxy password', { error: e }))
-        }
-        return socket
-      } catch (e) {
-        if (!wantsLogin(e)) throw e
-        settings = { ...proxy, ...await login(settings, key, o.signal) }
-      }
+      const known = state.logins.get(key)
+      const used = known ? { ...proxy, username: known.username, password: known.password } : proxy
+      try { return await open(used, o) } catch (e) { if (!wantsLogin(e)) throw e }
+      const socket = await logIn(proxy, used, key, o)
+      if (socket) return socket
     }
   }
 
-  /** Replaces the login in `rejected`. Connections that fail at the same time share one prompt. */
-  function login(rejected: ProxySettings, key: string, signal?: AbortSignal): Promise<ProxyLogin> {
-    const isNew = (l: ProxyLogin | undefined): l is ProxyLogin => l !== undefined && (l.username !== rejected.username || l.password !== rejected.password)
-    return state.flight(key, signal, async abort => {
+  /**
+   * Finds a login to replace the refused one and connects with it. Connections that fail at the same time wait for this one
+   * and then try themselves: a wrong password must be sent only once, because domain accounts get locked.
+   */
+  async function logIn(proxy: ProxySettings, used: ProxySettings, key: string, o: ConnectOptions): Promise<Awaited<ReturnType<Connector['connect']>> | undefined> {
+    let socket: Awaited<ReturnType<Connector['connect']>> | undefined
+    let failure: unknown
+    await state.flight(key, o.signal, async signal => {
       const current = state.logins.get(key)
-      if (isNew(current)) return current
-      const stored = !current && keychain() ? await loadLogin(key) : undefined
-      const answer = isNew(stored) ? stored : await ask(rejected, abort)
-      state.logins.set(key, answer)
-      return answer
-    })
+      if (current && !isSame(current, used)) return
+      const stored = keychain() ? await loadLogin(key) : undefined
+      let candidate = stored && !isSame(stored, used) ? stored : undefined
+      for (let refused = used; ;) {
+        candidate ??= await ask(refused, o.signal && signal)
+        const settings = { ...proxy, username: candidate.username, password: candidate.password }
+        try { socket = await open(settings, { ...o, signal }) } catch (e) {
+          if (wantsLogin(e)) { refused = settings; candidate = undefined; continue }
+          if (!isAboutTarget(e)) throw e
+          // The login is good, the problem is behind the proxy.
+          failure = e
+        }
+        state.logins.set(key, candidate)
+        if (candidate.save) {
+          await credentials.setSecret(SECRET_SERVICE, key, JSON.stringify([candidate.username, candidate.password])).catch((e: unknown) => log.warn('Cannot save the proxy password', { error: e }))
+        }
+        // The caller may have left while others still waited.
+        if (o.signal?.aborted) socket?.destroy()
+        return
+      }
+    }, config.prompt)
+    if (failure) throw failure
+    return socket
   }
   async function loadLogin(key: string): Promise<ProxyLogin | undefined> {
     try {
@@ -99,7 +114,7 @@ export function createProxyConnector(config: ProxyConnectorOptions): Connector {
       return username !== undefined && password !== undefined ? { username, password } : undefined
     } catch (e) { log.warn('Cannot read the proxy password', { error: e }); return undefined }
   }
-  async function ask(proxy: ProxySettings, signal: AbortSignal): Promise<ProxyLogin> {
+  async function ask(proxy: ProxySettings, signal: AbortSignal | undefined): Promise<ProxyLogin> {
     const answer = await config.prompt({
       title: 'Proxy Authentication',
       reason: proxy.username === undefined ? `The proxy server ${proxy.host}:${proxy.port} requires a user name and password.` : `The proxy server ${proxy.host}:${proxy.port} did not accept the user name or password.`,
@@ -140,6 +155,7 @@ function leaveOnAbort(connecting: ReturnType<Connector['connect']>, signal?: Abo
   })
 }
 
+function isSame(login: ProxyLogin, used: ProxySettings): boolean { return login.username === used.username && login.password === used.password }
 function addressOf(p: ProxySettings): string { return `${p.kind}://${p.host}:${p.port}` }
 
 function proxyCause(e: unknown): { code?: unknown; message?: string } | undefined {
@@ -147,6 +163,12 @@ function proxyCause(e: unknown): { code?: unknown; message?: string } | undefine
 }
 /** The connector and the SOCKS library report these conditions by message only. */
 function wantsLogin(e: unknown): boolean { return /authentication required|authentication failed|no accepted authentication type/i.test(proxyCause(e)?.message ?? '') }
+/** The proxy has accepted the login, but refuses the target or cannot reach it, or the tunnel stands and TLS fails. */
+function isAboutTarget(e: unknown): boolean {
+  const cause = proxyCause(e)
+  if (!cause) return !isCanceled(e)
+  return (cause instanceof BackendError && typeof cause.status === 'number') || /proxy rejected connection/i.test(cause?.message ?? '')
+}
 function isUnreachable(e: unknown): boolean {
   const cause = proxyCause(e)
   return cause !== undefined && (/^(connection-(refused|timeout|lost)|resolve-failed)$/.test(String(cause.code)) || /E(CONNREFUSED|TIMEDOUT|HOSTUNREACH|NETUNREACH|CONNRESET)|ENOTFOUND|Proxy connection timed out/.test(cause.message ?? ''))

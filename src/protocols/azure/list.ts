@@ -3,9 +3,10 @@ import { BackendError } from '../../core/errors.ts'
 import { child, childrenOf, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { joinPath, makeItem } from '../../core/util/paths.ts'
+import { pathOfKey } from '../googlestorage/names.ts'
 import { blobName } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
-import { isCode } from './errors.ts'
+import { azureCode, isCode } from './errors.ts'
 import { elementAttributes, folderAttributes, isFolderMarker, responseAttributes, responseMetadata } from './properties.ts'
 
 export interface BlobEntry {
@@ -32,7 +33,8 @@ export interface ListQuery {
 /** Names with characters that XML cannot hold arrive percent-encoded. */
 function nameOf(node: XmlNode): string {
   const name = child(node, 'Name')
-  return name?.attrs.Encoded === 'true' ? decodeURIComponent(name.text) : name?.text ?? ''
+  if (name?.attrs.Encoded !== 'true') return name?.text ?? ''
+  try { return decodeURIComponent(name.text) } catch { throw new BackendError('interoperability', 'The server sent an invalid file name') }
 }
 
 function entryOf(node: XmlNode): BlobEntry {
@@ -55,7 +57,9 @@ async function* pages(client: AzureClient, request: Parameters<AzureClient['xml'
   do {
     const page = await client.xml({ ...request, query: { ...request.query, marker } })
     yield page
-    marker = textOf(page, 'NextMarker') || undefined
+    const next = textOf(page, 'NextMarker') || undefined
+    if (next && next === marker) throw new BackendError('interoperability', 'The server repeats a page of the listing')
+    marker = next
   } while (marker)
 }
 
@@ -86,7 +90,7 @@ export async function* listContainers(client: AzureClient, options: { versions?:
 }
 
 function itemOf(directory: string, name: string, entry: BlobEntry): RemoteItem {
-  const path = joinPath(directory, name)
+  const path = joinPath(directory, pathOfKey(name))
   if (entry.folder) return makeItem(path, 'directory', folderAttributes(entry.attributes))
   return makeItem(path, 'file', {
     ...entry.attributes, ...(entry.versionId !== undefined && { previousVersion: true }), ...(entry.deleted && { trashed: true }),
@@ -98,17 +102,17 @@ export interface FolderOptions { versions?: boolean; hierarchical: boolean; sign
 
 /** Children of a container or folder. */
 export async function* listFolder(client: AzureClient, directory: PathRef, o: FolderOptions): AsyncGenerator<RemoteItem[]> {
-  const { container, key } = blobName(directory)
-  const prefix = key && key + '/'
+  const { container, key, root = false } = blobName(directory)
+  const prefix = root ? '' : key + '/'
   const signal = o.signal && { signal: o.signal }
   // A folder may appear twice: as placeholder blob `a` and as common prefix `a/`.
   const folders = new Set<string>()
-  let found = key === ''
+  let found = root
   const convert = (entries: BlobEntry[]): RemoteItem[] => entries.flatMap(entry => {
     found = true
+    // The placeholder of the folder itself. When it has content, that is a file without a name.
+    if (entry.name === prefix) return entry.folder || !entry.attributes.size ? [] : [itemOf(directory.path, '', entry)]
     const name = entry.name.slice(prefix.length).replace(/\/$/, '')
-    // The placeholder of the folder itself, and names with empty segments that no path can express.
-    if (name === '' || name.includes('/')) return []
     if (entry.folder || entry.name.endsWith('/')) {
       if (folders.has(name) || entry.deleted) return []
       folders.add(name)
@@ -144,7 +148,7 @@ export async function* listFolder(client: AzureClient, directory: PathRef, o: Fo
  * namespace have two conventions: `folder/`, and `folder` marked by metadata.
  */
 export async function findFolder(client: AzureClient, name: BlobName, hierarchical: boolean, signal?: AbortSignal): Promise<{ key: string; attributes: ItemAttributes } | undefined> {
-  for (const key of hierarchical ? [name.key] : [name.key + '/', name.key]) {
+  for (const key of hierarchical ? [name.key] : [name.key + '/', ...(name.key ? [name.key] : [])]) {
     try {
       const response = await client.head({ container: name.container, key }, signal)
       if (key.endsWith('/') || isFolderMarker(responseMetadata(response))) return { key, attributes: responseAttributes(response) }
@@ -155,10 +159,23 @@ export async function findFolder(client: AzureClient, name: BlobName, hierarchic
   return undefined
 }
 
+/** Whether the entries of a container have what only a hierarchical namespace knows: owners and permissions. */
+export async function listsPermissions(client: AzureClient, container: string, signal?: AbortSignal): Promise<boolean> {
+  for await (const [entry] of listBlobs(client, container, { include: ['permissions'], maxresults: 1, ...(signal && { signal }) })) {
+    if (entry) return entry.attributes.mode !== undefined
+  }
+  return false
+}
+
 /** Whether anything is stored below `key`. */
 export async function hasChildren(client: AzureClient, name: BlobName, signal?: AbortSignal): Promise<boolean> {
-  for await (const entries of listBlobs(client, name.container, { prefix: name.key + '/', maxresults: 1, ...(signal && { signal }) })) {
-    if (entries.length) return true
+  try {
+    for await (const entries of listBlobs(client, name.container, { prefix: name.key + '/', maxresults: 1, ...(signal && { signal }) })) {
+      if (entries.length) return true
+    }
+  } catch (e) {
+    // A file in an account with hierarchical namespace.
+    if (azureCode(e) !== 'PathConflict') throw e
   }
   return false
 }

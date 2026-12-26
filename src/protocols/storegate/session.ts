@@ -3,7 +3,8 @@ import type { DeleteFeature, Host, LockFeature, MoveFeature, OpOptions, PathRef,
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
 import { BaseSession } from '../../core/session/base.ts'
-import { basename, dirname, isRoot, joinPath, makeItem, refOf, ROOT } from '../../core/util/paths.ts'
+import { runOnce } from '../../core/util/async.ts'
+import { basename, dirname, isRoot, joinPath, makeItem, ROOT } from '../../core/util/paths.ts'
 import { emptyStream } from '../../core/util/streams.ts'
 import { StoregateApi } from './api.ts'
 import { RootFolders, toItem, toVersion } from './items.ts'
@@ -30,10 +31,7 @@ export class StoregateSession extends BaseSession {
         const id = encodeURIComponent(await this.#id(file, signal))
         return (await api.json<FileLock | undefined>({ resource: `filelocks/${id}`, ...(signal && { signal }) }))?.lockId ?? ''
       },
-      result: async (file, stored, signal) => {
-        const item = stored?.id ? toItem(file.path, stored) : await this.#stat(file.path, signal)
-        return { ref: refOf(item), attributes: item.attributes }
-      },
+      stored: (id, signal) => api.json<StoregateFile>({ resource: `files/${encodeURIComponent(id)}`, ...(signal && { signal }) }),
     }
   }
 
@@ -121,17 +119,32 @@ export class StoregateSession extends BaseSession {
 
   // ---- modification
 
+  /** The file or folder at `path`, or undefined when nothing is there. */
+  async #find(path: string, signal?: AbortSignal): Promise<StoregateFile | undefined> {
+    try { return await this.#lookup(path, signal) } catch (e) { if (toBackendError(e).code === 'not-found') return undefined; throw e }
+  }
+
+  /** These requests are not documented. So conflicts are looked for before, and the outcome is checked afterwards. */
   async #transfer(operation: 'move' | 'copy', source: PathRef, target: PathRef, options?: OpOptions & { overwrite?: boolean }): Promise<RemoteItem> {
     const signal = options?.signal
     try {
       if (isRoot(dirname(source.path))) throw new BackendError('unsupported', operation === 'move' ? 'Root folders cannot be moved or renamed' : 'Root folders cannot be copied')
       const parentId = await this.#folderId(target, signal)
+      const file = await this.#file(source, signal)
+      const existing = options?.overwrite ? undefined : await this.#find(target.path, signal)
+      // Names are not case-sensitive: a new spelling finds the file itself.
+      if (existing && (operation === 'copy' || existing.id !== file.id)) throw new BackendError('conflict', 'The target exists already')
       await this.#api.send({
-        method: 'POST', resource: `files/${encodeURIComponent(await this.#id(source, signal))}/${operation}`, ...(signal && { signal }),
+        method: 'POST', resource: `files/${encodeURIComponent(file.id)}/${operation}`, ...(signal && { signal }),
         json: { parentId, name: basename(target.path), mode: options?.overwrite ? CONFLICT.overwrite : CONFLICT.fail },
       })
+      const result = await this.#find(target.path, signal)
+      const done = result && (operation === 'move' && result.id === file.id
+        // A replaced file may have kept its id.
+        || (isSame(result, file) && (operation === 'copy' || !await this.#find(source.path, signal))))
+      if (!done) throw new BackendError('interoperability', `Storegate did not ${operation} the item as requested`)
+      return toItem(target.path, result)
     } catch (e) { throw withPath(e, source.path) }
-    return this.#stat(target.path, signal)
   }
 
   #transferFeature(operation: 'move' | 'copy'): MoveFeature {
@@ -161,7 +174,13 @@ export class StoregateSession extends BaseSession {
       try {
         if (isRoot(dirname(item.path))) throw new BackendError('unsupported', 'Root folders cannot be deleted')
         const file = `files/${encodeURIComponent(await this.#id(item, signal))}`
-        await this.#api.send({ method: 'DELETE', resource: item.versionId === undefined ? file : `${file}/versions/${encodeURIComponent(item.versionId)}`, ...(signal && { signal }) })
+        const remove = () => this.#api.send({ method: 'DELETE', resource: item.versionId === undefined ? file : `${file}/versions/${encodeURIComponent(item.versionId)}`, ...(signal && { signal }) })
+        // After a lost answer the file is looked for. The request is not repeated.
+        await runOnce(remove, async () => {
+          if (item.versionId !== undefined) return undefined
+          try { await this.#api.send({ resource: file, ...(signal && { signal }) }) } catch (e) { if (toBackendError(e).code === 'not-found') return 404 }
+          return undefined
+        }, { retries: 0, ...(signal && { signal }) })
       } catch (e) { throw withPath(e, item.path) }
       options?.onDeleted?.(item)
     }
@@ -190,15 +209,24 @@ export class StoregateSession extends BaseSession {
       .map(v => toVersion(file.path, id, v))
   }
 
+  /** Id and size of the content that `file` stands for. */
+  async #content(file: PathRef, signal?: AbortSignal): Promise<{ id: string; size?: number | undefined }> {
+    if (file.versionId === undefined) return this.#file(file, signal)
+    const version = (await this.#versions(file, signal)).find(v => v.versionId === file.versionId)
+    if (!version) throw new BackendError('not-found', 'This version does not exist any more')
+    return { id: version.fileId!, size: version.attributes.size }
+  }
+
+  /** The parameters of this request are not documented, so the size of the answer has to match. */
   async #read(file: PathRef, { offset = 0, length, signal }: ReadOptions = {}): Promise<Readable> {
     if (length === 0) return emptyStream()
     try {
-      const id = encodeURIComponent(await this.#id(file, signal))
-      const ticket = await this.#api.json<unknown>({ method: 'POST', resource: `download/files/${id}`, query: { stream: false, version: file.versionId ?? 0 }, ...(signal && { signal }) })
+      const { id, size } = await this.#content(file, signal)
+      const ticket = await this.#api.json<unknown>({ method: 'POST', resource: `download/files/${encodeURIComponent(id)}`, query: { stream: false, version: file.versionId ?? 0 }, ...(signal && { signal }) })
       if (typeof ticket !== 'string' || !ticket) throw new BackendError('interoperability', 'Storegate did not return a download address')
       const range = rangeHeader(offset, length)
       const response = await this.#api.request({ resource: `download/${ticket}`, noAuth: true, headers: { accept: '*/*', ...(range && { range }) }, allow: [416], ...(signal && { signal }) })
-      return await rangeOf(response, offset, length, signal)
+      return await rangeOf(response, { offset, length, size, signal })
     } catch (e) { throw withPath(e, file.path) }
   }
 
@@ -247,4 +275,10 @@ export class StoregateSession extends BaseSession {
       },
     }
   }
+}
+
+/** Folders are not compared by size, which may be calculated later. */
+function isSame(a: StoregateFile, b: StoregateFile): boolean {
+  const folder = (f: StoregateFile) => ((f.flags ?? 0) & FLAG.folder) !== 0
+  return folder(a) === folder(b) && (folder(a) || a.size === b.size)
 }

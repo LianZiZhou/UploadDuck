@@ -19,8 +19,8 @@ export function abandonable<T>(promise: Promise<T>, signal: AbortSignal, grace =
   })
 }
 
-/** Time for a session to clean up after an abort, in milliseconds. */
-const GRACE = 5000
+/** Time for a session to clean up after an abort, in milliseconds. The pool closes those that take longer. */
+const GRACE = 700
 
 interface Shared { pool: Promise<SessionPool>; slots: Slots; users: number }
 

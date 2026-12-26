@@ -19,17 +19,19 @@ export type { IdTokenClaims } from './token-endpoint.ts'
 
 /** `confirmed` once a login with it succeeded. */
 interface EnteredClient extends OAuthClient { save: boolean; confirmed?: boolean }
+type StateCredentials = Pick<CredentialStore, 'loadTokens' | 'saveTokens' | 'getSecret' | 'setSecret'>
 /** Shared by the OAuth services of all windows. */
 export interface OAuthState extends RedirectBroker {
   tokens: TokenCache
+  credentials: StateCredentials
   flight: SingleFlight
   /** Client ids entered in this run. */
   clients: Map<string, EnteredClient>
   /** Token endpoints that want the client secret as Basic authentication. */
   basic: Set<string>
 }
-export function createOAuthState(o: { credentials: Pick<CredentialStore, 'loadTokens' | 'saveTokens'>; preferences: PreferenceStore; log: Logger }): OAuthState {
-  return { ...createRedirectBroker(o.log), tokens: createTokenCache(o), flight: createSingleFlight(), clients: new Map(), basic: new Set() }
+export function createOAuthState(o: { credentials: StateCredentials; preferences: PreferenceStore; log: Logger }): OAuthState {
+  return { ...createRedirectBroker(o.log), tokens: createTokenCache(o), credentials: o.credentials, flight: createSingleFlight(), clients: new Map(), basic: new Set() }
 }
 
 export interface OAuthServiceOptions {
@@ -47,6 +49,7 @@ export interface OAuthServiceHandle extends Required<OAuthService> {
   authorizeDevice(host: Host, descriptor: ProtocolDescriptor, config: DeviceOAuthConfig, options?: { signal?: AbortSignal; force?: boolean }): Promise<OAuthTokens>
 }
 
+const CLIENT_SERVICE = 'oauth client'
 /** Tokens are renewed this long before they expire. */
 const EXPIRY_MARGIN = 60_000
 
@@ -62,10 +65,22 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
 
   /** Preference prefixes, most specific first. A connection profile stands for another provider than its protocol. */
   const prefixes = ({ id, vendor }: ProtocolDescriptor) => vendor ? [`${id}-${vendor}`, id] : [id]
-  const entered = (d: ProtocolDescriptor) => state.clients.get(prefixes(d)[0]!)
+  /** Where the user chooses the server, every server has its own clients, and must not see the secrets of others. */
+  const serverOf = ({ descriptor, config }: Account) => descriptor.hostnameConfigurable ? URL.parse(config.tokenUrl)?.origin : undefined
+  const clientKey = (a: Account) => [prefixes(a.descriptor)[0], serverOf(a)].filter(Boolean).join(' ')
+  const entered = (a: Account) => state.clients.get(clientKey(a))
 
-  async function resolveClient({ host, descriptor, config }: Account, signal: AbortSignal): Promise<OAuthClient> {
-    const known = entered(descriptor)
+  /** Clients of servers that the user has chosen are saved as a secret of that server. */
+  async function savedClient(account: Account): Promise<OAuthClient | undefined> {
+    if (!serverOf(account)) return undefined
+    try {
+      const [clientId, clientSecret] = JSON.parse(await state.credentials.getSecret(CLIENT_SERVICE, clientKey(account)) ?? '[]') as string[]
+      return clientId ? { clientId, ...(clientSecret !== undefined && { clientSecret }) } : undefined
+    } catch (e) { log.warn('Cannot read the client ID', { error: e }); return undefined }
+  }
+  async function resolveClient(account: Account, signal: AbortSignal): Promise<OAuthClient> {
+    const { host, descriptor, config } = account
+    const known = entered(account) ?? await savedClient(account)
     const options = preferences.forHost(host, descriptor)
     const option = (prefix: string, name: string) => options.get(`${prefix}.oauth.${name}`)?.trim() || undefined
     const client = (clientId: string, clientSecret: string | undefined): OAuthClient => ({ clientId, ...(clientSecret !== undefined && { clientSecret }) })
@@ -86,7 +101,7 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
     if (!id?.value.trim()) throw new BackendError('login-canceled')
     const { value } = await askSecret(name, signal)
     const created: EnteredClient = { clientId: id.value.trim(), clientSecret: value, save: id.save === true }
-    state.clients.set(prefixes(descriptor)[0]!, created)
+    state.clients.set(clientKey(account), created)
     return created
   }
   async function askSecret(name: string, signal: AbortSignal, save?: boolean): Promise<{ value: string; save: boolean }> {
@@ -98,13 +113,14 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
     return { value: answer.value.trim(), save: answer.save === true }
   }
   /** Client ids are saved once they turned out to work. */
-  async function keepClient(descriptor: ProtocolDescriptor): Promise<void> {
-    const client = entered(descriptor)
+  async function keepClient(account: Account): Promise<void> {
+    const client = entered(account)
     if (!client || client.confirmed) return
     client.confirmed = true
     if (!client.save) return
-    const prefix = prefixes(descriptor)[0]!
+    const prefix = prefixes(account.descriptor)[0]!
     try {
+      if (serverOf(account)) return await state.credentials.setSecret(CLIENT_SERVICE, clientKey(account), JSON.stringify([client.clientId, client.clientSecret]))
       await preferences.set(`${prefix}.oauth.clientid`, client.clientId)
       await preferences.set(`${prefix}.oauth.clientsecret`, client.clientSecret || undefined)
     } catch (e) { log.warn('Cannot save the client ID', { error: e }) }
@@ -126,15 +142,15 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
       // The profile or the preferences name a client without its secret.
       const { value, save } = await askSecret(account.descriptor.name, signal, true)
       if (!value) throw e
-      state.clients.set(prefixes(account.descriptor)[0]!, { clientId: client.clientId, clientSecret: value, save })
+      state.clients.set(clientKey(account), { clientId: client.clientId, clientSecret: value, save })
       client.clientSecret = value
       return post(account, client, url, parameters, signal)
     }
   }
-  async function finish({ host, descriptor }: Account, answer: Record<string, unknown>, previous?: OAuthTokens): Promise<OAuthTokens> {
+  async function finish(account: Account, answer: Record<string, unknown>, previous?: OAuthTokens): Promise<OAuthTokens> {
     const result = readTokens(answer, previous)
-    await tokens.save(host, descriptor, result)
-    await keepClient(descriptor)
+    await tokens.save(account.host, account.descriptor, result)
+    await keepClient(account)
     return result
   }
 
@@ -230,7 +246,7 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
   /** Forgets a client id that did not lead to tokens, so that the user is asked again. */
   const interactive = async (login: Login, account: Account, signal: AbortSignal): Promise<OAuthTokens> => {
     try { return await login(account, signal) } catch (e) {
-      if (entered(account.descriptor)?.confirmed !== true) state.clients.delete(prefixes(account.descriptor)[0]!)
+      if (entered(account)?.confirmed !== true) state.clients.delete(clientKey(account))
       throw e
     }
   }
@@ -246,12 +262,11 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
         throw e
       }
     }
-    const renewed = await use(old)
-    if (renewed || !old.refreshToken) return renewed
-    // The command line client and the desktop application share the credential store; the other one may have rotated the token.
-    const stored = await tokens.reload(account.host, account.descriptor)
-    if (!stored || stored.refreshToken === old.refreshToken) return undefined
-    return isFresh(stored) && stored.accessToken !== old.accessToken ? stored : use(stored)
+    // The command line client and the desktop application share the credential store. Some providers revoke all tokens when
+    // a refresh token is used twice, so what the other one has saved comes first.
+    const saved = await tokens.newer(account.host, account.descriptor, old)
+    if (saved && isFresh(saved) && saved.accessToken !== old.accessToken) return saved
+    return (saved && await use(saved)) ?? use(old)
   }
   const obtain = (login: Login) => async (host: Host, descriptor: ProtocolDescriptor, config: OAuthConfig, options: { signal?: AbortSignal; force?: boolean } = {}): Promise<OAuthTokens> => {
     const account = { host, descriptor, config }
@@ -259,7 +274,7 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
       const known = options.force ? undefined : await tokens.load(host, descriptor)
       if (known && isFresh(known)) return known
       return (known && await renew(account, known, signal)) ?? interactive(login, account, signal)
-    })
+    }, prompts)
   }
 
   const service: OAuthServiceHandle = {
@@ -272,7 +287,7 @@ export function createOAuthService(o: OAuthServiceOptions): OAuthServiceHandle {
         if (current && current.accessToken !== rejected.accessToken && isFresh(current)) return current
         const account = { host, descriptor, config }
         return await renew(account, current?.refreshToken ? current : rejected, abort) ?? interactive(browserLogin, account, abort)
-      })
+      }, prompts)
       const result = await run()
       // A login that was already running may have found the cached token, which is the rejected one.
       return result.accessToken === rejected.accessToken ? run() : result

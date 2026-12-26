@@ -1,11 +1,11 @@
-import type { OptionReader } from '../../core/contracts/index.ts'
+import type { LoginCallback, OptionReader } from '../../core/contracts/index.ts'
 import type { Buckets } from './buckets.ts'
 import type { B2Client } from './client.ts'
 import type { Files } from './files.ts'
 import type { Uploader } from './uploader.ts'
 
 /** What the operations of one session share. */
-export interface B2Services { client: B2Client; buckets: Buckets; files: Files; uploader: Uploader; options: OptionReader }
+export interface B2Services { client: B2Client; buckets: Buckets; files: Files; uploader: Uploader; options: OptionReader; confirm: LoginCallback['confirm'] }
 
 /** Parallel requests of one operation. */
 export const PARALLEL = 5

@@ -23,9 +23,9 @@ const content = async (path: string) => readAll(await s.features.read(file(path)
 const reopen = async (options: Record<string, string> = {}) => { await s.close(); s = (await open(mock, { options })).session }
 
 /** Uploads in uneven parts, the last one first. */
-async function upload(path: string, data: Buffer, sizes = [MIB + 1, 2 * MIB]): Promise<{ upload: MultipartUpload; parts: UploadedPart[] }> {
+async function upload(path: string, data: Buffer, sizes = [MIB + 1, 2 * MIB], size = data.length): Promise<{ upload: MultipartUpload; parts: UploadedPart[] }> {
   const mp = s.features.multipart!
-  const created = await mp.create(file(path), { size: data.length, contentType: 'video/mp4', metadata: { Title: 'Fílm' } })
+  const created = await mp.create(file(path), { size, contentType: 'video/mp4', metadata: { Title: 'Fílm' } })
   const ranges: [number, number][] = []
   for (let offset = 0, i = 0; offset < data.length; i++) { const size = Math.min(sizes[i % sizes.length]!, data.length - offset); ranges.push([offset, size]); offset += size }
   const parts = await Promise.all(ranges.map(([offset, size], i) => mp.uploadPart(created, i + 1, bufferStream(data.subarray(offset, offset + size)), { offset, size })).reverse())
@@ -84,7 +84,7 @@ describe('static large objects', () => {
   })
   it('can be resumed after a restart and aborted', async () => {
     const data = randomBytes(3 * MIB)
-    const { upload: first } = await upload('/c/f', data.subarray(0, 2 * MIB), [MIB])
+    const { upload: first } = await upload('/c/f', data.subarray(0, 2 * MIB), [MIB], data.length)
     await new Promise(r => setTimeout(r, 5))
     await upload('/c/f', data.subarray(0, MIB), [MIB])
     await upload('/c/f/child', data.subarray(0, MIB), [MIB])
@@ -111,6 +111,39 @@ describe('static large objects', () => {
     await s.features.multipart!.complete(u, parts)
     await s.features.multipart!.complete(u, parts)
     expect((await content('/c/f')).equals(data)).toBe(true)
+  })
+  it('are complete when only the answer of the server got lost', async () => {
+    mock.region().info.swift.max_file_size = 3 * MIB
+    await reopen({ 'openstack.upload.largeobject.size': String(MIB) })
+    const data = randomBytes(5 * MIB)
+    mock.lose = r => r.query.get('multipart-manifest') === 'put'
+    await s.features.write!(file('/c/f'), bufferStream(data), { size: data.length })
+    expect((await content('/c/f')).equals(data)).toBe(true)
+  })
+  it('keep the segments when nobody knows whether the server joins them, as an upload that can be continued', async () => {
+    mock.region().info.swift.max_file_size = 3 * MIB
+    await reopen({ 'openstack.upload.largeobject.size': String(MIB) })
+    const data = randomBytes(5 * MIB), mp = s.features.multipart!
+    mock.fail = r => r.query.get('multipart-manifest') === 'put' ? 503 : undefined
+    await expect(s.features.write!(file('/c/f'), bufferStream(data), { size: data.length })).rejects.toMatchObject({ code: 'retriable' })
+    const [pending] = await mp.pending!(file('/c/f'))
+    await mp.complete(pending!, await mp.listParts!(pending!))
+    expect((await content('/c/f')).equals(data)).toBe(true)
+    // A definite refusal does not leave anything behind.
+    mock.fail = r => r.query.get('multipart-manifest') === 'put' ? 403 : undefined
+    await expect(s.features.write!(file('/c/g'), bufferStream(data), { size: data.length })).rejects.toMatchObject({ code: 'access-denied' })
+    expect(mock.keys(SEGMENTS).some(k => k.startsWith('g/'))).toBe(false)
+  })
+  it('keep their segments when the server gives up deleting before it reaches them', async () => {
+    const data = randomBytes(2 * MIB)
+    for (const name of ['a', 'b', 'c']) mock.addObject('c', name, 'x')
+    await store('/c/large', data)
+    mock.region().info.bulk_delete.max_failed_deletes = 2
+    mock.refuse = path => /^\/c\/[ab]$/.test(path)
+    const deleted: string[] = []
+    await expect(s.features.delete!.run([file('/c/a'), file('/c/b'), file('/c/c'), file('/c/large')], { onDeleted: i => deleted.push(i.path) })).rejects.toMatchObject({ name: 'BackendError' })
+    expect(deleted).toEqual([])
+    expect((await content('/c/large')).equals(data)).toBe(true)
   })
   it('are deleted with their segments', async () => {
     await store('/c/a', randomBytes(2 * MIB)); await store('/c/dir/b', randomBytes(2 * MIB)); await store('/c/keep', randomBytes(2 * MIB))

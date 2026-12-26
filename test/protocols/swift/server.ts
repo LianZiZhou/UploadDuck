@@ -72,11 +72,16 @@ export class SwiftMock {
   bulkStatus: string | undefined
   /** Fails the next matching request with this status. */
   fail: ((r: Request, region: MockRegion) => number | undefined) | undefined
+  /** Drops the connection after the next matching request has been carried out. */
+  lose: ((r: Request) => boolean) | undefined
+  /** Objects that nobody can delete. */
+  refuse: ((path: string) => boolean) | undefined
   /** Sends the next storage request elsewhere. */
   redirect: string | undefined
   /** Reported instead of the real storage address. */
   storageAddress: ((url: string) => string) | undefined
   identityVersions = ['v3', 'v2.0']
+  versionDocument: ((id: string) => object) | undefined
   #clock = 0
 
   constructor(tcp = false) { this.#tcp = tcp }
@@ -170,7 +175,7 @@ export class SwiftMock {
       return send(200, undefined, { 'x-storage-url': address(regions[0]!.url), 'x-auth-token': token.id, 'x-storage-token': token.id, 'x-auth-token-expires': String(Math.floor(this.tokenLifetime / 1000)) })
     }
     const version = /^\/(v3|v2\.0)\/?$/.exec(r.path)?.[1]
-    if (version && r.method === 'GET' && this.identityVersions.includes(version)) return send(200, { version: { id: version === 'v3' ? 'v3.14' : 'v2.0', status: 'stable', links: [{ rel: 'self', href: this.identityUrl + r.path }] } })
+    if (version && r.method === 'GET' && this.identityVersions.includes(version)) return send(200, this.versionDocument?.(version === 'v3' ? 'v3.6' : 'v2.0') ?? { version: { id: version === 'v3' ? 'v3.14' : 'v2.0', status: 'stable', links: [{ rel: 'self', href: this.identityUrl + r.path }] } })
     if (r.path.startsWith('/v3') && this.identityVersions.includes('v3')) return this.#identityV3(r, json, send, deny)
     if (r.path.startsWith('/v2.0') && this.identityVersions.includes('v2.0')) {
       const catalog = [{ type: 'compute', name: 'nova', endpoints: [{ publicURL: 'http://nova.invalid/v2', region: 'RegionOne' }] }, { type: 'object-store', name: 'swift', endpoints: regions.map(x => ({ publicURL: address(x.url), internalURL: 'http://internal.invalid', region: x.name, tenantId: 'x' })) }]
@@ -264,6 +269,7 @@ export class SwiftMock {
     let status = 500
     const send = (code: number, headers: Record<string, string | number> = {}, body: string | Buffer = '') => {
       status = code
+      if (this.lose?.(r)) { this.lose = undefined; return void res.destroy() }
       const b = Buffer.from(body as string)
       res.writeHead(code, { ...(!('content-length' in headers) && { 'content-length': b.length }), 'x-trans-id': 'tx0', ...headers })
       res.end(r.method === 'HEAD' ? undefined : b)
@@ -368,9 +374,11 @@ export class SwiftMock {
         if (!c?.objects.has(key)) { result['Number Not Found']++; continue }
         const failure = this.fail?.({ ...r, method: 'DELETE', path: line }, region)
         if (failure) { this.fail = undefined; throw new Failure(failure) }
+        if (this.refuse?.(line)) throw new Failure(403)
         this.#delete(region, name, key)
         result['Number Deleted']++
       } catch (e) { if (!(e instanceof Failure)) throw e; result.Errors.push([line, `${e.status} ${REASON[e.status]}`]); result['Response Status'] = '400 Bad Request' }
+      if (result.Errors.length >= region.info.bulk_delete.max_failed_deletes) { result['Response Body'] = 'Max delete failures exceeded'; break }
     }
     // The document warns about whitespace that is sent while the operation runs.
     send(200, { 'content-type': 'application/json' }, '  \r\n\r\n' + JSON.stringify(result))

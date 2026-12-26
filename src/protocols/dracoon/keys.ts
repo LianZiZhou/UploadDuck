@@ -124,7 +124,7 @@ export class KeyRing {
       throwIfAborted(signal)
       if (!password || repeated.password !== password) { reason = 'The passwords do not match. ' + first; continue }
       const pair = await generateUserKeyPair(await this.newVersion(signal), password)
-      await this.#http.send({ method: 'POST', url: '/user/account/keypair', json: pair, ...(signal && { signal }) })
+      await this.#http.send({ method: 'POST', url: '/user/account/keypair', json: pair, retries: 0, ...(signal && { signal }) })
       this.#pairs = undefined
       this.#vault.password = password
       await this.#context.login.succeeded(this.#host, this.#descriptor, { ...repeated, username: this.#host.username! })
@@ -197,9 +197,11 @@ export class KeyRing {
   }
   endUpload(uploadId: string): void { this.#vault.uploads.delete(uploadId) }
 
-  async fileKey(fileId: number, signal?: AbortSignal): Promise<FileKey> {
-    return this.open(await this.#http.json<EncryptedKey>({ url: `/nodes/files/${fileId}/user_file_key`, ...(signal && { signal }) }), signal)
+  /** The file key as it is stored for this account. */
+  encryptedKey(fileId: number, signal?: AbortSignal): Promise<EncryptedKey> {
+    return this.#http.json<EncryptedKey>({ url: `/nodes/files/${fileId}/user_file_key`, ...(signal && { signal }) })
   }
+  async fileKey(fileId: number, signal?: AbortSignal): Promise<FileKey> { return this.open(await this.encryptedKey(fileId, signal), signal) }
 
   /**
    * Encrypts file keys for all users that can access the files but have no key yet. The server names them.
@@ -230,7 +232,8 @@ export class KeyRing {
         await setImmediate()
       }
       if (keys.length) await this.#http.send({ method: 'POST', url: '/nodes/files/keys', json: { items: keys }, ...(signal && { signal }) })
-      if ((range?.total ?? 0) <= skipped + items.length) return
+      // The total is not exact, but a page that is not full is the last one.
+      if (items.length < BATCH && (range?.total ?? 0) <= skipped + items.length) return
       skipped += items.length - handled
       seen += items.length
     }

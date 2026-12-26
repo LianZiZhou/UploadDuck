@@ -29,6 +29,8 @@ const OAUTH: Record<string, keyof OAuthConfig> = {
   'OAuth Client ID': 'clientId', 'OAuth Client Secret': 'clientSecret', 'OAuth Redirect Url': 'redirectUri',
   'OAuth Authorization Url': 'authorizationUrl', 'OAuth Token Url': 'tokenUrl', 'OAuth PKCE': 'pkce', 'Scopes': 'scopes',
 }
+/** Resolves the documented placeholder of the scheme, and leaves the port of a loopback address open like the documentation demands. */
+const redirect = (url: string | undefined) => url?.replace('${oauth.handler.scheme}', 'x-uploadduck-action').replace(/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?=\/|$)/i, '$&:0')
 /** Keys that sessions read as options. Other unknown keys become options under their own name. */
 const OPTIONS: Record<string, string> = { 'STS Endpoint': 's3.sts.endpoint', 'Multi Factor Configurable': 's3.mfa.configurable' }
 /** Whether these are encrypted follows from the protocol itself. */
@@ -66,7 +68,7 @@ export function parseProfile(content: Uint8Array | string): ProfileData {
     else if (Object.hasOwn(FLAGS, key)) data[FLAGS[key]!] = flag(value)
     else if (Object.hasOwn(LISTS, key)) data[LISTS[key]!] = list(value)
     // An empty client secret is meaningful: the server expects none.
-    else if (Object.hasOwn(OAUTH, key)) oauth[OAUTH[key]!] = key === 'Scopes' ? list(value) : key === 'OAuth PKCE' ? flag(value) : plain
+    else if (Object.hasOwn(OAUTH, key)) oauth[OAUTH[key]!] = key === 'Scopes' ? list(value) : key === 'OAuth PKCE' ? flag(value) : key === 'OAuth Redirect Url' ? redirect(plain) : plain
     else if (plain) properties[Object.hasOwn(OPTIONS, key) ? OPTIONS[key]! : key] = plain
   }
   return {

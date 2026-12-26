@@ -1,9 +1,11 @@
-import { mkdir, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { BookmarkImporter } from '../../src/core/contracts/index.ts'
+import { writeDuckFile } from '../../src/core/bookmarks/index.ts'
 import { BackendError } from '../../src/core/errors.ts'
+import { Workspace } from '../../src/engine/workspace.ts'
 import { DEFAULTS } from '../../src/shared/defaults.ts'
 import { file, folder, startEngine, testHost, until } from './support.ts'
 import type { Harness } from './support.ts'
@@ -162,13 +164,38 @@ describe('the workspace', () => {
     expect((await readdir(h.paths.sessions).catch(() => [])).filter(n => n.endsWith('.duck'))).toEqual([])
   })
 
-  it('ignores damaged files', async () => {
+  it('keeps files that it could not read, and restores them when they are readable again', async () => {
     h = await startEngine()
+    await h.connect({ nickname: 'Open' })
     await h.stop()
-    await mkdir(h.paths.sessions, { recursive: true })
-    await writeFile(join(h.paths.sessions, '001.duck'), 'garbage')
-    h = await startEngine({ support: h.support })
-    expect(await h.window().call('workspace.restore')).toEqual([])
+    const { sessions } = h.paths, { support } = h
+    const files = async () => (await readdir(sessions)).filter(n => n.endsWith('.duck')).sort()
+    await writeFile(join(sessions, 'damaged.duck'), 'garbage')
+    // Reading a folder fails like reading a file that a virus scanner has locked: it says nothing about the content.
+    await mkdir(join(sessions, 'locked.duck'))
+
+    h = await startEngine({ support })
+    expect((await h.window().call('workspace.restore')).map(x => x.nickname)).toEqual(['Open'])
+    await h.connect({ nickname: 'Second' })
+    await h.stop()
+    expect(await files()).toEqual([expect.stringMatching(/^001-/), 'damaged.duck', 'locked.duck'])
+
+    await rm(join(sessions, 'locked.duck'), { recursive: true })
+    await writeDuckFile(join(sessions, 'locked.duck'), testHost({ nickname: 'Locked' }))
+    h = await startEngine({ support })
+    expect((await h.window().call('workspace.restore')).map(x => x.nickname)).toEqual(['Second', 'Locked'])
+    await h.window().call('workspace.save', [])
+    expect(await files()).toEqual(['damaged.duck'])
+  })
+
+  it('keeps the last saved windows when saving fails', async () => {
+    h = await startEngine()
+    const workspace = new Workspace(h.paths.sessions, () => true, { debug() {}, info() {}, warn() {}, error() {} })
+    await workspace.save([testHost({ nickname: 'Saved' })])
+    const before = await readdir(h.paths.sessions)
+    const broken = new Proxy(testHost(), { get() { throw new Error('disk full') }, ownKeys() { throw new Error('disk full') } })
+    await expect(workspace.save([testHost({ nickname: 'New' }), broken])).rejects.toThrow('disk full')
+    expect(await readdir(h.paths.sessions)).toEqual(before)
   })
 })
 

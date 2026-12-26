@@ -33,20 +33,34 @@ function Editor({ initial }: { initial: Host }) {
   const saver = useRef<Saver<Host>>(null)
   saver.current ??= createSaver<Host>(host => engine.call('bookmarks.save', host), showError)
   const stored = useRef(initial)
-  const storedPassword = useRef('')
+  const [passwordExists, setPasswordExists] = useState<boolean>()
+  const [refused, setRefused] = useState(false)
   const content = useRef<HTMLDivElement>(null)
-  const { host, descriptor, password } = draft
+  const { host, descriptor } = draft
   const current = useRef(draft)
   current.current = draft
 
+  const lookUp = () => engine.call('bookmarks.hasPassword', initial.uuid).then(exists => { setPasswordExists(exists); return exists }, () => undefined)
+  /** Moves what was typed to the credential store. It does not stay in this window. */
   async function commitPassword() {
     const value = current.current.password
-    if (value === storedPassword.current) return
-    storedPassword.current = value
-    await engine.call('bookmarks.setPassword', initial.uuid, value || undefined).catch(showError)
+    if (!value) return
+    current.current.setPassword('')
+    // The entry is named after the server and the user, so these have to be saved first.
+    await saver.current!.flush()
+    try {
+      await engine.call('bookmarks.setPassword', initial.uuid, value)
+      setRefused(await lookUp() === false)
+    } catch (e) { void showError(e) }
+  }
+  async function forgetPassword() {
+    try { await engine.call('bookmarks.setPassword', initial.uuid, undefined) } catch (e) { void showError(e) }
+    setRefused(false)
+    await lookUp()
   }
   async function close() {
-    await Promise.all([saver.current!.flush(), commitPassword()])
+    await commitPassword()
+    await saver.current!.flush()
     closeWindow()
   }
 
@@ -55,6 +69,11 @@ function Editor({ initial }: { initial: Host }) {
     stored.current = host
     saver.current!.schedule(host)
   }, [host])
+  // Another server or user has a password of its own.
+  useEffect(() => {
+    const timer = setTimeout(() => { void saver.current!.flush().then(lookUp) }, 500)
+    return () => clearTimeout(timer)
+  }, [host?.protocol, host?.hostname, host?.port, host?.username, host?.anonymous])
   useEffect(() => {
     const refresh = async ({ source }: { source: string }) => {
       if (source !== 'bookmarks') return
@@ -65,7 +84,11 @@ function Editor({ initial }: { initial: Host }) {
       if (!changed) closeWindow()
       else if (!sameHost(changed, stored.current)) { stored.current = changed; current.current.replace(changed) }
     }
-    const flush = () => { void saver.current!.flush(); void commitPassword() }
+    // There is no time to wait for an answer any more.
+    const flush = () => {
+      void saver.current!.flush()
+      if (current.current.password) engine.call('bookmarks.setPassword', initial.uuid, current.current.password).catch(() => {})
+    }
     const off = engine.on('bookmarks.changed', e => void refresh(e))
     window.addEventListener('beforeunload', flush)
     return () => { off(); window.removeEventListener('beforeunload', flush); flush() }
@@ -89,7 +112,7 @@ function Editor({ initial }: { initial: Host }) {
     <WindowFrame caption={caption} icon={descriptor ? protocolIcon(descriptor) : 'bookmark-edit'} resizable={false} onClose={() => void close()}>
       <div style={{ flex: '1 1 0', minHeight: 0, height: '100%', overflowY: 'auto' }}>
         <div ref={content} style={{ padding: 10 }}>
-          <HostForm draft={draft} nickname passwordHint={password ? undefined : t('Enter to save or replace the password')} onPasswordCommit={() => void commitPassword()} />
+          <HostForm draft={draft} nickname stored={{ exists: passwordExists, refused, commit: () => void commitPassword(), forget: () => void forgetPassword() }} />
         </div>
       </div>
       <DialogHost />

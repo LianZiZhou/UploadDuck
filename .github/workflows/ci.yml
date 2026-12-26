@@ -44,7 +44,10 @@ jobs:
           cache: pip
           cache-dependency-path: test/requirements.txt
       - name: Install packages
-        run: npm ci
+        run: |
+          npm ci
+          # Otherwise the first test that needs Electron downloads it, and several at the same time get in each other's way.
+          npx --no install-electron
       - name: Install the Python test servers
         run: |
           python -m venv .venv-test
@@ -60,8 +63,13 @@ jobs:
         run: npm run typecheck
       - name: Check licences
         run: npm run licenses -- --check
+      - name: Check that every option is declared, read and described
+        run: node scripts/check-options.mjs
       - name: Test
-        run: $DISPLAY_SERVER npx vitest run
+        run: $DISPLAY_SERVER npx vitest run --reporter=default --reporter=json --outputFile.json=.tmp/test-report.json
+      - name: Check that no test server was missing
+        if: ${{ !cancelled() }}
+        run: node scripts/check-skipped.mjs .tmp/test-report.json
       - name: Test with Electron's Node.js
         # Its cryptography is BoringSSL instead of OpenSSL, which matters to everything below the user interface.
         run: $DISPLAY_SERVER node scripts/test-electron.mjs test/core test/protocols test/engine

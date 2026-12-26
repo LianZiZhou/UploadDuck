@@ -21,7 +21,6 @@ export interface DriveItem {
   package?: { type?: string }
   bundle?: object
   root?: object
-  shared?: { scope?: string }
   publication?: { level?: string; checkedOutBy?: IdentitySet }
   /** Set on entries that point to an item in another drive. */
   remoteItem?: DriveItem

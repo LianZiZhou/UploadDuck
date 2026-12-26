@@ -212,7 +212,7 @@ class LocalSession extends BaseSession {
 
   async #move(source: PathRef, target: PathRef, options: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
     const { signal, overwrite = false } = options
-    const { from, to } = await this.#route(source, target, signal)
+    const { from, to } = await this.#route('moved', source, target, signal)
     await attempt(target.path, signal, async () => {
       if (!await exists(to)) return whenReleased(() => rename(from, to), signal)
       if (await sameFile(from, to)) return renameOntoItself(from, to, target.path, overwrite)
@@ -223,14 +223,14 @@ class LocalSession extends BaseSession {
   }
 
   /** Checks the ends of a move or copy and returns their native paths. */
-  async #route(source: PathRef, target: PathRef, signal?: AbortSignal): Promise<{ from: string; to: string }> {
+  async #route(how: 'moved' | 'copied', source: PathRef, target: PathRef, signal?: AbortSignal): Promise<{ from: string; to: string }> {
     assertChangeable(source.path)
     assertChangeable(target.path)
     assertCreatable(target.path)
     const from = toNativePath(source.path), to = toNativePath(target.path)
     const stats = await attempt(source.path, signal, () => lstat(from))
     await attempt(target.path, signal, async () => {
-      if (stats.isDirectory() && await isInside(to, from)) throw new BackendError('invalid-argument', 'A folder cannot be placed into itself', { path: target.path })
+      if (stats.isDirectory() && await isInside(to, from)) throw new BackendError('invalid-argument', `A folder cannot be ${how} into itself`, { path: target.path })
       if (await exists(to) && await isInside(from, to)) throw new BackendError('invalid-argument', 'A folder cannot be replaced by something inside of it', { path: target.path })
     })
     return { from, to }
@@ -238,7 +238,7 @@ class LocalSession extends BaseSession {
 
   async #copy(source: PathRef, target: PathRef, options: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
     const { signal, overwrite = false } = options
-    const { from, to } = await this.#route(source, target, signal)
+    const { from, to } = await this.#route('copied', source, target, signal)
     await attempt(target.path, signal, async () => {
       if (await exists(to) && await sameFile(from, to)) throw new BackendError('conflict', 'A file cannot be copied onto itself', { path: target.path })
       await copyTree(from, to, overwrite, signal)

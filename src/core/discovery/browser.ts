@@ -31,6 +31,11 @@ export interface BrowserEvents { up(type: string, service: Service): void; down(
 interface Packet { answers: ResourceRecord[]; additionals: ResourceRecord[] }
 interface ResourceRecord { type: string; ttl?: number; data: unknown }
 
+/** Any device can announce services; a flood of them must not fill the menu or the memory. */
+export const MAX_SERVICES = 200
+/** Leaves room for unusable announcements, which the library cannot tell from others. */
+const MAX_REMEMBERED = 2 * MAX_SERVICES
+
 /** Parts of a lifetime after which RFC 6762 asks for the first and for further queries. */
 const RENEWAL = { first: 0.8, next: 0.05 }
 
@@ -55,7 +60,13 @@ export function browseInterface(address: string, types: string[], network: Netwo
   })
   const browsers = types.map((type): { browser: Browser; queried: number } => {
     const browser = bonjour.find({ type, protocol: 'tcp' })
-    browser.on('up', service => { if (!closed) events.up(type, service) })
+    browser.on('up', service => {
+      if (closed) return
+      if (browser.services.length <= MAX_REMEMBERED) return events.up(type, service)
+      // The library has just added it to the end of both of its lists.
+      browser.services.pop()
+      delete (browser as unknown as { serviceMap: Record<string, boolean> }).serviceMap[service.fqdn]
+    })
     browser.on('srv-update', service => { if (!closed) events.up(type, service) })
     browser.on('txt-update', service => { if (!closed) events.up(type, service) })
     browser.on('down', service => { if (!closed) events.down(type, service) })

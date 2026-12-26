@@ -55,6 +55,81 @@ describe.concurrent('info window', () => {
     expect(result.next).not.toContain('24 files')
     expect(result.closed).toContain('Not connected')
   }, 30_000)
+  it('changes owner and group of everything in a folder on request', async () => {
+    const result = await onPage('info', 'owner-recursive', async () => {
+      await ui.wait(200)
+      await ui.press('Apply owner and group recursively')
+      await ui.wait(100)
+      const folder = ui.called('info.setOwner')
+      ui.emitShell('window.params', { browserId: 'mock', items: [{ path: '/home/webmaster/public_html/robots.txt', type: 'file' }] })
+      await ui.wait(150)
+      return { folder, file: ui.text().includes('recursively') }
+    }, params('general', folder))
+    expect(result).toEqual({ folder: [['mock', [folder], 'webmaster', 'users', true]], file: false })
+  }, 30_000)
+  it('stays with a new selection when the answer to a rename arrives late', async () => {
+    const result = await onPage('info', 'late-rename', async () => {
+      ui.handlers['files.rename'] = async () => { await ui.wait(300); return { path: '/home/webmaster/public_html/start.html', type: 'file', name: 'start.html', attributes: {} } }
+      await ui.wait(200)
+      const name = document.querySelector<HTMLInputElement>('[role=tabpanel] input')!
+      name.focus()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, 'start.html')
+      name.dispatchEvent(new Event('input', { bubbles: true }))
+      await ui.wait()
+      name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await ui.wait()
+      ui.emitShell('window.params', { browserId: 'mock', items: [{ path: '/home/webmaster/public_html/robots.txt', type: 'file' }] })
+      await ui.wait(500)
+      return ui.called('window.setTitle').at(-1)
+    }, params('general'))
+    expect(result).toEqual(['Info - robots.txt'])
+  }, 30_000)
+  it('asks before all files of a folder are rewritten', async () => {
+    const result = await onPage('info', 'storage-folder', async () => {
+      await ui.wait(200)
+      const box = (label: string) => [...document.querySelectorAll<HTMLElement>('.k-field')].find(f => f.textContent!.startsWith(label))!.querySelector<HTMLElement>('[role=combobox]')!
+      const choose = async (label: string) => { box(label).focus(); await ui.key('End', box(label)); await ui.wait(100) }
+      const fallback = () => document.querySelector('[role=dialog] button[data-default]')?.textContent
+      await choose('Storage Class:')
+      const question = [ui.text().includes('all files in the selected folders'), fallback()]
+      await ui.press('Cancel')
+      const refused = [ui.called('info.setStorageClass').length, box('Storage Class:').textContent]
+      await choose('Encryption:')
+      await ui.press('Change All Files')
+      await ui.wait(100)
+      return { question, refused, encryption: ui.called('info.setEncryption') }
+    }, params('s3', folder))
+    expect(result.question).toEqual([true, 'Cancel'])
+    expect(result.refused).toEqual([0, 'STANDARD'])
+    expect(result.encryption).toEqual([['mock', [folder], { algorithm: 'aws:kms' }]])
+  }, 30_000)
+  it('offers all signed addresses and starts with the documented validity', async () => {
+    const result = await onPage('info', 'signed', async () => {
+      const original = window.duck.engine.call
+      const day = 86_400_000
+      ui.handlers['info.read'] = async (_b, refs) => ({ items: refs.map((r: { path: string; type: string }) => ({ ...r, name: 'index.html', attributes: {} })), urls: [[1 / 24, '1 hour'], [1, '24 hours'], [7, '7 days']].map(([d, text]) => ({ kind: 'signed', url: `https://x/?${text}`, label: `Pre-Signed URL (expires in ${text})`, expires: Date.now() + (d as number) * day })) })
+      void original
+      ui.emit('browser.reload', { browser: 'mock', directories: ['/home/webmaster/public_html'] })
+      await ui.wait(300)
+      const link = () => document.querySelector('[role=tabpanel] a')!.getAttribute('href')
+      const first = link()
+      const combo = document.querySelector<HTMLElement>('[role=tabpanel] [role=combobox]')!
+      combo.focus()
+      await ui.key('End', combo)
+      return { first, last: link() }
+    }, params('s3'))
+    expect(result).toEqual({ first: 'https://x/?24 hours', last: 'https://x/?7 days' })
+  }, 30_000)
+  it('shows the address for users that the access control list names', async () => {
+    const text = await onPage('info', 'authenticated', async () => {
+      ui.handlers['files.urls'] = async () => [{ kind: 'authenticated', url: 'https://storage.cloud.google.com/b/index.html', label: 'Authenticated URL' }]
+      await ui.wait(200)
+      await ui.press('ACL')
+      await ui.wait(200)
+      return ui.text()
+    }, params('general'))
+    expect(text).toContain('https://storage.cloud.google.com/b/index.html')
+  }, 30_000)
   it('changes only the touched permission bits', async () => {
     const calls = await onPage('info', 'permissions', async () => {
       await ui.wait(200)

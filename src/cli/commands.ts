@@ -4,11 +4,11 @@ import type { ExistsAction, PathRef, RemoteItem, SyncAction, TransferRoot } from
 import { BackendError, toBackendError } from '../core/errors.ts'
 import { sanitizeLocalName } from '../core/transfer/index.ts'
 import { throwIfAborted } from '../core/util/async.ts'
-import { basename, dirname, isDescendant, isFolder, joinPath, refOf } from '../core/util/paths.ts'
+import { isDescendant, isFolder, joinPath, normalizePath, refOf, volumeOf } from '../core/util/paths.ts'
 import { emptyStream } from '../core/util/streams.ts'
 import { createCustomOriginCdn } from '../protocols/cdn/index.ts'
 import { customOrigin } from '../engine/capabilities.ts'
-import { deleteTree, listFolder, moveTree } from '../engine/tree.ts'
+import { deleteTree, moveTree } from '../engine/tree.ts'
 import { SYNC_ACTIONS, UsageError } from './arguments.ts'
 import type { Command } from './arguments.ts'
 import { defaultDirection } from './context.ts'
@@ -26,34 +26,39 @@ function literal({ url, target }: Opened): void { if (target.pattern) throw new 
 
 // ---- listings
 
-/** A vault holds only a few files at its top; more than this is no vault and is printed as it arrives. */
+/** A vault holds only a few files at its top; a longer listing is no vault and is printed as it arrives. */
 const VAULT_LIMIT = 1000
 
 const list = (long: boolean): Run => async (context, args) => {
-  const { terminal } = context, { target, server } = await one(context, args)
+  const { terminal, signal } = context, { target, server } = await one(context, args)
   const print = async (items: RemoteItem[]) => {
-    for (const item of items) await terminal.print(long ? formatLong(item, terminal.name) : terminal.name(item.name) + (isFolder(item) ? '/' : ''))
+    for (const item of items) { throwIfAborted(signal); await terminal.print(long ? formatLong(item, terminal.name) : terminal.name(item.name) + (isFolder(item) ? '/' : '')) }
   }
-  const sorted = (items: RemoteItem[]) => items.sort((a, b) => a.name < b.name ? -1 : 1)
   if (target.pattern) return print(await server.expand(target))
-  const item = await server.find(await server.path(target), { folder: target.folder })
-  if (!isFolder(item) && item.linkTargetType !== 'directory') return print([item])
+  const folder = await server.find(await server.path(target), { folder: target.folder })
+  if (!isFolder(folder) && folder.linkTargetType !== 'directory') return print([folder])
 
-  const show = async (): Promise<void> => {
-    const first: RemoteItem[] = []
-    let streaming = false
+  async function show(): Promise<void> {
+    let streaming = false, failure: unknown
     const items = await server.remote.use(async s => {
-      for await (const chunk of s.features.list(item, { signal: context.signal })) {
-        throwIfAborted(context.signal)
-        if (streaming) { await print(chunk); continue }
-        first.push(...chunk)
-        if (first.length > VAULT_LIMIT) { streaming = true; await print(first.splice(0)) }
+      const first: RemoteItem[] = []
+      try {
+        for await (const chunk of s.features.list(folder, { signal })) {
+          if (streaming) { await print(chunk); continue }
+          for (const item of chunk) first.push(item)
+          if (first.length > VAULT_LIMIT) { streaming = true; await print(first) }
+        }
+      } catch (e) {
+        // Another attempt would print everything twice.
+        if (!streaming) throw e
+        failure = e
       }
       return first
     })
+    if (failure) throw failure
     if (streaming) return
-    if (await server.detected(item, items)) return show()
-    await print(sorted(items))
+    if (await server.detected(folder, items)) return show()
+    await print(items.sort((a, b) => a.name < b.name ? -1 : 1))
   }
   await show()
 }
@@ -83,6 +88,7 @@ const upload: Run = async (context, args) => {
   const opened = await one(context, args)
   literal(opened)
   const { target, server } = opened
+  if (locals.filter(l => l.isFolder && l.folder).length > 1) throw new UsageError('Only one folder can be uploaded without its name. Leave out the / at the end of the others')
   if (locals.length > 1 && !target.folder) throw new UsageError(`Several files need a remote folder: ${args[0]}/`)
   const path = await server.path(target)
   // Something below the folder is written, so that the folder itself may be the vault.
@@ -122,12 +128,14 @@ async function pair(context: Context, args: string[]) {
     if (source.path === path) throw new UsageError('Source and target are the same')
     if (isDescendant(path, source.path)) throw new UsageError('A folder cannot be placed into itself')
   }
+  await to.server.prepare(path)
+  const { vault } = context.options
+  if (vault !== undefined && !from.server.unlocked && !to.server.unlocked) throw new UsageError(`Neither the source nor the target is in the vault ${vault}`)
   return { from: from.server, to: to.server, source, target: to.server.ref(path, isFolder(source) ? 'directory' : 'file') }
 }
 
 const copy: Run = async (context, args) => {
   const { from, to, source, target } = await pair(context, args)
-  await to.prepare(target.path)
   await transfer(context, { kind: 'copy', server: from, target: to, roots: [{ remote: refOf(source), target }], ...existsAction(context) })
 }
 
@@ -138,13 +146,13 @@ const move: Run = async (context, args) => {
   if (from !== to) throw new UsageError('Files can only be moved on one server. Use --copy, then --delete')
   const existing = await from.look(target.path)
   // On servers that ignore case, a new spelling leads to the file itself.
-  const same = existing && !from.pool.descriptor.caseSensitive && source.path.toLowerCase() === target.path.toLowerCase()
+  const same = !from.pool.descriptor.caseSensitive && source.path.toLowerCase() === target.path.toLowerCase()
   if (existing && !same) {
     const { existing: action } = context.options
     if (action === 'skip') return info(context, `${printable(target.path)} exists, nothing was moved`)
     if (action === 'cancel' || (action === undefined && !await mayReplace(context, target.path))) throw new BackendError('conflict', 'The target already exists', { path: target.path })
   }
-  await moveTree(from.remote, source, target, existing !== undefined && !same)
+  await moveTree(from.remote, source, target, { overwrite: existing !== undefined && !same, same })
   info(context, `Moved ${printable(source.path)} to ${printable(target.path)}`)
 }
 
@@ -156,7 +164,8 @@ async function mayReplace({ options, terminal, prompts, signal }: Context, path:
 
 const remove: Run = async (context, args) => {
   const { target, server } = await one(context, args)
-  if (!target.pattern && (target.path === undefined || /^(~|\/)$/.test(target.path))) throw new UsageError('The home folder and the top of a server cannot be deleted. Choose a file or folder')
+  const { path = '~', descriptor } = target
+  if (!target.pattern && ['~', '/', normalizePath(descriptor.defaultPath ?? '')].includes(path)) throw new UsageError('The home folder and the top of a server cannot be deleted. Choose a file or folder')
   let items: RemoteItem[]
   if (target.pattern) {
     const found = await server.expand(target)
@@ -219,26 +228,26 @@ const editFile: Run = async (context, args) => {
 const purge: Run = async (context, args) => {
   const { target, server } = await one(context, args), { signal, sessions } = context
   const files = target.pattern ? (await server.expand(target)).map(refOf) : [server.ref(await server.path(target), target.folder ? 'directory' : 'file')]
-  const { host, descriptor } = server.pool
-  const custom = await server.remote.use(async s => !s.features.cdn && customOrigin(descriptor, s.features))
+  const { descriptor } = server.pool, host = { ...server.pool.host, defaultPath: target.documentRoot ?? '/' }
+  const custom = await server.remote.use(async s => customOrigin(descriptor, s.features))
   const own = custom ? createCustomOriginCdn({ host, descriptor, context: await sessions.context(host, descriptor) }) : undefined
+  const bucket = volumeOf(files[0]!.path)
+  if (!own && descriptor.volumesAtRoot && !bucket) throw new UsageError(`Choose a bucket, for example ${args[0]}bucket/`)
+  const volume: PathRef = own ? { path: host.defaultPath, type: 'directory' } : { path: `/${bucket}`, type: 'volume' }
+  let purged = 0
   try {
-    const purged = await server.remote.use(async s => {
+    await server.remote.use(async s => {
       const cdn = own ?? s.features.cdn
       if (!cdn?.purge) throw new BackendError('unsupported', 'There is no content delivery network for this server')
-      const volume: PathRef = own ? { path: '/', type: 'directory' } : { path: '/' + files[0]!.path.split('/')[1]!, type: 'volume' }
-      if (volume.path === '/' && !own) throw new UsageError('Choose a bucket, for example s3:/bucket/')
-      let count = 0
-      // One bucket may be behind several distributions.
-      for (const method of cdn.methods(volume)) {
-        if (method === 'website' || !(await cdn.read(volume, method, { signal })).id) continue
+      // One bucket may be behind several distributions; its website endpoint has no cache.
+      for (const method of cdn.methods(volume).filter(m => m !== 'website')) {
+        if (!(await cdn.read(volume, method, { signal })).id) continue
         await cdn.purge(volume, method, files, { signal })
-        count++
+        purged++
       }
-      return count
     })
-    if (!purged) throw new BackendError('not-found', 'There is no distribution for this server')
-  } finally { await own?.close() }
+  } finally { own?.close() }
+  if (!purged) throw new BackendError('not-found', 'There is no distribution for this server')
   info(context, `Invalidated ${files.length === 1 ? printable(files[0]!.path) : `${files.length} files`}`)
 }
 

@@ -9,6 +9,9 @@ export const integer = (min: number, max: number): Validator => text =>
 export const decimal = (min: number, max: number): Validator => text =>
   /^-?\d+(\.\d+)?$/.test(text.trim()) && Number(text) >= min && Number(text) <= max ? undefined : t('Enter a number between {0} and {1}.', min, max)
 
+/** Also accepts no value. */
+export const optional = (validate: Validator): Validator => text => text.trim() ? validate(text) : undefined
+
 export const number: Validator = text => /^-?\d+(\.\d+)?$/.test(text.trim()) ? undefined : t('Enter a number.')
 
 export const regex: Validator = text => {

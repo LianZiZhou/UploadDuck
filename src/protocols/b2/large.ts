@@ -49,6 +49,12 @@ export async function cancel(b2: B2Services, fileId: string, signal?: AbortSigna
   await b2.client.call('b2_cancel_large_file', { fileId }, { ...(signal && { signal }) })
 }
 
+/** Removes what a failed operation has stored. Its error matters more, and nobody waits for this after canceling. */
+export async function giveUp(b2: B2Services, fileId: string, signal?: AbortSignal): Promise<void> {
+  const done = cancel(b2, fileId).catch(() => undefined)
+  if (!signal?.aborted) await done
+}
+
 export function multipartFeature(b2: B2Services): MultipartFeature {
   const { minimumPartSize } = b2.client.authorization
   const toUpload = (file: PathRef, started: B2File): MultipartUpload => ({ id: started.fileId, file: { path: file.path, type: 'file' }, createdAt: Number(started.uploadTimestamp) })
@@ -73,7 +79,7 @@ export function multipartFeature(b2: B2Services): MultipartFeature {
         uploads.push(...page.files.filter(f => f.fileName === key).map(f => toUpload(file, f)))
         startFileId = page.nextFileId
       } while (startFileId)
-      return uploads.reverse()
+      return uploads.sort((a, b) => b.createdAt! - a.createdAt!)
     },
 
     async uploadPart(upload, number, source, { size, checksum, signal }) {

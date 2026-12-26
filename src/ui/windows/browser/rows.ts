@@ -32,9 +32,12 @@ function entriesOf(items: RemoteItem[], sort: Sort): { key: string; item: Remote
   const cached = sorted.get(items)
   if (cached && cached.sort.column === sort.column && cached.sort.ascending === sort.ascending) return cached.entries
   const seen = new Set<string>()
+  const once = new Set<string>(), twins = new Set<string>()
+  for (const { path, attributes } of items) if (!attributes.previousVersion) { if (once.has(path)) twins.add(path); else once.add(path) }
   const entries = sortItems(items, sort).map((item, i) => {
     let key = item.attributes.previousVersion ? `${item.path}\0${item.versionId ?? item.attributes.modified ?? i}` : item.path
-    if (seen.has(key)) key = `${key}\0${item.fileId ?? item.versionId ?? i}`
+    // Must not depend on the order: the selection would move to the other file when the list is sorted again.
+    if (twins.has(key)) key = `${key}\0${item.fileId ?? item.versionId ?? i}`
     if (seen.has(key)) key = `${key}\0${i}`
     seen.add(key)
     return { key, item }

@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import type { DragEvent, KeyboardEvent } from 'react'
 import { t } from '../../../shared/i18n.ts'
-import { ListView, showContextMenu } from '../../kit/index.ts'
+import { fileName, ListView, showContextMenu } from '../../kit/index.ts'
 import type { Column } from '../../kit/index.ts'
 import { columnById, parseColumns, serializeWidths } from './columns.ts'
 import { useController, usePrefs, useSession } from './context.ts'
@@ -38,7 +38,7 @@ export function FilesView({ source }: { source: MenuSource }) {
     const spec = columnById(id)!
     return {
       id, width, label: t(spec.label), sortable: true, minWidth: 30, ...(spec.align && { align: spec.align }), editText: r => r.item.name,
-      render: id !== 'name' ? r => spec.text(r.item) : r => <>{r.label ?? displayName(r.item)}{r.loading && <span className="ub-muted"> {t('(loading...)')}</span>}</>,
+      render: id !== 'name' ? r => spec.text(r.item) : r => <>{fileName(r.label ?? displayName(r.item))}{r.loading && <span className="ub-muted"> {t('(loading...)')}</span>}</>,
     }
   }), [prefs['browser.columns'], widths])
 

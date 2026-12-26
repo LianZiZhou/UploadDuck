@@ -106,6 +106,15 @@ describe('createSessionFactory', () => {
     const impatient = AbortSignal.timeout(5)
     expect(await Promise.all([run(flaky), run(flaky, impatient), run(flaky)])).toEqual(['connection-lost', 'canceled', 'ok'])
   })
+  it('closes a connection that is established although the caller has left', async () => {
+    const { sessions, preferences, log, server } = setup()
+    let answer = (_: Credentials) => {}
+    const pool = createSessionPool({ host, descriptor, factory: sessions.scoped({ prompts: testPrompts({ login: () => new Promise(r => { answer = r }) }) }), size: 1, preferences, log })
+    await expect(pool.use(async () => undefined, { signal: AbortSignal.timeout(20) })).rejects.toMatchObject({ code: 'canceled' })
+    answer({ password: 'secret' })
+    await new Promise(r => setTimeout(r, 30))
+    expect(server.sessions).toBe(0)
+  })
   it('connects to the server of the provider, whatever a bookmark file says', async () => {
     const fixed = { ...descriptor, hostnameConfigurable: false, portConfigurable: false, defaultHostname: 'api.provider.test', defaultPort: 443 }
     const logins: Host[] = []
@@ -115,7 +124,7 @@ describe('createSessionFactory', () => {
     const session = await sessions.scoped({ initial: { host: evil, credentials: { username: 'joe', password: 'secret' } } })(evil)
     expect(session.host).toMatchObject({ hostname: 'api.provider.test', port: 443 })
     await session.connect()
-    expect(logins).toEqual([{ ...evil, custom: { found: 'x' } }])
+    expect(logins).toEqual([{ ...evil, hostname: 'api.provider.test', port: 443, custom: { found: 'x' } }])
     const right = testHost(fixed, { hostname: 'API.provider.test' })
     expect((await sessions(right)).host).toBe(right)
   })

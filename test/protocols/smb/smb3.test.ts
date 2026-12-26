@@ -253,8 +253,10 @@ else {
       await using({}, async ({ session }) => {
         await expect(session.features.write!(file('/data/size'), bufferStream('abc'), { size: 4 })).rejects.toMatchObject({ code: 'interoperability' })
         await expect(session.features.write!(file('/data/size'), bufferStream(randomBytes(MiB)), { size: MiB + 1 })).rejects.toMatchObject({ code: 'interoperability' })
-        const broken = Readable.from((async function* () { yield randomBytes(3 * MiB); throw Object.assign(new Error('disk'), { code: 'EIO' }) })())
-        await expect(session.features.write!(file('/data/broken'), broken, {})).rejects.toMatchObject({ code: 'local-io' })
+        const broken = () => Readable.from((async function* () { yield randomBytes(3 * MiB); throw Object.assign(new Error('disk'), { code: 'EIO' }) })())
+        await expect(session.features.write!(file('/data/broken'), broken(), {})).rejects.toMatchObject({ name: 'BackendError', code: 'local-io' })
+        const small = Readable.from((async function* () { yield Buffer.from('x'); throw Object.assign(new Error('disk'), { code: 'EIO' }) })())
+        await expect(session.features.write!(file('/data/broken'), small, { size: 2 })).rejects.toMatchObject({ name: 'BackendError', code: 'local-io' })
       })
     })
     it('reports a full disk', async () => {

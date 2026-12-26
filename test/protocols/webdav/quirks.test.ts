@@ -162,7 +162,8 @@ describe('listings', () => {
     expect(await names('/d', './', 'x', 'y/', '../d/z')).toEqual(['/d/x', '/d/y', '/d/z'])
     expect(await names('/', '/', '/x', 'http://host/')).toEqual(['/x'])
     expect(parseHref('http://host', new URL('http://host/a/'))).toMatchObject({ path: '/', exact: true })
-    expect(parseHref('/a/%2E%2E/b%2Fc', new URL('http://host/'))).toMatchObject({ path: '/a/%2E%2E/b%2Fc', exact: false })
+    // RFC 3986, section 6.2.2.3: encoded dots are dots, an encoded slash is not a slash.
+    expect(parseHref('/a/%2E%2E/b%2Fc', new URL('http://host/'))).toMatchObject({ path: '/b%2Fc', exact: false })
     expect(await names('/dav/docs', '/internal/docs/', '/internal/docs/x', '/internal/docs/deep/er')).toEqual(['/dav/docs/x'])
     expect(await names('/d', '/d/x')).toEqual(['/d/x'])
   })
@@ -199,9 +200,12 @@ describe('listings', () => {
   it('keeps names in legacy character sets usable in all sessions', async () => {
     const mock = await startMock((req, res) => {
       if (req.method === 'GET') return void res.writeHead(req.url === '/gr%fcn/%80.txt' ? 200 : 404).end('data')
+      if (req.url === '/') return multistatus(res, [{ href: '/', folder: true }, { href: '/gr%fcn/', folder: true }])
+      if (req.url !== '/gr%fcn/') return void res.writeHead(404)
       multistatus(res, [{ href: '/gr%fcn/', folder: true }, { href: '/gr%fcn/%80.txt' }])
     })
     const { session } = await openSession(mock.port), { session: other } = await openSession(mock.port)
+    expect((await listAll(session, folder('/'))).map(i => i.path)).toEqual(['/grün'])
     const items = await listAll(session, folder('/grün'))
     expect(items.map(i => i.path)).toEqual(['/grün/€.txt'])
     expect((await readAll(await other.features.read(file('/grün/€.txt')))).toString()).toBe('data')
@@ -380,17 +384,6 @@ describe('transfers', () => {
     }
     expect(connections).toBe(0)
     await session.close()
-  })
-  it('notices when Content-Range was ignored', async () => {
-    let size = 100, puts = 0
-    const mock = await startMock((req, res) => {
-      if (req.method === 'PUT') { puts++; size = req.body.length; return void res.writeHead(204) }
-      multistatus(res, [{ href: req.url!, folder: req.url === '/', props: `<D:getcontentlength>${size}</D:getcontentlength>` }])
-    })
-    const { session } = await openSession(mock.port)
-    for (let i = 0; i < 2; i++) await expect(session.features.write!(file('/x'), bufferStream('tail'), { size: 4, append: true, offset: 100 })).rejects.toMatchObject({ code: 'unsupported' })
-    expect(puts).toBe(1)
-    await session.close(); await mock.stop()
   })
   it('closes everything', async () => {
     await s.close()

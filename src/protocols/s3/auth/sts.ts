@@ -2,6 +2,7 @@ import type { XmlNode } from '../../../core/net/xml.ts'
 import { child, textOf } from '../../../core/net/xml.ts'
 import { BackendError } from '../../../core/errors.ts'
 import { awsCall, awsCodeOf } from './client.ts'
+import { localTime } from './clock.ts'
 import { endpointOf } from './endpoints.ts'
 import type { AuthEnv, AwsCredentials } from './types.ts'
 
@@ -9,7 +10,7 @@ export interface StsOptions { region?: string; signal?: AbortSignal }
 export interface Mfa { serial: string; code: string }
 export interface RoleRequest { roleArn?: string; sessionName: string; durationSeconds?: string; externalId?: string; policy?: string }
 
-async function sts(env: AuthEnv, action: string, params: Record<string, string | undefined>, options: StsOptions, credentials?: AwsCredentials): Promise<XmlNode> {
+async function sts(env: AuthEnv, action: string, params: Record<string, string | undefined>, options: StsOptions, credentials?: AwsCredentials): Promise<{ result: XmlNode; url: string }> {
   const { url, region } = endpointOf('sts', options.region, env.context.options)
   const body = new URLSearchParams({ Action: action, Version: '2011-06-15' })
   for (const [k, v] of Object.entries(params)) if (v) body.set(k, v)
@@ -19,16 +20,16 @@ async function sts(env: AuthEnv, action: string, params: Record<string, string |
   }, r => r.xml())
   const result = child(root, `${action}Result`)
   if (!result) throw new BackendError('interoperability', `Unexpected response to ${action}`)
-  return result
+  return { result, url }
 }
 
-function credentialsIn(result: XmlNode): AwsCredentials {
+function credentialsIn({ result, url }: { result: XmlNode; url: string }): AwsCredentials {
   const node = child(result, 'Credentials')
   const accessKeyId = textOf(node, 'AccessKeyId')
   const secretAccessKey = textOf(node, 'SecretAccessKey')
   if (!accessKeyId || !secretAccessKey) throw new BackendError('interoperability', 'The security token service returned no credentials')
   const sessionToken = textOf(node, 'SessionToken')
-  const expiresAt = Date.parse(textOf(node, 'Expiration') ?? '')
+  const expiresAt = localTime(Date.parse(textOf(node, 'Expiration') ?? ''), url)
   return { accessKeyId, secretAccessKey, ...(sessionToken && { sessionToken }), ...(Number.isFinite(expiresAt) && { expiresAt }) }
 }
 
@@ -49,15 +50,16 @@ export async function assumeRoleWithWebIdentity(env: AuthEnv, token: string, rol
 
 /** Virtual MFA devices are named after their user by default. Also proves that the access key works before a code is asked for. */
 export async function suggestMfaDevice(env: AuthEnv, credentials: AwsCredentials, options: StsOptions): Promise<string | undefined> {
-  const arn = textOf(await sts(env, 'GetCallerIdentity', {}, options, credentials), 'Arn') ?? ''
+  const arn = textOf((await sts(env, 'GetCallerIdentity', {}, options, credentials)).result, 'Arn') ?? ''
   const [, account, user] = /^(arn:[\w-]+:iam::\d+):user\/(?:.*\/)?([^/]+)$/.exec(arn) ?? []
   return account && `${account}:mfa/${user}`
 }
 
-/** The device code was mistyped, reused or has rolled over. */
-export function isWrongMfaCode(e: unknown): boolean {
-  return /^(AccessDenied|ValidationError)/.test(awsCodeOf(e) ?? '') && /MultiFactorAuthentication failed|tokenCode/i.test((e as Error).message)
-}
+/**
+ * The device code was mistyped, reused or has rolled over, or the device does not belong to the user. STS has no code of its
+ * own for that. When it denies access for another reason, the user reads it in the next prompt.
+ */
+export function isMfaRejected(e: unknown): boolean { return awsCodeOf(e) === 'AccessDenied' }
 
 /** Characters permitted in a role session name, 2 to 64 of them. */
 export function sessionName(value: string | undefined): string {

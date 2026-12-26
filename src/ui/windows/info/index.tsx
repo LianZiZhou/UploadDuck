@@ -71,7 +71,7 @@ export function InfoWindow({ params }: { id: string; params: WindowParams }) {
         <div style={{ flex: '1 1 0', minHeight: 0, padding: 8, display: 'flex', flexDirection: 'column' }}>
           {browser && tabs.length > 0 ? (
             <Tabs value={tab} tabs={tabs.map(id => ({ id, label: id === 's3' ? browser.descriptor.name : t(TABS[id].label) }))} onChange={id => setWanted(id as InfoTab)} style={{ flex: '1 1 0', minHeight: 0 }}>
-              {info.data ? <Content key={`${tab}\n${selectionKey(items)}`} browser={browser} items={items} data={info.data} info={info} onItems={setItems} />
+              {info.data ? <Content key={`${tab}\n${selectionKey(items)}`} browser={browser} items={items} data={info.data} info={info} onItems={renamed => setItems(now => selectionKey(now) === selectionKey(items) ? renamed : now)} />
                 : info.error !== undefined ? <Failure error={info.error} onRetry={info.reload} /> : null}
             </Tabs>
           ) : <div className="ud-text" style={{ margin: 'auto' }}>{browser ? t('No files selected') : t('Not connected')}</div>}

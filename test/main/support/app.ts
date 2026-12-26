@@ -52,6 +52,7 @@ export async function launch(dir: string, home: string, args: string[] = []): Pr
     a.removeAsDefaultProtocolClient = record('removeAsDefaultProtocolClient', true) as never
     shell.openExternal = record('openExternal', Promise.resolve()) as never
     shell.openPath = record('openPath', Promise.resolve('')) as never
+    shell.trashItem = record('trashItem', Promise.resolve()) as never
     shell.showItemInFolder = record('showItemInFolder', undefined) as never
     dialog.showMessageBox = record('showMessageBox', Promise.resolve({ response: 0, checkboxChecked: false })) as never
     dialog.showOpenDialog = record('showOpenDialog', Promise.resolve({ canceled: false, filePaths: ['C:\\chosen.txt'] })) as never

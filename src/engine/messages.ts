@@ -21,6 +21,8 @@ export interface PlatformMethods {
   notify(title: string, body: string, options?: { transferId?: string }): Promise<void>
   resolveSystemProxy(url: string): Promise<string>
   setProgress(fraction: number | undefined, activeTransfers: number): Promise<void>
+  /** Rejects when the system cannot move the file to its trash; it is still there then. */
+  trash(path: string): Promise<void>
   encrypt(plain: string): Promise<string>
   decrypt(cipher: string): Promise<string>
 }

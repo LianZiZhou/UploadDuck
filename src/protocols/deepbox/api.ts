@@ -4,7 +4,7 @@ import { BackendError, httpStatusToCode, toBackendError } from '../../core/error
 import { HttpClient, rangeHeader } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
 import { sleep } from '../../core/util/async.ts'
-import { BearerTokens, hideRequestPath, httpError, parseFields, rangeOf, withTranscript } from '../storegate/shared.ts'
+import { BearerTokens, checkedUrl, hideRequestPath, httpError, parseFields, rangeOf, withTranscript } from '../storegate/shared.ts'
 import type { Download, LogEntry, Pagination } from './types.ts'
 
 /** Largest page of a listing. */
@@ -21,8 +21,10 @@ export class DeepBoxApi {
   readonly #tokens: BearerTokens
   readonly #http: HttpClient
   readonly #storage: HttpClient
+  readonly #secure: boolean
 
   constructor(host: Host, descriptor: ProtocolDescriptor, context: SessionContext) {
+    this.#secure = descriptor.secure
     this.#tokens = new BearerTokens(host, descriptor, context)
     this.#http = new HttpClient({
       context, mapError,
@@ -71,7 +73,7 @@ export class DeepBoxApi {
     try {
       const response = await this.request({ resource: `nodes/${nodeId}/downloadUrl`, query: { acceptMessageIds: ACCEPTED }, ...(signal && { signal }) })
       const text = await response.text()
-      return checkUrl(text.startsWith('"') ? JSON.parse(text) : text)
+      return this.#checked(text.startsWith('"') ? JSON.parse(text) : text)
     } catch (e) {
       // Without the right to direct downloads the file has to be prepared first.
       const error = toBackendError(e)
@@ -90,21 +92,20 @@ export class DeepBoxApi {
       if (issues) throw issues
       await sleep(delay, signal)
       download = await this.json<Download>({ resource: `downloads/${download.downloadId}/status`, query: { acceptMessageIds: ACCEPTED }, ...(signal && { signal }) })
+      // It does not come later: the server holds it back because of an issue that is not accepted above.
+      if (download.status.startsWith('ready') && !download.downloadUrl) throw scanError(download.logEntries) ?? new BackendError('access-denied', `DeepBox does not allow to download this file: ${download.logEntries.map(e => e.info || e.messageId).join(', ')}`)
     }
-    return checkUrl(download.downloadUrl)
+    return this.#checked(download.downloadUrl)
   }
+
+  #checked(address: unknown): string { return checkedUrl(address, this.#secure, 'DeepBox').href }
 
   async download(nodeId: string, offset: number, length: number | undefined, signal?: AbortSignal): Promise<Readable> {
     const url = await this.downloadUrl(nodeId, signal)
     const range = rangeHeader(offset, length)
     const response = await this.#storage.request({ url, noAuth: true, allow: [416], ...(range && { headers: { range } }), ...(signal && { signal }) })
-    return rangeOf(response, offset, length, signal)
+    return rangeOf(response, { offset, length, signal })
   }
-}
-
-function checkUrl(value: unknown): string {
-  if (typeof value !== 'string' || !URL.canParse(value)) throw new BackendError('interoperability', 'DeepBox did not return a download address')
-  return value
 }
 
 function scanError(entries: Pick<LogEntry, 'messageId'>[]): BackendError | undefined {

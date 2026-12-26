@@ -1,14 +1,16 @@
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { parsePlist } from '../../../src/core/plist/index.ts'
 import { compareTime } from '../../../src/core/transfer/compare.ts'
 import { DigestSet, Journal } from '../../../src/core/transfer/journal.ts'
 import { originUrl, whereFroms, zoneIdentifier } from '../../../src/core/transfer/marks.ts'
 import { numbered, renamed, sanitizeLocalName, temporaryName } from '../../../src/core/transfer/names.ts'
-import { SpeedMeter } from '../../../src/core/transfer/progress.ts'
+import { Progress, SpeedMeter } from '../../../src/core/transfer/progress.ts'
 import { Slots } from '../../../src/core/transfer/slots.ts'
 import { Spool } from '../../../src/core/transfer/spool.ts'
+import { meter } from '../../../src/core/transfer/streams.ts'
 import { Throttle } from '../../../src/core/transfer/throttle.ts'
 import { relativeLink } from '../../../src/core/transfer/walk.ts'
 import { testHost } from '../../support/context.ts'
@@ -112,6 +114,18 @@ describe('throttle', () => {
     expect(performance.now() - change).toBeLessThan(50)
     expect(throttle.take(1e9)).toBeUndefined()
   })
+})
+
+it('does not collect listeners while an upload waits for a slow server', async () => {
+  const progress = new Progress(), signal = new AbortController().signal, throttle = new Throttle()
+  const source = Readable.from((function* () { for (let i = 0; i < 200; i++) yield Buffer.alloc(300_000) })(), { objectMode: false })
+  const data = meter(source, progress.begin('x'), { signal, throttle: () => throttle })
+  await data.ready()
+  let most = 0, bytes = 0
+  for await (const chunk of data.stream as AsyncIterable<Buffer>) { bytes += chunk.length; most = Math.max(most, data.stream.listenerCount('close') + data.stream.listenerCount('drain')) }
+  expect([bytes, progress.transferred]).toEqual([60_000_000, 60_000_000])
+  expect(most).toBeLessThan(8)
+  data.close()
 })
 
 it('hands out slots in order, also after the limit and waiting callers change', async () => {

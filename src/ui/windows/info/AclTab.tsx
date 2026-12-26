@@ -1,9 +1,9 @@
-import { useState } from 'react'
-import type { AclEntry } from '../../../core/contracts/index.ts'
+import { useEffect, useState } from 'react'
+import type { AclEntry, UrlEntry } from '../../../core/contracts/index.ts'
 import { isFolder } from '../../../core/util/paths.ts'
 import { t } from '../../../shared/i18n.ts'
 import { Button, ComboBox, Field, ListView, TextBox } from '../../kit/index.ts'
-import { LABEL, showButtonMenu, Unsupported, type TabProps } from './controls.tsx'
+import { LABEL, showButtonMenu, Unsupported, UrlRow, type TabProps } from './controls.tsx'
 import { completeEntries } from './model.ts'
 import { useEdited } from './useInfo.ts'
 
@@ -13,6 +13,12 @@ export function AclTab({ browser, items: refs, data, info }: TabProps) {
   const acl = data.acl
   const [entries, setEntries] = useEdited(acl?.value.entries ?? [], info.epoch)
   const [selected, setSelected] = useState(0)
+  // Only users named in the list can open this address, after a login in the web browser.
+  const [link, setLink] = useState<UrlEntry>()
+  const file = data.items.length === 1 && !isFolder(data.items[0]!) ? data.items[0] : undefined
+  useEffect(() => {
+    if (file) window.duck.engine.call('files.urls', browser.id, file).then(urls => setLink(urls.find(u => u.kind === 'authenticated')), () => {})
+  }, [file?.path])
   if (!acl) return <Unsupported />
   const { roles, grantees } = acl
   const entry = entries[selected]
@@ -40,6 +46,7 @@ export function AclTab({ browser, items: refs, data, info }: TabProps) {
   }
   return (
     <div className="ud-stack">
+      {link && <Field label={t('Authenticated URL:')} labelWidth={LABEL}><UrlRow entry={link} /></Field>}
       {acl.value.canned && <div>{t('Predefined access control list: {0}', acl.value.canned)}</div>}
       <ListView<Row> style={{ height: 150 }} rows={entries.map((e, index) => ({ entry: e, index }))} rowKey={r => String(r.index)} emptyText={t('No permissions')}
         icon={r => ({ name: 'key', ...(r.entry.editable === false && { badge: 'readonly' }) })}

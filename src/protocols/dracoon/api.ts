@@ -1,6 +1,8 @@
 import type { SessionContext } from '../../core/contracts/index.ts'
 import { HttpClient } from '../../core/net/http.ts'
-import type { HttpClientOptions } from '../../core/net/http.ts'
+import type { HttpClientOptions, HttpRequest } from '../../core/net/http.ts'
+import { runOnce } from '../../core/util/async.ts'
+import type { RetryOptions } from '../../core/util/async.ts'
 import { mapError } from './errors.ts'
 import type { ApiError } from './errors.ts'
 import type { EncryptedKey, PublicKeyContainer } from './crypto.ts'
@@ -73,6 +75,14 @@ export function createClient(context: SessionContext, options: Omit<HttpClientOp
   const { login, hostKeys, trust, options: reader, connector, oauth, log, userAgent } = context
   const transcript: SessionContext['transcript'] = (kind, line) => context.transcript(kind, line.replace(PATH_TOKEN, '$1********'))
   return new HttpClient({ ...options, context: { login, hostKeys, trust, options: reader, connector, oauth, log, userAgent, transcript }, mapError })
+}
+
+/** Sends a change that must not simply be repeated. After a lost answer `done` finds out whether the server has executed it. */
+export async function sendOnce(http: HttpClient, request: HttpRequest, done: () => Promise<boolean>): Promise<void> {
+  await runOnce(() => http.send({ ...request, retries: 0 }).then(() => true), async () => await done() || undefined, retryOptions(http, request.signal))
+}
+export function retryOptions(http: HttpClient, signal?: AbortSignal): RetryOptions {
+  return { retries: http.context.options.getNumber('connection.retry', 2), ...(signal && { signal }) }
 }
 
 /** All pages of a list. */

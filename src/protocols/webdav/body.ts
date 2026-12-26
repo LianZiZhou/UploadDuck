@@ -3,63 +3,27 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pipeline as finish, Readable, Transform } from 'node:stream'
+import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { abortable } from '../../core/util/streams.ts'
 
 /**
- * Content of one upload. A one-shot stream can be sent as long as nothing was read from it, which is the normal case after
- * challenges, redirects and stale connections when the server supports `Expect: 100-continue`.
+ * Lets the HTTP client repeat a request with a one-shot stream as long as nothing was read from it, which is the normal
+ * case for challenges, redirects and stale connections when the server supports `Expect: 100-continue`.
  */
-export class UploadBody {
-  readonly #source: Readable | (() => Readable)
-  readonly #size: number | undefined
+export class OnceBody {
+  readonly #source: Readable
   /** Time of the first use. */
   startedAt: number | undefined
-  /** A one-shot stream was requested again after it had been sent. */
+  /** The content was requested again after it had been sent. */
   exhausted = false
-  /** The connection has taken over all of the content. */
-  complete = false
-
-  constructor(source: Readable | (() => Readable), size?: number) { this.#source = source; this.#size = size }
-
+  constructor(source: Readable) { this.#source = source }
   readonly open = (): Readable => {
-    const source = typeof this.#source === 'function' ? this.#source() : this.#source
-    if (this.startedAt !== undefined && source === this.#source) {
-      this.exhausted = true
-      return new Readable({ read() { this.destroy(interrupted()) } })
-    }
-    this.startedAt ??= Date.now()
-    this.complete = false
-    return exactly(source, this.#size, () => { this.complete = true })
+    if (this.startedAt === undefined) { this.startedAt = Date.now(); return this.#source }
+    this.exhausted = true
+    return new Readable({ read() { this.destroy(interrupted()) } })
   }
-}
-
-/**
- * Passes on a stream that has to consist of `size` bytes. The end is held back until the source has ended, so that a server never
- * gets a complete file, nor bytes of the next request, from a source that has changed.
- */
-function exactly(source: Readable, size: number | undefined, done: () => void): Readable {
-  let left = size ?? Infinity
-  let last: Buffer | undefined
-  const out = new Transform({
-    transform(chunk: Buffer, _encoding, next) {
-      left -= chunk.length
-      if (left < 0) return next(changed())
-      if (left > 0) return next(null, chunk)
-      last = last ? Buffer.concat([last, chunk]) : chunk
-      next()
-    },
-    flush(next) {
-      if (size !== undefined && left > 0) return next(changed())
-      done()
-      next(null, last)
-    },
-  })
-  // Failures reach the reader through `out`.
-  finish(source, out, () => {})
-  return out
 }
 
 export const changed = (): BackendError => new BackendError('local-io', 'The file has changed during the upload')

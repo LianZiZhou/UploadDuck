@@ -4,19 +4,26 @@ import { HttpClient, basicAuth } from '../../core/net/http.ts'
 import type { HttpRequest } from '../../core/net/http.ts'
 import type { SessionContext } from '../../core/contracts/index.ts'
 import { NO_DISTRIBUTION } from './types.ts'
+import type { Distribution } from './types.ts'
 import type { CdnMethod } from '../../core/contracts/index.ts'
 
-interface Zone { id: string; name: string; status: string; type: string; originurl?: string; cachemaxexpire?: string }
+interface Zone { id: string; name: string; status: string; type: string; originurl?: string; cachemaxexpire?: string; [option: string]: string | null | undefined }
 interface Alias { id: string; name: string; zone_id: string }
 interface Reply<T> { status: string; description?: string; data?: T }
 
 const ENDPOINT = 'https://api.keycdn.com'
+/** The API accepts 64 KB. */
+const BODY_LIMIT = 60_000
+/** Options that give one URL several copies in the cache, of which the API only purges those that are named. */
+const VARIANTS = ['cachekeyscheme', 'cachekeycookie', 'cachekeydevice', 'cachekeywebp', 'cachekeycountry', 'cachebr']
 
 /** Pull zones of a KeyCDN account. `origin` is scheme and host of the web server. */
 export class KeyCdn {
   readonly #http: HttpClient
+  readonly #context: SessionContext
 
   constructor(context: SessionContext, apiKey: string) {
+    this.#context = context
     this.#http = new HttpClient({
       context, baseUrl: context.options.getString('cdn.keycdn.endpoint', '') || ENDPOINT, headers: { authorization: basicAuth(apiKey, ''), accept: 'application/json' },
       mapError: (response, body) => {
@@ -31,7 +38,7 @@ export class KeyCdn {
   close(): void { this.#http.close() }
 
   async #call<T>(request: HttpRequest): Promise<T> {
-    const reply = await this.#http.json<Reply<T>>(request)
+    const reply = await this.#http.json<Reply<T>>({ ...request, redirect: 'manual' })
     if (reply?.status !== 'success') throw new BackendError('interoperability', reply?.description ?? 'Unexpected response of KeyCDN')
     return reply.data as T
   }
@@ -47,19 +54,25 @@ export class KeyCdn {
     return (zonealiases ?? []).filter(a => String(a.zone_id) === String(zone.id))
   }
 
-  async read(origin: string, method: CdnMethod, signal?: AbortSignal): Promise<CdnDistribution> {
+  /**
+   * Without `url`: the host name of a zone is `<name>-<number of the account>.kxcdn.com`, but the API does not tell the
+   * number. A wrong one would lead to the zone of somebody else.
+   */
+  async read(origin: string, method: CdnMethod, signal?: AbortSignal): Promise<Distribution> {
     const zone = await this.#zone(origin, signal)
     if (!zone) return { method, enabled: false, status: NO_DISTRIBUTION, origin, cnames: [] }
     const aliases = await this.#aliases(zone, signal)
     const enabled = zone.status === 'active'
     const minutes = Number(zone.cachemaxexpire)
     return {
-      id: String(zone.id), method, enabled, status: enabled ? 'Deployed' : 'Inactive', origin, url: `https://${zoneHost(zone)}`,
+      id: String(zone.id), method, enabled, status: enabled ? 'Deployed' : 'Inactive', origin,
       cnames: aliases.map(a => a.name), ...(minutes > 0 && { ttl: minutes * 60 }),
+      // The shared certificate is only valid for the host name of the zone.
+      ...(zone.sslcert !== 'custom' && zone.sslcert !== 'letsencrypt' && { insecureNames: true }),
     }
   }
 
-  async write(origin: string, wanted: CdnDistribution, signal?: AbortSignal): Promise<CdnDistribution> {
+  async write(origin: string, wanted: CdnDistribution, signal?: AbortSignal): Promise<Distribution> {
     const options = signal && { signal }
     let zone = await this.#zone(origin, signal)
     if (!zone && !wanted.enabled) return this.read(origin, wanted.method, signal)
@@ -74,18 +87,24 @@ export class KeyCdn {
     }
     const aliases = await this.#aliases(zone, signal)
     const names = new Set(wanted.cnames.map(c => c.trim().toLowerCase()).filter(Boolean))
-    for (const alias of aliases) if (!names.has(alias.name.toLowerCase())) await this.#call({ method: 'DELETE', url: `/zonealiases/${alias.id}.json`, ...options })
     for (const name of names) if (!aliases.some(a => a.name.toLowerCase() === name)) await this.#call({ method: 'POST', url: '/zonealiases.json', json: { name, zone_id: zone.id }, retries: 0, ...options })
+    // Last, so that a site stays online when a new name is refused.
+    for (const alias of aliases) if (!names.has(alias.name.toLowerCase())) await this.#call({ method: 'DELETE', url: `/zonealiases/${alias.id}.json`, ...options })
     return this.read(origin, wanted.method, signal)
   }
 
-  /** Removes files from the cache; `undefined` clears the zone, since KeyCDN cannot address folders. */
+  /** Removes files from the cache, or everything where they cannot be addressed: folders are given as `undefined`. */
   async purge(origin: string, paths: string[] | undefined, signal?: AbortSignal): Promise<void> {
     const zone = await this.#zone(origin, signal)
     if (!zone) throw new BackendError('not-found', 'There is no KeyCDN zone to purge files of.')
-    if (!paths) return void await this.#call({ url: `/zones/purge/${zone.id}.json`, ...(signal && { signal }) })
-    const hosts = [zoneHost(zone), ...(await this.#aliases(zone, signal)).map(a => a.name)]
-    await this.#call({ method: 'DELETE', url: `/zones/purgeurl/${zone.id}.json`, json: { urls: hosts.flatMap(h => paths.map(p => h + p)) }, ...(signal && { signal }) })
+    // Only with this option files are cached under the name of an alias. Otherwise the unknown host name of the zone counts.
+    const single = zone.cachekeyhost === 'enabled' && zone.cacheignorequerystring !== 'disabled' && VARIANTS.every(o => !zone[o] || zone[o] === 'disabled')
+    const urls = paths && single ? (await this.#aliases(zone, signal)).flatMap(a => paths.map(p => a.name + p)) : []
+    if (urls.length && Buffer.byteLength(JSON.stringify({ urls })) <= BODY_LIMIT) {
+      return void await this.#call({ method: 'DELETE', url: `/zones/purgeurl/${zone.id}.json`, json: { urls }, ...(signal && { signal }) })
+    }
+    if (paths) this.#context.transcript('info', 'KeyCDN clears the cache of the whole zone, because single files cannot be addressed')
+    await this.#call({ url: `/zones/purge/${zone.id}.json`, ...(signal && { signal }) })
   }
 }
 
@@ -93,7 +112,5 @@ function description(body: Buffer): string | undefined {
   try { return (JSON.parse(body.toString('utf8')) as Reply<unknown>).description } catch { return undefined }
 }
 
-/** `<name>-<zone id in hex>.kxcdn.com` */
-function zoneHost(zone: Zone): string { return `${zone.name}-${Number(zone.id).toString(16)}.kxcdn.com` }
 /** Up to 20 letters and digits. */
 function zoneName(origin: string): string { return new URL(origin).hostname.replace(/^www\./, '').replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 20) || 'uploadduck' }

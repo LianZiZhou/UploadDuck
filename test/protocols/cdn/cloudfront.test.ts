@@ -28,7 +28,11 @@ const file = (path: string): PathRef => ({ path, type: 'file' })
 
 describe('invalidation paths', () => {
   test('escape unsafe characters only', () => {
-    expect(invalidationPath('/a b/ü%#?~(1)+@!.txt')).toBe('/a%20b/%C3%BC%25%23%3F%7E(1)+@!.txt')
+    expect(invalidationPath('/a b/ü%#?(1)+@!.txt')).toBe('/a%20b/%C3%BC%25%23%3F(1)+@!.txt')
+  })
+  test('cover names with a tilde, which CloudFront does not support in paths, with a wildcard', () => {
+    expect(invalidationPath('/docs/report ~1.txt')).toBe('/docs/report%20*')
+    expect(invalidationPath('/~home/a')).toBe('/*')
   })
 })
 
@@ -59,11 +63,16 @@ describe.skipIf(!hasPython)('CloudFront', () => {
     return createCloudFrontCdn({ host: testHost(S3), context, s3: s3Access(context) })
   }
   /** Relays to moto; `intercept` may answer itself. */
-  async function relay(intercept: (method: string, url: string) => { status: number; body: string } | string): Promise<{ url: string; stop(): Promise<void> }> {
+  async function relay(intercept: (method: string, url: string) => { status: number; body: string } | string, loseFirst?: string): Promise<{ url: string; stop(): Promise<void> }> {
+    let lost = false
     const server = createServer((req, res) => {
       const verdict = intercept(req.method!, req.url!)
       if (typeof verdict !== 'string') { req.resume(); res.writeHead(verdict.status, { 'content-type': 'text/xml' }).end(verdict.body); return }
-      const forward = request(moto.url + verdict, { method: req.method, headers: req.headers }, r => { res.writeHead(r.statusCode!, r.headers); r.pipe(res) })
+      const forward = request(moto.url + verdict, { method: req.method, headers: req.headers }, r => {
+        // Executed, but the client never gets to know.
+        if (req.method === loseFirst && !lost) { lost = true; r.resume().once('end', () => req.socket.destroy()); return }
+        res.writeHead(r.statusCode!, r.headers); r.pipe(res)
+      })
       req.pipe(forward)
     })
     await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
@@ -95,7 +104,7 @@ print(json.dumps({'expected': a.headers['Authorization'], 'scope': [region, serv
       const chunks: Buffer[] = []
       for await (const c of req) chunks.push(c as Buffer)
       const body = Buffer.concat(chunks)
-      const r = spawnSync(PYTHON, ['-c', script], { input: JSON.stringify({ method: req.method, url: `http://${req.headers.host}${req.url}`, headers: req.headers, body: body.toString('utf8'), secrets }), encoding: 'utf8' })
+      const r = spawnSync(PYTHON, ['-c', script], { input: JSON.stringify({ method: req.method, url: `http://${req.headers.host}${req.url}`, headers: req.headers, body: body.toString('utf8'), secrets }), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1' } })
       const { expected = r.stderr, scope } = r.status === 0 ? JSON.parse(r.stdout) as { expected: string; scope: string[] } : {}
       if (expected !== req.headers.authorization || scope?.join() !== 'us-east-1,cloudfront') {
         res.writeHead(403, { 'content-type': 'text/xml' }).end('<ErrorResponse><Error><Type>Sender</Type><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match.</Message></Error></ErrorResponse>')
@@ -107,6 +116,141 @@ print(json.dumps({'expected': a.headers['Authorization'], 'scope': [region, serv
     await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
     return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, verified, stop: () => new Promise(done => { server.close(() => done()); server.closeAllConnections() }) }
   }
+
+  /** `changes` are merged into the configuration of a distribution for `<name>.s3.amazonaws.com`. */
+  const distribution = (name: string, changes = '{}') => boto<string>(`
+o = lambda id, domain, **more: dict({'Id': id, 'DomainName': domain, 'S3OriginConfig': {'OriginAccessIdentity': ''}}, **more)
+config = {'CallerReference': sys.argv[2] + str(len(cf.list_distributions()['DistributionList'].get('Items', []))), 'Comment': '', 'Enabled': True, 'Origins': {'Quantity': 1, 'Items': [o('main', sys.argv[2] + '.s3.amazonaws.com')]}, 'DefaultCacheBehavior': {'TargetOriginId': 'main', 'ViewerProtocolPolicy': 'allow-all'}}
+config.update(${changes})
+out(cf.create_distribution(DistributionConfig=config)['Distribution']['Id'])`, name)
+  const invalidated = (id: string) => boto<string[][]>(`out([sorted(cf.get_invalidation(DistributionId=sys.argv[2], Id=i['Id'])['Invalidation']['InvalidationBatch']['Paths']['Items']) for i in cf.list_invalidations(DistributionId=sys.argv[2])['InvalidationList'].get('Items', [])])`, id)
+
+  test('leaves distributions alone that use the bucket for some paths only', async () => {
+    // A web shop that takes its images from the bucket. Disabling "the distribution of the bucket" must not take it offline.
+    const shop = distribution('images', `{'Origins': {'Quantity': 2, 'Items': [o('main', 'images.s3.amazonaws.com'), {'Id': 'shop', 'DomainName': 'shop.example.org', 'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'https-only'}}]}, 'DefaultCacheBehavior': {'TargetOriginId': 'shop', 'ViewerProtocolPolicy': 'allow-all'}, 'CacheBehaviors': {'Quantity': 1, 'Items': [{'PathPattern': '/images/*', 'TargetOriginId': 'main', 'ViewerProtocolPolicy': 'allow-all', 'MinTTL': 0, 'ForwardedValues': {'QueryString': False, 'Cookies': {'Forward': 'none'}}}]}}`)
+    const cdn = cdnFor()
+    expect(await cdn.read(bucket('images'), 'download')).toMatchObject({ status: 'None', enabled: false })
+    const own = await cdn.write(bucket('images'), { method: 'download', enabled: true, status: '', cnames: [] })
+    expect(own.id).not.toBe(shop)
+    await cdn.write(bucket('images'), { ...own, enabled: false })
+    expect(config(shop).Enabled).toBe(true)
+  })
+
+  test('changes the distribution that was shown, even if another one would be found now', async () => {
+    const first = distribution('photos')
+    const cdn = cdnFor()
+    const shown = await cdn.read(bucket('photos'), 'download')
+    expect(shown.id).toBe(first)
+    const off = await cdn.write(bucket('photos'), { ...shown, enabled: false })
+    const second = distribution('photos')
+    await cdn.write(bucket('photos'), { ...off, indexDocument: 'changed.html' })
+    expect([config(first).DefaultRootObject, config(second).DefaultRootObject]).toEqual(['changed.html', ''])
+  })
+
+  test('only changes what the user changed when somebody else has been at work', async () => {
+    const id = distribution('files', `{'Aliases': {'Quantity': 2, 'Items': ['a.example.org', 'b.example.org']}}`)
+    const cdn = cdnFor()
+    const shown = await cdn.read(bucket('files'), 'download')
+    boto(`
+r = cf.get_distribution_config(Id=sys.argv[2])
+c = r['DistributionConfig']
+c.update({'Enabled': False, 'DefaultRootObject': 'theirs.html', 'Aliases': {'Quantity': 3, 'Items': ['a.example.org', 'b.example.org', 'theirs.example.org']}, 'Logging': {'Enabled': True, 'IncludeCookies': False, 'Bucket': 'theirs.s3.amazonaws.com', 'Prefix': 'x/'}})
+cf.update_distribution(Id=sys.argv[2], IfMatch=r['ETag'], DistributionConfig=c); out(1)`, id)
+    const after = await cdn.write(bucket('files'), { ...shown, cnames: ['b.example.org', 'ours.example.org'] })
+    expect(after).toMatchObject({ enabled: false, indexDocument: 'theirs.html', cnames: ['b.example.org', 'theirs.example.org', 'ours.example.org'], logging: { enabled: true, target: 'theirs', prefix: 'x/' } })
+    expect(config(id)).toMatchObject({ Enabled: false, DefaultRootObject: 'theirs.html', Aliases: { Quantity: 3 }, Logging: { Bucket: 'theirs.s3.amazonaws.com' } })
+  })
+
+  test('tells website endpoints from buckets in the regions that write them with a dash', async () => {
+    const id = distribution('site', `{'Origins': {'Quantity': 1, 'Items': [{'Id': 'main', 'DomainName': 'site.s3-website-us-east-1.amazonaws.com', 'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'http-only'}}]}}`)
+    const context = contextFor()
+    const cdn = createCloudFrontCdn({ host: testHost(S3), context, s3: { ...s3Access(context), bucketRegion: async () => 'us-east-1' } })
+    expect((await cdn.read(bucket('site'), 'download')).status).toBe('None')
+    expect((await cdn.read(bucket('site'), 'website-cdn')).id).toBe(id)
+  })
+
+  test('redirection rules are not deleted without asking, and folders are cached under their name', async () => {
+    boto(`c('s3').create_bucket(Bucket='site'); c('s3').put_bucket_website(Bucket='site', WebsiteConfiguration={'IndexDocument': {'Suffix': 'home.html'}, 'RoutingRules': [{'Condition': {'KeyPrefixEquals': 'docs/'}, 'Redirect': {'ReplaceKeyPrefixWith': 'documents/'}}]}); out(1)`)
+    const context = contextFor({ confirm: false })
+    const cdn = createCloudFrontCdn({ host: testHost(S3), context, s3: s3Access(context) })
+    const site = await cdn.read(bucket('site'), 'website')
+    await expect(cdn.write(bucket('site'), { ...site, enabled: false })).rejects.toMatchObject({ code: 'canceled' })
+    expect(context.confirms).toEqual(['The website configuration of site contains redirection rules, which are deleted with it. Disable it anyway?'])
+    expect((await cdn.read(bucket('site'), 'website')).enabled).toBe(true)
+    const front = await cdn.write(bucket('site'), { method: 'website-cdn', enabled: true, status: '', cnames: [] })
+    await cdn.purge!(bucket('site'), 'website-cdn', [file('/site/home.html'), file('/site/a b/home.html'), file('/site/index.html')])
+    expect(invalidated(front.id!)).toEqual([['/', '/a%20b/', '/a%20b/home.html', '/home.html', '/index.html']])
+  })
+
+  test('links and invalidations follow the origin path', async () => {
+    const id = distribution('files', `{'DefaultRootObject': 'index.html', 'Origins': {'Quantity': 1, 'Items': [o('main', 'files.s3.amazonaws.com', OriginPath='/my%20site')]}}`)
+    const cdn = cdnFor()
+    const d = await cdn.read(bucket('files'), 'download')
+    expect(Object.keys(d)).not.toContain('originPath')
+    expect(cdn.urls(file('/files/my site/css/a b.css')).map(u => u.url)).toEqual([`${d.url}/css/a%20b.css`])
+    expect(cdn.urls(file('/files/other/a.css'))).toEqual([])
+    await cdn.purge!(bucket('files'), 'download', [file('/files/my site/index.html'), file('/files/other/a.css'), { path: '/files/my site/css', type: 'directory' }])
+    await expect(cdn.purge!(bucket('files'), 'download', [file('/files/other/a.css')])).rejects.toMatchObject({ code: 'not-found' })
+    await cdn.purge!(bucket('files'), 'download', [bucket('files')])
+    expect(invalidated(id).sort((a, b) => b.length - a.length)).toEqual([['/', '/index.html'], ['/css/*'], ['/*']])
+  })
+
+  test('the root object is invalidated without having opened the panel', async () => {
+    const id = distribution('files', `{'DefaultRootObject': 'index.html'}`)
+    await cdnFor().purge!(bucket('files'), 'download', [file('/files/index.html')])
+    expect(invalidated(id)).toEqual([['/', '/index.html']])
+  })
+
+  test('respects the rate of invalidations and does not run up costs', async () => {
+    const id = distribution('files')
+    const cdn = cdnFor()
+    const started = Date.now()
+    await cdn.purge!(bucket('files'), 'download', Array.from({ length: 200 }, (_, i) => file(`/files/${i}`)))
+    expect(Date.now() - started).toBeGreaterThan(1000)
+    expect(invalidated(id).map(p => p.length).sort()).toEqual([150, 50])
+    await expect(cdn.purge!(bucket('files'), 'download', Array.from({ length: 1001 }, (_, i) => file(`/files/${i}`)))).rejects.toMatchObject({ code: 'invalid-argument', message: expect.stringContaining('1,001') })
+    expect(invalidated(id)).toHaveLength(2)
+  })
+
+  test('log settings that were not changed stay as they are', async () => {
+    const logging = (bucketName: string, prefix: string) => ({ Enabled: true, IncludeCookies: true, Bucket: bucketName, Prefix: prefix })
+    const id = distribution('files', `{'Logging': {'Enabled': True, 'IncludeCookies': True, 'Bucket': 'my.s3-logs.s3.eu-west-1.amazonaws.com', 'Prefix': ''}}`)
+    const cdn = cdnFor()
+    const d = await cdn.read(bucket('files'), 'download')
+    expect(d.logging).toEqual({ enabled: true, target: 'my.s3-logs' })
+    const next = await cdn.write(bucket('files'), { ...d, indexDocument: 'a.html' })
+    expect(config(id).Logging).toEqual(logging('my.s3-logs.s3.eu-west-1.amazonaws.com', ''))
+    await cdn.write(bucket('files'), { ...next, logging: { enabled: true, target: 'elsewhere' } })
+    expect(config(id).Logging).toEqual(logging('elsewhere.s3.amazonaws.com', ''))
+  })
+
+  test('finds the distribution whose creation was not confirmed', async () => {
+    let creations = 0
+    const proxy = await relay((method, url) => {
+      if (method !== 'POST' || ++creations === 1) return url
+      return { status: 409, body: '<ErrorResponse><Error><Type>Sender</Type><Code>DistributionAlreadyExists</Code><Message>The caller reference that you are using to create a distribution is associated with another distribution.</Message></Error></ErrorResponse>' }
+    }, 'POST')
+    try {
+      const cdn = cdnFor({ options: { 'connection.retry': '1' } }, proxy.url)
+      expect(await cdn.write(bucket('files'), { method: 'download', enabled: true, status: '', cnames: [] })).toMatchObject({ enabled: true, id: expect.any(String) })
+      expect(creations).toBe(2)
+      expect(boto<number>(`out(len(cf.list_distributions()['DistributionList']['Items']))`)).toBe(1)
+    } finally { await proxy.stop() }
+  })
+
+  test('signs the requests of a bucket correctly', async () => {
+    const aws = await verifyingRelay({ [KEYS.accessKeyId]: KEYS.secretAccessKey })
+    try {
+      const cdn = cdnFor({}, aws.url)
+      const d = await cdn.write(bucket('files'), { method: 'download', enabled: true, status: '', cnames: [] })
+      await cdn.write(bucket('files'), { ...d, indexDocument: 'ü & <b>.html' })
+      await cdn.purge!(bucket('files'), 'download', [file('/files/a b/ü (1)+*.txt')])
+      expect(aws.verified.map(v => v.replace(d.id!, 'ID'))).toEqual([
+        'GET /2020-05-31/distribution?MaxItems=100', 'POST /2020-05-31/distribution', 'GET /2020-05-31/distribution/ID', 'PUT /2020-05-31/distribution/ID/config', 'POST /2020-05-31/distribution/ID/invalidation',
+      ])
+      expect(config(d.id!).DefaultRootObject).toBe('ü & <b>.html')
+    } finally { await aws.stop() }
+  })
 
   test('creates, changes, disables and enables the distribution of a bucket', async () => {
     const cdn = cdnFor()
@@ -179,7 +323,8 @@ out(ids)`)
     await cdn.purge!(bucket('files'), 'download', [file('/files/index.html'), file('/files/a b/ü.txt'), { path: '/files/dir', type: 'directory' }])
     await cdn.purge!(bucket('files'), 'download', [file('/files/x'), bucket('files')])
     const paths = boto<string[][]>(`out([sorted(cf.get_invalidation(DistributionId=sys.argv[2], Id=i['Id'])['Invalidation']['InvalidationBatch']['Paths']['Items']) for i in cf.list_invalidations(DistributionId=sys.argv[2])['InvalidationList']['Items']])`, d.id!)
-    expect(paths.sort((a, b) => a.length - b.length)).toEqual([['/*'], ['/', '/a%20b/%C3%BC.txt', '/dir/*', '/index.html']])
+    // One wildcard per second is allowed, so it is sent separately.
+    expect(paths.sort((a, b) => b.length - a.length || b[0]!.length - a[0]!.length)).toEqual([['/', '/a%20b/%C3%BC.txt', '/index.html'], ['/dir/*'], ['/*']])
     await expect(cdn.purge!(bucket('none'), 'download', [file('/none/a')])).rejects.toMatchObject({ code: 'not-found' })
   })
 
@@ -254,6 +399,21 @@ out(ids)`)
     expect(config(id).Origins.Items[0]).toMatchObject({ DomainName: 'www.example.org', OriginPath: '', CustomOriginConfig: { HTTPPort: 8080, HTTPSPort: 443, OriginProtocolPolicy: 'http-only', OriginSslProtocols: { Items: ['TLSv1', 'TLSv1.1', 'TLSv1.2'] } } })
     const cdn = createCustomOriginCdn({ host: testHost(S3), descriptor: S3, context: contextFor() })
     await expect(cdn.read({ path: '/', type: 'directory' }, 'custom')).rejects.toMatchObject({ code: 'login-canceled' })
+  })
+
+  test('parallel first requests do not share the abort signal of the first one', async () => {
+    const stalled = createServer((_req, res) => { setTimeout(() => { res.writeHead(200, { 'content-type': 'text/xml' }).end('<DistributionList><IsTruncated>false</IsTruncated></DistributionList>') }, 300) })
+    await new Promise<void>(done => stalled.listen(0, '127.0.0.1', done))
+    try {
+      const context = contextFor({ credentials: { username: 'AKIA', password: 's' } }, `http://127.0.0.1:${(stalled.address() as AddressInfo).port}`)
+      const cdn = createCustomOriginCdn({ host: testHost(S3, { protocol: 'ftp', hostname: 'ftp.example.org' }), descriptor: S3, context })
+      const abort = new AbortController()
+      const first = cdn.read({ path: '/', type: 'directory' }, 'custom', { signal: abort.signal })
+      const second = cdn.read({ path: '/', type: 'directory' }, 'custom')
+      setTimeout(() => abort.abort(), 50)
+      await expect(first).rejects.toMatchObject({ code: 'canceled' })
+      expect((await second).status).toBe('None')
+    } finally { stalled.closeAllConnections(); stalled.close() }
   })
 
   test('closing ends pending requests', async () => {

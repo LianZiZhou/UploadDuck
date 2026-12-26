@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import type { Host } from '../contracts/host.ts'
+import type { PathRef, RemoteItem } from '../contracts/item.ts'
 import type { PreferenceStore, CustomVersioning, EditorApp, EditorService, SessionPool } from '../contracts/services.ts'
-import type { RemoteItem } from '../contracts/item.ts'
 import { BackendError } from '../errors.ts'
 import { basename } from '../util/paths.ts'
 import { isBrowser, isInterpreter, systemApps } from './apps.ts'
@@ -9,6 +10,7 @@ import type { AppRegistry } from './apps.ts'
 import { mediaTypes } from './linux.ts'
 import { EditSession } from './edit.ts'
 import { removeLeftovers } from './leftovers.ts'
+import { privateFolder } from './private-folder.ts'
 
 export type { AppRegistry } from './apps.ts'
 
@@ -35,10 +37,23 @@ export interface EditOptions {
    * Without a handler the upload fails with `conflict`.
    */
   onConflict?: (file: RemoteItem, remote: RemoteItem) => Promise<boolean>
+  /** Throws when nothing may be written to `file` at the moment. The changes stay in the working copy. */
+  beforeUpload?: (file: PathRef) => void
 }
-export interface OpenEdit { localPath: string; close(): Promise<void> }
+export interface OpenEdit {
+  localPath: string
+  /** False when the file was open already; it still uses the pool it was opened with then. */
+  isNew: boolean
+  /** Resolves when the file is not watched anymore. */
+  closed: Promise<void>
+  close(): Promise<void>
+}
 export interface DesktopEditorService extends EditorService {
   edit(pool: SessionPool, file: RemoteItem, options?: EditOptions): Promise<OpenEdit>
+  /** A file or folder was moved. Files that are open follow it. */
+  moved(isServer: (host: Host) => boolean, source: RemoteItem, target: RemoteItem): void
+  /** Uploads the changes of some of the open files and stops watching them. */
+  closeWhere(matches: (host: Host, file: PathRef) => boolean): Promise<void>
 }
 
 const CACHE_MS = 60_000
@@ -46,9 +61,11 @@ const CACHE_MS = 60_000
 export function createEditorService(options: EditorServiceOptions): DesktopEditorService {
   const { preferences, versioning, temp } = options
   const apps = options.apps ?? systemApps(temp)
-  const open = new Map<string, EditSession>()
+  const open = new Set<EditSession>()
   const known = new Map<string, { at: number; apps: Promise<EditorApp[]> }>()
-  const ready = removeLeftovers(temp, options.onRecovered)
+  const ready = privateFolder(temp).then(() => removeLeftovers(temp, options.onRecovered))
+  // Reported to whoever opens a file.
+  ready.catch(() => undefined)
 
   /** Looking up applications starts helper programs, therefore results are kept for a short time. */
   function find(fileName: string): Promise<EditorApp[]> {
@@ -88,27 +105,35 @@ export function createEditorService(options: EditorServiceOptions): DesktopEdito
     return app
   }
 
+  /** The session of a file that is open already, or a new one. */
+  async function join(pool: SessionPool, file: RemoteItem, o: EditOptions): Promise<{ session: EditSession; isNew: boolean }> {
+    for (;;) {
+      const existing = [...open].find(s => s.isFor(pool.host, file))
+      if (!existing) break
+      if (await existing.join(o)) return { session: existing, isNew: false }
+    }
+    const session = new EditSession({ pool, file, folder: temp, id: randomUUID(), preferences, versioning, debounce: options.debounce ?? 400, options: o })
+    open.add(session)
+    void session.closed.then(() => { open.delete(session) })
+    await session.start(o.signal)
+    return { session, isNew: true }
+  }
+  const closeWhere: DesktopEditorService['closeWhere'] = async matches => {
+    await Promise.all([...open].filter(s => matches(s.address.host, s.address.file)).map(s => s.close()))
+  }
+
   return {
-    editors,
+    editors, closeWhere,
 
     async edit(pool, file, o = {}) {
       await ready
       const app = await choose(file.name, o.editor)
-      const key = [pool.host.uuid, file.path, file.versionId ?? ''].join('\n')
-      const existing = open.get(key)
-      if (existing) {
-        await existing.refresh(o)
-        await apps.open(app, existing.localPath)
-        return { localPath: existing.localPath, close: () => existing.close() }
-      }
-      const session = new EditSession({ pool, file, folder: temp, id: randomUUID(), preferences, versioning, debounce: options.debounce ?? 400, options: o })
-      open.set(key, session)
-      void session.closed.then(() => { open.delete(key) })
-      await session.start(o.signal)
-      try { await apps.open(app, session.localPath) } catch (e) { await session.close(); throw e }
-      return { localPath: session.localPath, close: () => session.close() }
+      const { session, isNew } = await join(pool, file, o)
+      try { await apps.open(app, session.localPath) } catch (e) { if (isNew) await session.close(); throw e }
+      return { localPath: session.localPath, isNew, closed: session.closed, close: () => session.close() }
     },
 
-    async closeAll() { await Promise.all([...open.values()].map(s => s.close())) },
+    moved(isServer, source, target) { for (const s of open) if (isServer(s.address.host)) s.moved(source, target) },
+    closeAll: () => closeWhere(() => true),
   }
 }

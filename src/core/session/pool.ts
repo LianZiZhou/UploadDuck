@@ -4,6 +4,7 @@ import type { PreferenceStore, SessionFactory, SessionPool } from '../contracts/
 import type { Session } from '../contracts/session.ts'
 import { BackendError, isCanceled, toBackendError } from '../errors.ts'
 import { sleep } from '../util/async.ts'
+import { untilAborted } from './gate.ts'
 
 export interface SessionPoolOptions {
   host: Host
@@ -24,6 +25,8 @@ interface Waiter { resolve(entry: Entry): void; reject(e: BackendError): void }
 const PING_TIMEOUT = 10_000
 /** After a refused extra connection the pool makes do with the ones it has for this long. */
 const LIMIT_DURATION = 60_000
+/** Longest pause that a server can ask for. */
+const MAX_RETRY_AFTER = 120_000
 
 /**
  * Connections are opened when they are needed. Until the first login has succeeded only one connection is opened at a time, so
@@ -162,7 +165,7 @@ export function createSessionPool(o: SessionPoolOptions): SessionPool {
       // Usually covered by the keep-alive, but not after the computer has slept.
       if (Date.now() - entry.verified < (keepalive > 0 ? keepalive * 1.5 : 60_000)) return entry
       const checking = check(entry)
-      const alive = await untilAborted(checking, signal).catch((e: unknown) => { void checking.then(() => release(entry)); throw e })
+      const alive = await untilAborted(checking, signal ? AbortSignal.any([signal, closing.signal]) : closing.signal).catch((e: unknown) => { void checking.then(() => release(entry)); throw e })
       if (alive) return entry
       release(entry)
     }
@@ -208,7 +211,7 @@ export function createSessionPool(o: SessionPoolOptions): SessionPool {
 
   /** The first retry follows at once unless the server is busy; `connection.retry.delay` and `.max` are seconds. */
   function backoff(e: BackendError, attempt: number): number {
-    if (e.retryAfter !== undefined) return e.retryAfter
+    if (e.retryAfter !== undefined) return Math.min(e.retryAfter, MAX_RETRY_AFTER)
     const base = options.getNumber('connection.retry.delay', 0) * 1000
     const step = attempt + (e.code === 'retriable' ? 1 : 0)
     return Math.min(step === 0 ? base : Math.max(base, 1000) * 2 ** (step - 1), options.getNumber('connection.retry.max', 20) * 1000)
@@ -240,15 +243,4 @@ export function createSessionPool(o: SessionPoolOptions): SessionPool {
       await Promise.all(open.map(e => e.session.close()))
     },
   }
-}
-
-/** Stops waiting on abort; `promise` itself goes on. */
-function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(new BackendError('canceled'))
-    if (signal.aborted) onAbort()
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
-  })
 }

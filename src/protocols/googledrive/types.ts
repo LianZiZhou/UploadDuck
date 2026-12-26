@@ -20,7 +20,7 @@ export interface DriveFile {
   webViewLink?: string
   resourceKey?: string
   shortcutDetails?: { targetId?: string; targetMimeType?: string; targetResourceKey?: string }
-  capabilities?: { canEdit?: boolean; canDownload?: boolean; canAddChildren?: boolean; canListChildren?: boolean }
+  capabilities?: { canEdit?: boolean; canDownload?: boolean; canAddChildren?: boolean; canListChildren?: boolean; canReadRevisions?: boolean }
   /** Neither of them is set for items in shared drives. */
   owners?: DriveUser[]
   ownedByMe?: boolean
@@ -39,5 +39,5 @@ export const SHORTCUT = GOOGLE_TYPE + 'shortcut'
 export const FILE_FIELDS = [
   'id', 'name', 'mimeType', 'size', 'modifiedTime', 'createdTime', 'viewedByMeTime', 'md5Checksum', 'parents', 'trashed', 'explicitlyTrashed',
   'driveId', 'version', 'headRevisionId', 'webViewLink', 'resourceKey', 'shortcutDetails(targetId,targetMimeType,targetResourceKey)',
-  'capabilities(canEdit,canDownload,canAddChildren,canListChildren)', 'owners(displayName,emailAddress)', 'ownedByMe',
+  'capabilities(canEdit,canDownload,canAddChildren,canListChildren,canReadRevisions)', 'owners(displayName,emailAddress)', 'ownedByMe',
 ].join(',')

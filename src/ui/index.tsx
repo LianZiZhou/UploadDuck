@@ -10,6 +10,7 @@ import { PreferencesWindow } from './windows/preferences/index.tsx'
 import { BookmarkWindow } from './windows/bookmark/index.tsx'
 import { ActivityWindow } from './windows/activity/index.tsx'
 import { AboutWindow } from './windows/about/index.tsx'
+import { followScheme } from './windows/shared/scheme.ts'
 
 const WINDOWS: Record<WindowKind, (props: { id: string; params: WindowParams }) => React.ReactNode> = {
   browser: BrowserWindow,
@@ -35,6 +36,7 @@ async function start() {
   document.documentElement.dataset.platform = info.platform
   document.documentElement.lang = info.locale
   if (new Intl.Locale(info.locale).language === 'he') document.documentElement.dir = 'rtl'
+  followScheme(window.duck.engine)
   const Window = WINDOWS[kind]
   createRoot(document.getElementById('root')!).render(<Window id={id} params={params} />)
 }

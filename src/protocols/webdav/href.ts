@@ -123,8 +123,10 @@ export class MemberMatcher<T extends { path: string }> {
   }
 
   #settle(parent: string, entry?: T): Member<T>[] {
+    const held = this.#held
+    this.#held = undefined
     this.#parent = parent
-    return [this.#held, entry].flatMap(e => e ? this.#match(e) : [])
+    return [held, entry].flatMap(e => e ? this.#match(e) : [])
   }
   #match(entry: T): Member<T>[] {
     const path = fold(entry.path)

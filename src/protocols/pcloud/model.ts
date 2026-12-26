@@ -1,4 +1,5 @@
 import type { Checksum, ItemAttributes, PathRef, RemoteItem } from '../../core/contracts/index.ts'
+import { BackendError } from '../../core/errors.ts'
 import { isFolder, isRoot, makeItem } from '../../core/util/paths.ts'
 import type { Params } from './api.ts'
 import type { Answer } from './errors.ts'
@@ -12,6 +13,7 @@ export interface Metadata {
   isfolder: boolean
   folderid?: Id
   fileid?: Id
+  parentfolderid?: Id
   size?: number
   created?: number
   modified?: number
@@ -34,6 +36,12 @@ export const TRASHED = 'trash'
 export function addressOf(ref: PathRef): Params {
   if (ref.fileId !== undefined) return { [isFolder(ref) ? 'folderid' : 'fileid']: ref.fileId }
   return isRoot(ref) ? { folderid: 0 } : { path: ref.path }
+}
+
+/** Items in the trash are only found by id. Without one, or with that of the root, pCloud would clear or restore all of it. */
+export function trashedId(ref: PathRef): Params {
+  if (ref.versionId !== TRASHED || !ref.fileId || ref.fileId === '0') throw new BackendError('invalid-argument', 'This item cannot be identified in the trash', { path: ref.path })
+  return addressOf(ref)
 }
 
 /** Selects a previous version of a file. */

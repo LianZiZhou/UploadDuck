@@ -257,6 +257,8 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       const host = bookmarks.get(uuid)
       return host !== undefined && (await credentials.load(host, descriptorOf(host.protocol, host.vendor))).password !== undefined
     },
+    'bookmarks.favicon': async () => undefined,
+    'host.suggest': async () => ({}),
     'bookmarks.setPassword': async (uuid, password) => {
       const host = bookmarks.get(uuid) ?? history.get(uuid)
       if (!host) throw new BackendError('local-not-found', 'The bookmark does not exist anymore')

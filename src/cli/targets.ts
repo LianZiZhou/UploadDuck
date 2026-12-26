@@ -18,6 +18,8 @@ export interface Target {
   pattern?: string
   /** The path ends with a slash. */
   folder: boolean
+  /** Path of the bookmark for this server: the folder that its web address stands for. */
+  documentRoot?: string
 }
 
 /** `C:\\folder`, `C:` and `\\\\server\\share`: a scheme has at least two letters. */
@@ -57,28 +59,28 @@ export function parseTarget(input: string, { profiles, preferences, bookmarks, d
   const descriptor = profile ?? profiles.find(server.protocol, server.vendor)!
   const named = own !== undefined || server.anonymous === true
   const user = own !== undefined ? unescapeLiterals(own) : named ? undefined : username
-  const host = withBookmark({
+  const { host, documentRoot } = withBookmark({
     ...server, ...(user === 'anonymous' && descriptor.anonymousConfigurable ? { anonymous: true } : user && { username: user }),
     ...(defaultPath !== undefined && { defaultPath: unescapeLiterals(defaultPath) }),
   }, bookmarks)
   const preferred = preferences.getString('connection.login.name', '')
   if (!host.username && !host.anonymous && preferred && descriptor.usernameConfigurable) host.username = preferred
   return {
-    host, descriptor, named, folder, ...(password !== undefined && { password: unescapeLiterals(password) }),
+    host, descriptor, named, folder, ...(documentRoot !== undefined && { documentRoot }), ...(password !== undefined && { password: unescapeLiterals(password) }),
     ...(path !== undefined && { path: unescapeLiterals(path), ...(hasWildcard(path) && { pattern: path }) }),
   }
 }
 
 /** Settings of the bookmark for this server and user, such as the private key or the character set. */
-function withBookmark(host: Host, bookmarks: Host[]): Host {
+function withBookmark(host: Host, bookmarks: Host[]): Pick<Target, 'host' | 'documentRoot'> {
   const user = (h: Host) => h.anonymous ? 'anonymous' : h.username
   const matches = bookmarks.filter(b => b.protocol === host.protocol && b.vendor === host.vendor && b.hostname.toLowerCase() === host.hostname.toLowerCase() && b.port === host.port
     && (user(host) === undefined || user(b) === user(host)))
   const [first] = matches
   // Several accounts: only the user knows which one is meant.
-  if (!first || (matches.length > 1 && (user(first) === undefined || matches.some(b => user(b) !== user(first))))) return { ...host, uuid: stableId(host) }
-  const { defaultPath: _, ...bookmark } = first
-  return { ...bookmark, ...(host.defaultPath !== undefined && { defaultPath: host.defaultPath }) }
+  if (!first || (matches.length > 1 && (user(first) === undefined || matches.some(b => user(b) !== user(first))))) return { host: { ...host, uuid: stableId(host) } }
+  const { defaultPath: documentRoot, ...bookmark } = first
+  return { host: { ...bookmark, ...(host.defaultPath !== undefined && { defaultPath: host.defaultPath }) }, ...(documentRoot !== undefined && { documentRoot }) }
 }
 
 /** Tokens of accounts without user name are stored under the identifier, so it has to be the same in every run. */

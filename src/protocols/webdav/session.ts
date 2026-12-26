@@ -1,27 +1,31 @@
+import { randomUUID } from 'node:crypto'
+import { pipeline } from 'node:stream'
 import type { Readable } from 'node:stream'
 import type {
   Credentials, DeleteFeature, Host, ItemAttributes, ListOptions, LoginPrompt, MkdirOptions, OpOptions, PathRef, ProtocolDescriptor, Quota, ReadOptions,
   RemoteItem, SessionContext, SessionFeatures, TlsOptions, UrlEntry, WriteOptions, WriteResult,
 } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
-import { HttpClient, rangeHeader } from '../../core/net/http.ts'
+import { HttpClient, rangeHeader, redact } from '../../core/net/http.ts'
 import type { HeaderMap, HttpRequest, HttpResponse, OutgoingRequest } from '../../core/net/http.ts'
 import { child, childrenOf, escapeXml, parseXml, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
 import { BaseSession } from '../../core/session/base.ts'
-import { isDescendant, isFolder, joinPath, makeItem, normalizePath, refOf } from '../../core/util/paths.ts'
-import { emptyStream, readAll } from '../../core/util/streams.ts'
+import { runOnce } from '../../core/util/async.ts'
+import { basename, dirname, isDescendant, isFolder, joinPath, makeItem, normalizePath, refOf } from '../../core/util/paths.ts'
+import { abortable, CountingStream, emptyStream, readAll } from '../../core/util/streams.ts'
 import { HttpAuth } from './auth.ts'
 import type { DavAuth } from './auth.ts'
-import { interrupted, OnceBody, responseStream, spool } from './body.ts'
+import { changed, interrupted, OnceBody, responseStream, spool } from './body.ts'
 import { certificateRequired, loadCertificate } from './certificate.ts'
-import { checkMembers, davError } from './errors.ts'
-import { childMatcher, encodeHref, parseHref } from './href.ts'
-import { collectMultistatus, dav, isCollection, propertyDate, propertyNumber, propertyText, propfindBody, proppatchBody, readMultistatus } from './multistatus.ts'
+import { checkMembers, davError, memberError } from './errors.ts'
+import { alike, encodeHref, MemberMatcher, parseHref } from './href.ts'
+import type { Member } from './href.ts'
+import { collect, dav, isCollection, propertyDate, propertyNumber, propertyText, propfindBody, proppatchBody, readMultistatus } from './multistatus.ts'
 import type { DavResource, PropertyName, PropertyValue } from './multistatus.ts'
 import { NtlmTransport } from './ntlm-transport.ts'
 import { splitDomain } from '../../core/net/ntlm.ts'
-import { metadataFeature, modifiedOf, TIMESTAMP_PROPERTIES, timestampFeature } from './properties.ts'
+import { isStorableTime, metadataFeature, modifiedOf, TIMESTAMP_PROPERTIES, timestampFeature } from './properties.ts'
 import type { PropertyAccess } from './properties.ts'
 
 /** What the server announced in its answer to OPTIONS. */
@@ -50,15 +54,29 @@ interface HeldLock { token: string; /** Epoch ms. */ renewAt: number }
 
 const XML_TYPE = { 'content-type': 'application/xml; charset=utf-8' }
 const REDIRECTS = [301, 302, 303, 307, 308]
+/** Answers of servers that do not store parts of a file. */
+const NO_RANGES = [400, 405, 415, 416, 501]
 /** Uploads up to this size are kept in memory, so that they can be repeated after a challenge or a redirect. */
 const REPEATABLE_SIZE = 128 * 1024
 /** Questions the user has agreed to. Transfers open further sessions, which must not ask again. */
 const agreed = new Set<string>()
+/** Bookmarks whose user has no certificate to offer. */
+const declined = new Set<string>()
 /** Addresses whose encoded form cannot be derived from the decoded one, for all sessions: names in a legacy character set. */
 const rawPaths = new Map<string, string>()
 
 const withSignal = (signal?: AbortSignal): { signal?: AbortSignal } => signal ? { signal } : {}
 const unquote = (etag: string): string => etag.replace(/"/g, '')
+/** Stops waiting on abort; the work itself goes on. */
+function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new BackendError('canceled'))
+    if (signal.aborted) stop()
+    signal.addEventListener('abort', stop, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
+  })
+}
 
 /**
  * WebDAV over HTTP/1.1 (RFC 4918). Protocols built on WebDAV extend it: `protected` members without `#` are stable
@@ -79,8 +97,10 @@ export class WebDavSession extends BaseSession {
   /** The server chokes on lists of property names. */
   #allProperties = false
   #expectContinue: boolean
-  /** Whether `Content-Range` works for uploads, once known. */
-  #appendable: boolean | undefined
+  /** Whether `Content-Range` works for uploads, once asked for. */
+  #appendable: Promise<boolean> | undefined
+  /** The server only accepts paths as target of MOVE and COPY. */
+  #pathsOnly = false
   readonly #locks = new Map<string, HeldLock>()
 
   constructor(host: Host, descriptor: ProtocolDescriptor, context: SessionContext) {
@@ -118,7 +138,7 @@ export class WebDavSession extends BaseSession {
   protected get capabilities(): DavCapabilities { return this.#capabilities }
   protected get loginPrompt(): Omit<LoginPrompt, 'reason'> {
     return {
-      title: `Login ${this.host.hostname}`,
+      title: `Log in to ${this.host.hostname}`,
       fields: { username: { label: 'Username' }, password: { label: 'Password', secret: true }, anonymous: this.descriptor.anonymousConfigurable, certificate: this.descriptor.certificateConfigurable, save: true },
     }
   }
@@ -154,9 +174,10 @@ export class WebDavSession extends BaseSession {
       await this.#loadCertificate(credentials)
       try { await this.probe(signal); break } catch (e) {
         const err = toBackendError(e)
-        if (!certificateRequired(err) || !this.descriptor.certificateConfigurable || credentials.clientCertificate) throw err
+        if (!certificateRequired(err) || !this.descriptor.certificateConfigurable || credentials.clientCertificate || declined.has(this.host.uuid)) throw err
         const answer = await this.context.login.prompt(this.host, this.descriptor, { title: 'Client certificate', reason: 'The server requires a certificate for authentication.', fields: { certificate: true, save: true } })
-        if (!answer.clientCertificate) throw err
+          .catch(e => { if (toBackendError(e).code !== 'login-canceled') throw e })
+        if (!answer?.clientCertificate) { declined.add(this.host.uuid); throw err }
         credentials.clientCertificate = answer.clientCertificate
         if (answer.clientCertificatePassphrase !== undefined) credentials.clientCertificatePassphrase = answer.clientCertificatePassphrase
         this.#release()
@@ -186,7 +207,7 @@ export class WebDavSession extends BaseSession {
         continue
       }
       if (response.status === 207) {
-        const [resource] = await collectMultistatus(response, signal)
+        const [resource] = await collect(readMultistatus(response, signal))
         this.#quota = resource !== undefined && names.slice(1).some(n => propertyNumber(resource, n) !== undefined)
         return
       }
@@ -203,7 +224,8 @@ export class WebDavSession extends BaseSession {
   /** Maps an error response. `super.mapError` understands DAV conditions and SabreDAV messages. */
   protected mapError(response: HttpResponse, body: Buffer): BackendError | undefined {
     const { pathname } = response.url
-    const path = parseHref(pathname, response.url).path
+    // Some servers put tokens into the addresses of uploads.
+    const path = redact(parseHref(pathname, response.url).path)
     if (response.status !== 401) return davError(response, body, { path })
     // Some servers answer 401 instead of 403 to users without permission.
     if (this.#loggedIn) return new BackendError('access-denied', 'The server denied access to this item', { path, status: 401 })
@@ -240,7 +262,7 @@ export class WebDavSession extends BaseSession {
     return {
       'content-type': contentType,
       // SabreDAV servers, Nextcloud and others take the date from this header, the DAV module of nginx from `Date`.
-      ...(modified !== undefined && { 'x-oc-mtime': Math.floor(modified / 1000) }),
+      ...(modified !== undefined && isStorableTime(modified) && { 'x-oc-mtime': Math.floor(modified / 1000) }),
       ...(modified !== undefined && /nginx/i.test(server) && methods.size > 0 && !methods.has('PROPPATCH') && { date: new Date(modified).toUTCString() }),
     }
   }
@@ -299,7 +321,7 @@ export class WebDavSession extends BaseSession {
         const { options } = this.context
         const { username = '', password = '' } = this.#credentials
         const environment = options.getBoolean('webdav.ntlm.environment', false) ? process.env : {}
-        this.#ntlm = new NtlmTransport({
+        this.#ntlm ??= new NtlmTransport({
           ...this.#clientOptions(), scheme, trusted: u => this.#trusted(u),
           login: {
             ...splitDomain(username, options.get('webdav.ntlm.domain') || environment.USERDOMAIN || ''), password,
@@ -338,36 +360,43 @@ export class WebDavSession extends BaseSession {
     let found: DavResource | undefined
     // Read to the end: stopping early would cost the connection.
     for await (const [resource] of this.propfind(this.urlFor(ref), { depth: 0, ...(properties && { properties }), ...withSignal(signal) })) found ??= resource
-    if (!found || (found.status !== undefined && found.status >= 400)) throw new BackendError('not-found', undefined, { path: ref.path })
+    if (!found) throw new BackendError('not-found', undefined, { path: ref.path })
+    if (found.status !== undefined && found.status >= 400) throw memberError(found.status, ref.path, { path: ref.path })
     return found
   }
   /** Changes properties. Resolves with those the server refused; nothing is changed then. */
   protected async proppatch(ref: PathRef, set: PropertyValue[], remove: PropertyName[] = [], signal?: AbortSignal): Promise<(PropertyName & { status: number })[]> {
-    const response = await this.request({ method: 'PROPPATCH', url: this.urlFor(ref), headers: { ...XML_TYPE, ...this.#lockHeader(ref) }, body: proppatchBody(set, remove), ...withSignal(signal) })
+    const response = await this.request({ method: 'PROPPATCH', url: this.urlFor(ref), headers: { ...XML_TYPE, ...this.#itemLock(ref) }, body: proppatchBody(set, remove), ...withSignal(signal) })
     if (response.status !== 207) { await response.discard(); return [] }
-    const resources = await collectMultistatus(response, signal)
-    checkMembers(resources, { path: ref.path })
+    const resources = await collect(readMultistatus(response, signal))
+    await checkMembers([resources], { path: ref.path })
     const failed = resources.flatMap(r => r.failed)
     // 424 marks properties that were only skipped because of the others.
     return failed.sort((a, b) => Number(a.status === 424) - Number(b.status === 424))
   }
   /** Uploads a stream. The answer is complete; its headers can be inspected. */
   protected async upload({ method = 'PUT', url, headers, source, size, signal }: DavUpload): Promise<HttpResponse> {
-    const small = size !== undefined && size <= REPEATABLE_SIZE ? await readAll(source).catch(e => { throw toBackendError(e) }) : undefined
-    if (small && small.length !== size) throw new BackendError('local-io', 'The file has changed during the upload')
-    const spooled = !small && this.#auth?.hashesBody ? await spool(source, signal) : undefined
-    const body = new OnceBody(source)
-    const attempt = async () => {
-      const sent = Date.now()
-      const response = await this.send({
-        method, url, ...(headers && { headers }), body: small ?? spooled?.open ?? body.open, expectContinue: this.#expectContinue, retries: 0,
-        ...(size !== undefined && { contentLength: size }), ...withSignal(signal),
-      })
-      // The client starts after three seconds without an answer. Servers that ignore the header are not asked again.
-      if (body.startedAt !== undefined && body.startedAt - sent > 2500) this.#expectContinue = false
-      return response
-    }
+    const content = abortable(source, signal)
+    // They may fail before anybody reads them, who then still gets the error.
+    for (const stream of [source, content]) stream.on('error', () => {})
+    let spooled: Awaited<ReturnType<typeof spool>> | undefined
     try {
+      const small = size !== undefined && size <= REPEATABLE_SIZE ? await readAll(content).catch(e => { throw toBackendError(e) }) : undefined
+      if (small && small.length !== size) throw changed()
+      if (!small && this.#auth?.hashesBody) spooled = await spool(content, signal)
+      const length = size ?? spooled?.size
+      const body = new OnceBody(content)
+      const attempt = async () => {
+        const sent = Date.now()
+        const response = await this.send({
+          // Small files are repeated anyway, and some servers ignore the header, which costs three seconds.
+          method, url, ...(headers && { headers }), body: small ?? spooled?.open ?? body.open, expectContinue: !small && this.#expectContinue, retries: 0,
+          ...(length !== undefined && { contentLength: length }), ...withSignal(signal),
+        })
+        // The client starts after three seconds without an answer. Servers that ignore the header are not asked again.
+        if (body.startedAt !== undefined && body.startedAt - sent > 2500) this.#expectContinue = false
+        return response
+      }
       for (let retried = false; ; retried = true) {
         try { return await attempt() } catch (e) {
           if (body.exhausted) throw interrupted()
@@ -379,32 +408,77 @@ export class WebDavSession extends BaseSession {
         }
       }
     } finally {
+      content.destroy()
       source.destroy()
       await spooled?.remove()
     }
+  }
+  /** Sends a change that must not simply be repeated. `check` finds out whether the server has carried it out without us getting the answer. */
+  async #change(request: HttpRequest, check: () => Promise<boolean>): Promise<void> {
+    const response = await runOnce<HttpResponse | 'done'>(() => this.request({ ...request, retries: 0 }), async () => await check() ? 'done' : undefined, {
+      retries: this.context.options.getNumber('connection.retry', 1), ...withSignal(request.signal),
+    })
+    if (response === 'done') return
+    // 207 lists what could not be processed.
+    if (response.status === 207) await checkMembers(readMultistatus(response, request.signal), { path: parseHref(response.url.pathname, response.url).path })
+    else await response.discard()
+  }
+  async #exists(ref: PathRef, signal?: AbortSignal): Promise<boolean> {
+    try { await this.stat(ref, withSignal(signal)); return true } catch (e) {
+      if (toBackendError(e).code === 'not-found') return false
+      throw e
+    }
+  }
+  /** Attributes of an item that was just created. A failure to read them must not suggest that the change was not made. */
+  async #created(ref: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
+    return this.stat(ref, withSignal(signal)).catch(e => {
+      if (isCanceled(e) || toBackendError(e).code === 'not-found') throw e
+      this.context.log.info('Cannot read the attributes of a new item', { path: ref.path, reason: (e as Error).message })
+      return makeItem(ref.path, ref.type)
+    })
   }
 
   // ---- operations
 
   protected async *list(directory: PathRef, { signal }: ListOptions = {}): AsyncGenerator<RemoteItem[]> {
     const url = this.urlFor({ path: directory.path, type: 'directory' })
-    const match = childMatcher([this.serverPath(directory.path)])
-    for await (const resources of this.propfind(url, { depth: 1, properties: this.listProperties, ...withSignal(signal) })) {
-      const items: RemoteItem[] = []
-      for (const resource of resources) {
-        const found = match(resource.path)
-        if (!found) continue
-        if ('self' in found) {
-          if (!isCollection(resource)) throw new BackendError('not-found', 'This is not a folder', { path: directory.path })
-          continue
-        }
-        if (resource.status !== undefined && resource.status >= 400) continue
-        const path = joinPath(directory.path, found.name)
-        if (!resource.exact) rawPaths.set(this.origin + this.serverPath(path), resource.raw)
-        items.push(this.toItem(resource, path))
+    const matcher = new MemberMatcher<DavResource>(this.serverPath(directory.path), isCollection)
+    /** Encoded form of the names that can have several. */
+    const forms = new Map<string, string>()
+    const toItems = (members: Member<DavResource>[]) => members.flatMap(({ entry, name }): RemoteItem[] => {
+      const { status = 200 } = entry
+      if (name === undefined) {
+        if (status >= 400) throw memberError(status, directory.path, { path: directory.path })
+        if (!isCollection(entry)) throw new BackendError('not-found', 'This is not a folder', { path: directory.path })
+        return []
       }
+      if (status === 404 || status === 410) return []
+      const item = this.toItem(entry, this.#register(directory, url, entry, name, forms))
+      if (status === 401 || status === 403) item.attributes.readable = false
+      return [item]
+    })
+    for await (const resources of this.propfind(url, { depth: 1, properties: this.listProperties, ...withSignal(signal) })) {
+      const items = toItems(resources.flatMap(r => matcher.push(r)))
       if (items.length) yield items
     }
+    const items = toItems(matcher.end())
+    if (items.length) yield items
+  }
+
+  /** Path of a listed item. Remembers its encoded form when that cannot be derived from the path. */
+  #register(directory: PathRef, url: URL, entry: DavResource, name: string, forms: Map<string, string>): string {
+    const raw = entry.raw.slice(entry.raw.lastIndexOf('/') + 1)
+    let { exact } = entry
+    let shown = name
+    if (/[^ -~]|%/.test(name)) {
+      const other = forms.get(name)
+      // The same name in two character sets. Each needs a path of its own.
+      if (other !== undefined && other !== raw) { shown = raw; exact = false } else forms.set(name, raw)
+    }
+    const path = joinPath(directory.path, shown), key = this.origin + this.serverPath(path)
+    if (exact) rawPaths.delete(key)
+    else rawPaths.set(key, url.pathname + raw)
+    return path
   }
 
   protected async stat(ref: PathRef, { signal }: OpOptions = {}): Promise<RemoteItem> {
@@ -426,47 +500,78 @@ export class WebDavSession extends BaseSession {
       if (offset >= size) return emptyStream()
       throw new BackendError('invalid-argument', 'The server rejected the requested range', { path: file.path, status: 416 })
     }
-    const start = response.status === 206 ? /^bytes (\d+)-/i.exec(response.header('content-range') ?? '')?.[1] : undefined
-    if (start !== undefined && Number(start) !== offset) {
+    // Servers may ignore the range and send everything.
+    if (response.status !== 206) return responseStream(response.body, offset, length, signal)
+    const [, first, last, total] = /^bytes (\d+)-(\d+)\/(\d+|\*)/i.exec(response.header('content-range') ?? '') ?? []
+    const wanted = length === undefined ? Infinity : offset + length - 1
+    if (Number(first) !== offset || (Number(last) < wanted && total !== '*' && Number(last) + 1 !== Number(total))) {
       response.body.destroy()
       throw new BackendError('interoperability', 'The server sent another part of the file than requested', { path: file.path })
     }
-    // Servers may ignore the range and send everything.
-    return response.status === 206 ? responseStream(response.body, 0, Infinity, signal) : responseStream(response.body, offset, length, signal)
+    // Cutting closes the connection, so it is only done when necessary.
+    return responseStream(response.body, 0, Number(last) > wanted ? length : Infinity, signal)
   }
 
   protected async write(file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
-    const { signal, modified, metadata, append, offset = 0 } = options
-    let result: WriteResult
-    if (append && offset > 0) {
-      const { attributes } = await this.#append(file, source, options, offset).finally(() => source.destroy())
-      result = { ref: { ...refOf(file), type: 'file' }, attributes }
-    } else {
-      const headers = { ...this.uploadHeaders(file, options), ...this.#lockHeader(file, options.lockToken) }
-      const response = await this.upload({ url: this.urlFor(file), headers, source, ...(options.size !== undefined && { size: options.size }), ...withSignal(signal) })
-      result = this.toWriteResult(file, response, options)
-    }
+    const { signal, modified, metadata, append, offset = 0, lockToken } = options
     const { features } = this
-    if (metadata && Object.keys(metadata).length) await features.metadata?.set(file, metadata, withSignal(signal))
-    if (modified !== undefined && features.timestamps && result.attributes.modified !== modified) {
-      // The content is safe; a server without support for dates must not make the upload fail.
-      try {
-        await features.timestamps.set(file, { modified }, withSignal(signal))
-        result.attributes.modified = modified
-      } catch (e) {
-        if (isCanceled(e)) throw e
-        this.context.log.info('Modification date not stored', { path: file.path, reason: (e as Error).message })
-      }
+    const held = this.#locks.get(file.path)
+    // The lock also covers the attributes that are stored after the content.
+    if (lockToken !== undefined && held?.token !== lockToken) this.#locks.set(file.path, { token: lockToken, renewAt: Infinity })
+    try {
+      const result = append && offset > 0 ? await this.#append(file, source, options, offset) : await this.#replace(file, source, options)
+      if (metadata && Object.keys(metadata).length && features.metadata) await this.storeAttribute('Metadata', file, features.metadata.set(file, metadata, withSignal(signal)))
+      if (modified !== undefined && features.timestamps && result.attributes.modified !== modified
+        && await this.storeAttribute('Modification date', file, features.timestamps.set(file, { modified }, withSignal(signal)))) result.attributes.modified = modified
+      return result
+    } finally {
+      source.destroy()
+      if (lockToken !== undefined && held?.token !== lockToken) { if (held) this.#locks.set(file.path, held); else this.#locks.delete(file.path) }
+    }
+  }
+  /** The content is safe; a server that cannot store an attribute must not make the upload fail. */
+  protected async storeAttribute(what: string, file: PathRef, action: Promise<void>): Promise<boolean> {
+    try { await action; return true } catch (e) {
+      if (isCanceled(e)) throw e
+      this.context.log.info(`${what} not stored`, { path: file.path, reason: (e as Error).message })
+      return false
+    }
+  }
+  /** Stores a complete file. */
+  async #replace(file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
+    const { size, signal } = options
+    const url = this.urlFor(file), headers = { ...this.uploadHeaders(file, options), ...this.#itemLock(file) }
+    const counter = size === undefined ? new CountingStream() : undefined
+    // Failures reach the request through `counter`.
+    if (counter) pipeline(source, counter, () => {})
+    let response: HttpResponse
+    try { response = await this.upload({ url, headers, source: counter ?? source, ...(size !== undefined && { size }), ...withSignal(signal) }) } catch (e) {
+      if (toBackendError(e).status !== 412 || !headers.if) throw e
+      this.#locks.delete(file.path)
+      throw new BackendError('locked', 'The lock on the file has expired', { path: file.path, status: 412, cause: e })
+    }
+    const result = this.toWriteResult(file, response, options)
+    // PHP behind some web servers gets no content without a length, and a redirect may have led to a login page.
+    if (counter || response.url.href !== url.href) {
+      const { attributes } = await this.stat({ path: file.path, type: 'file' }, withSignal(signal))
+      const sent = size ?? counter!.bytes
+      if (attributes.size !== undefined && attributes.size !== sent) throw new BackendError('interoperability', `The server stored ${attributes.size} of ${sent} bytes`, { path: file.path })
+      result.attributes.size = sent
     }
     return result
   }
 
   protected async mkdir(directory: PathRef, { signal }: MkdirOptions = {}): Promise<RemoteItem> {
     const folder: PathRef = { path: directory.path, type: 'directory' }
-    const response = await this.send({ method: 'MKCOL', url: this.urlFor(folder), allow: [405], ...withSignal(signal) })
-    const item = await this.stat(folder, withSignal(signal)).catch(e => { throw response.status === 405 ? new BackendError('unsupported', 'The server does not allow new folders here', { path: folder.path, status: 405 }) : e })
-    if (response.status === 405) throw new BackendError('conflict', 'A file or folder with this name already exists', { path: folder.path, status: 405 })
-    return item
+    const found = () => this.stat(folder, withSignal(signal))
+    try {
+      await this.#change({ method: 'MKCOL', url: this.urlFor(folder), ...withSignal(signal) }, async () => isFolder(await found()))
+    } catch (e) {
+      if (toBackendError(e).status !== 405) throw e
+      const exists = await found().catch(() => undefined)
+      throw new BackendError(exists ? 'conflict' : 'unsupported', exists ? 'A file or folder with this name already exists' : 'The server does not allow new folders here', { path: folder.path, status: 405 })
+    }
+    return this.#created(folder, signal)
   }
 
   /** Whether MOVE and COPY work between two items. */
@@ -474,28 +579,54 @@ export class WebDavSession extends BaseSession {
 
   protected async transfer(method: 'MOVE' | 'COPY', source: PathRef, target: PathRef, { signal, overwrite = false }: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
     const to: PathRef = { path: target.path, type: source.type }
-    const destination = this.urlFor(to)
-    const send = (value: string, allow: number[]) => this.request({
-      method, url: this.urlFor(source), allow, ...withSignal(signal),
-      headers: { destination: value, overwrite: overwrite ? 'T' : 'F', ...(isFolder(source) && { depth: 'infinity' }), ...this.#lockHeader(method === 'MOVE' ? [source, to] : to) },
-    })
-    let response = await send(destination.href, [502])
-    // A server behind a proxy that terminates TLS does not recognise its own address.
-    if (response.status === 502) { await response.discard(); response = await send(destination.pathname, []) }
-    if (response.status === 207) checkMembers(await collectMultistatus(response, signal), { path: source.path })
-    else await response.discard()
-    if (method === 'MOVE') this.#forgetLocks(source.path)
-    return this.stat(to, withSignal(signal))
+    const from = this.serverPath(source.path), destination = this.serverPath(to.path)
+    const refuse = (message: string) => new BackendError('conflict', message, { path: source.path })
+    if (from === destination) throw refuse('Source and target are the same')
+    // Replacing means that the target is deleted first, and the source with it when it is the same item or lies inside.
+    if (isDescendant(destination, from) || (overwrite && isDescendant(from.toLowerCase(), destination.toLowerCase()))) throw refuse('A folder cannot be moved or copied into itself, nor replaced by something inside of it')
+    if (!alike(from, destination) || !await this.#exists(to, signal)) await this.#relocate(method, source, to, overwrite, signal)
+    else if (method === 'MOVE') await detached(this.#renameSimilar(source, to, overwrite), signal)
+    else throw refuse('The server may take source and target for the same item. Choose a name that does not only differ in case.')
+    return this.#created(to, signal)
+  }
+  async #relocate(method: 'MOVE' | 'COPY', source: PathRef, to: PathRef, overwrite: boolean, signal?: AbortSignal): Promise<void> {
+    const move = method === 'MOVE', destination = this.urlFor(to)
+    const send = (pathsOnly: boolean) => this.#change({
+      method, url: this.urlFor(source), ...withSignal(signal),
+      headers: {
+        destination: pathsOnly ? destination.pathname : destination.href, overwrite: overwrite ? 'T' : 'F', ...(isFolder(source) && { depth: 'infinity' }),
+        ...this.#lockHeader(source, move ? [source, to] : [to], pathsOnly),
+      },
+    }, async () => move && !await this.#exists(source, signal) && await this.#exists(to, signal))
+    try { await send(this.#pathsOnly) } catch (e) {
+      if (toBackendError(e).status !== 502 || this.#pathsOnly) throw e
+      // A server behind a proxy that terminates TLS does not recognise its own address.
+      await send(true)
+      this.#pathsOnly = true
+    }
+    if (move) this.#forget(source.path)
+  }
+  /**
+   * Renames an item to a similar name that exists. On a case-insensitive server that is the item itself: it refuses, or
+   * deletes the item in order to replace it. A name in between works there as well as on other servers. Cannot be
+   * canceled, because the item would keep that name.
+   */
+  async #renameSimilar(source: PathRef, to: PathRef, overwrite: boolean): Promise<void> {
+    const between: PathRef = { path: joinPath(dirname(source.path), `~${randomUUID().slice(0, 8)}-${basename(source.path)}`), type: source.type }
+    await this.#relocate('MOVE', source, between, false)
+    try { await this.#relocate('MOVE', between, to, overwrite) } catch (e) {
+      const { code, message } = toBackendError(e)
+      await this.#relocate('MOVE', between, source, false).catch(() => { throw new BackendError(code, `${message}. The item is now called ${basename(between.path)}.`, { path: between.path, cause: e }) })
+      throw e
+    }
   }
 
   protected async remove(items: PathRef[], { signal, onDeleted }: Parameters<DeleteFeature['run']>[1] & object = {}): Promise<void> {
     const folders: string[] = []
     for (const item of items) {
       if (!folders.some(f => isDescendant(item.path, f))) {
-        const response = await this.request({ method: 'DELETE', url: this.urlFor(item), headers: this.#lockHeader(item), ...withSignal(signal) })
-        if (response.status === 207) checkMembers(await collectMultistatus(response, signal), { path: item.path })
-        else await response.discard()
-        this.#forgetLocks(item.path)
+        await this.#change({ method: 'DELETE', url: this.urlFor(item), headers: this.#lockHeader(item, [item]), ...withSignal(signal) }, async () => !await this.#exists(item, signal))
+        if (item.versionId === undefined) this.#forget(item.path)
         if (isFolder(item)) folders.push(item.path)
       }
       onDeleted?.(item)
@@ -549,8 +680,16 @@ export class WebDavSession extends BaseSession {
     await this.send({ method: 'OPTIONS', url: this.urlFor({ path: this.startPath, type: 'directory' }), allow: true, ...withSignal(signal) })
     for (const [path, held] of this.#locks) {
       if (held.renewAt > Date.now()) continue
-      const response = await this.request({ method: 'LOCK', url: this.urlFor({ path, type: 'file' }), headers: { if: `(<${held.token}>)`, timeout: 'Infinite, Second-4100000000' }, ...withSignal(signal) })
-      held.renewAt = activeLock(await response.buffer()).renewAt
+      try {
+        const response = await this.request({ method: 'LOCK', url: this.urlFor({ path, type: 'file' }), headers: { if: `(<${held.token}>)`, timeout: 'Infinite, Second-4100000000' }, ...withSignal(signal) })
+        held.renewAt = activeLock(await response.buffer()).renewAt
+      } catch (e) {
+        const { retriable, message } = toBackendError(e)
+        if (retriable || isCanceled(e)) throw e
+        // The connection is fine; the lock has expired or was removed.
+        this.#locks.delete(path)
+        this.context.log.info('Lock lost', { path, reason: message })
+      }
     }
   }
 
@@ -652,45 +791,71 @@ export class WebDavSession extends BaseSession {
     return new URL(encodeHref(path, folder), this.#origin)
   }
 
-  /** `If` header with the locks this session holds on the given items. */
-  #lockHeader(refs: PathRef | PathRef[], token?: string): HeaderMap {
-    if (!Array.isArray(refs)) {
-      const held = token ?? this.#locks.get(refs.path)?.token
-      return held === undefined ? {} : { if: `(<${held}>)` }
-    }
-    const held = refs.flatMap(ref => { const lock = this.#locks.get(ref.path); return lock ? [`<${this.urlFor(ref).href}> (<${lock.token}>)`] : [] })
-    return held.length ? { if: held.join(' ') } : {}
+  /** `If` header with the lock this session holds on the item of the request. */
+  #itemLock(ref: PathRef): { if?: string } {
+    const token = this.heldLock(ref)
+    return token === undefined ? {} : { if: `(<${token}>)` }
   }
-  #forgetLocks(path: string): void {
+  /** Token of the lock this session holds on an item. */
+  protected heldLock(ref: PathRef): string | undefined { return this.#locks.get(ref.path)?.token }
+  /** `If` header for a request to `item` that changes `changed` with everything in them. */
+  #lockHeader(item: PathRef, changed: PathRef[], pathsOnly = false): { if?: string } {
+    const held = [...this.#locks].filter(([path]) => changed.some(r => r.path === path || isDescendant(path, r.path)))
+    // More servers understand the short form.
+    if (!held.length) return {}
+    if (held.length === 1 && held[0]![0] === item.path) return this.#itemLock(item)
+    return { if: held.map(([path, { token }]) => { const { href, pathname } = this.urlFor({ path, type: 'file' }); return `<${pathsOnly ? pathname : href}> (<${token}>)` }).join(' ') }
+  }
+  /** Drops what was known about an item that is gone. */
+  #forget(path: string): void {
     for (const held of this.#locks.keys()) if (held === path || isDescendant(held, path)) this.#locks.delete(held)
+    const key = this.origin + this.serverPath(path)
+    for (const known of rawPaths.keys()) if (known === key || known.startsWith(key + '/')) rawPaths.delete(known)
   }
 
-  /**
-   * Continues an incomplete file. SabreDAV has a documented extension; Apache and others accept `Content-Range`, which
-   * a server may also ignore, so the result is checked.
-   */
-  async #append(file: PathRef, source: Readable, options: WriteOptions, offset: number): Promise<RemoteItem> {
+  /** Continues an incomplete file, with the documented extension of SabreDAV or with `Content-Range`. */
+  async #append(file: PathRef, source: Readable, options: WriteOptions, offset: number): Promise<WriteResult> {
     const { size, signal } = options
+    const patch = this.#capabilities.classes.has('sabredav-partialupdate')
     const refused = (cause?: unknown) => new BackendError('unsupported', 'The server cannot resume uploads. Upload the file again.', { path: file.path, cause })
-    const { classes, server, microsoft } = this.#capabilities
-    const patch = classes.has('sabredav-partialupdate')
-    if (size === undefined || (!patch && (this.#appendable === false || microsoft || /nginx/i.test(server)))) throw refused()
+    if (size === undefined || (!patch && !await detached(this.#acceptsRanges(file), signal))) throw refused()
     const total = offset + size
     if (size > 0) {
-      const headers = { ...this.#lockHeader(file, options.lockToken), ...(patch
+      const headers = { ...this.#itemLock(file), ...(patch
         ? { 'content-type': 'application/x-sabredav-partialupdate', 'x-update-range': `bytes=${offset}-${total - 1}` }
         : { ...this.uploadHeaders(file, options), 'content-range': `bytes ${offset}-${total - 1}/${total}` }) }
       try {
         await this.upload({ ...(patch && { method: 'PATCH' }), url: this.urlFor(file), headers, source, size, ...withSignal(signal) })
       } catch (e) {
-        if (![400, 405, 415, 416, 501].includes(Number(toBackendError(e).status))) throw e
-        this.#appendable = false
-        throw refused(e)
+        throw NO_RANGES.includes(Number(toBackendError(e).status)) ? refused(e) : e
       }
     }
     const item = await this.stat({ path: file.path, type: 'file' }, withSignal(signal))
-    if (item.attributes.size !== total) { this.#appendable = false; throw refused() }
-    return item
+    if (item.attributes.size !== total) throw refused()
+    return { ref: { ...refOf(file), type: 'file' }, attributes: item.attributes }
+  }
+  /**
+   * Apache and a few others accept parts of a file. Most servers that do not know `Content-Range` replace the whole file with
+   * the part instead of refusing it, so a small file of our own has to find out. Parallel uploads share the result.
+   */
+  #acceptsRanges(file: PathRef): Promise<boolean> {
+    const { server, microsoft } = this.#capabilities
+    if (microsoft || /nginx/i.test(server)) return Promise.resolve(false)
+    return this.#appendable ??= (async () => {
+      const url = this.urlFor({ path: joinPath(dirname(file.path), `~${randomUUID().slice(0, 8)}-uploadduck.tmp`), type: 'file' })
+      const put = (body: string, headers: HeaderMap = {}) => this.send({ method: 'PUT', url, body, headers: { 'content-type': 'application/octet-stream', ...headers } })
+      try {
+        await put('ab')
+        await put('cd', { 'content-range': 'bytes 2-3/4' })
+        return (await (await this.request({ url })).buffer(1024)).toString() === 'abcd'
+      } catch (e) {
+        if (typeof toBackendError(e).status === 'number' && !toBackendError(e).retriable) return false
+        this.#appendable = undefined
+        throw e
+      } finally {
+        await this.send({ method: 'DELETE', url }).catch(e => this.context.log.info('Cannot delete a test file', { url: url.pathname, reason: (e as Error).message }))
+      }
+    })()
   }
 }
 

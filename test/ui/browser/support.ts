@@ -4,6 +4,7 @@ import { makeItem } from '../../../src/core/util/paths.ts'
 import { createMockBridge } from '../../../src/ui/dev/mock.ts'
 import type { MockBridge } from '../../../src/ui/dev/mock.ts'
 import { createClipboard } from '../../../src/ui/windows/browser/clipboard.ts'
+import type { ClipboardChannel } from '../../../src/ui/windows/browser/clipboard.ts'
 import { createController } from '../../../src/ui/windows/browser/controller.ts'
 import { loadPrefs } from '../../../src/ui/windows/browser/prefs.ts'
 import type { Ui } from '../../../src/ui/windows/browser/ui.ts'
@@ -36,13 +37,11 @@ export function scriptedUi(answers: Answers = {}): Ui & { errors: unknown[]; ask
     errors, asked,
     error: async e => { errors.push(e); return false }, message: async title => { asked.push(title) }, confirm: async q => { asked.push(q.title); return { ok: true, checked: false } },
     text: none('text'), newFolder: none('newFolder'), newVault: none('newVault'), upload: none('upload'), synchronize: none('synchronize'), download: none('download'), restoreDays: none('restoreDays'),
-    share: none('share'), command: none('command'), connection: none('connection'), importBookmarks: none('importBookmarks'), toolbar: none('toolbar'), ...answers,
+    share: none('share'), command: none('command'), chooseHost: none('chooseHost'), connection: none('connection'), importBookmarks: none('importBookmarks'), toolbar: none('toolbar'), ...answers,
   }
 }
-export function memoryStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
-  const map = new Map<string, string>()
-  return { getItem: k => map.get(k) ?? null, setItem: (k, v) => { map.set(k, v) }, removeItem: k => { map.delete(k) } }
-}
+/** Channel without other windows. */
+const alone = (): ClipboardChannel => ({ postMessage() {}, close() {}, onmessage: null })
 
 export async function testController(options: { engine?: Partial<EngineMethods>; shell?: Partial<ShellMethods>; answers?: Answers; prefs?: Record<string, string>; params?: WindowParams; id?: string; textFocused?: () => boolean } = {}) {
   const { duck, calls } = recordingBridge(options)
@@ -51,7 +50,7 @@ export async function testController(options: { engine?: Partial<EngineMethods>;
   const prefs = await loadPrefs(duck.engine as DuckBridge['engine'], e => ui.errors.push(e))
   const edits: string[] = [], activated: string[] = []
   const controller = createController({
-    id: options.id ?? 'mock', params: options.params ?? {}, duck, prefs, ui, info: await duck.shell.call('app.info'), clipboard: createClipboard(memoryStorage()),
+    id: options.id ?? 'mock', params: options.params ?? {}, duck, prefs, ui, info: await duck.shell.call('app.info'), clipboard: createClipboard(alone()),
     page: { textFocused: options.textFocused ?? (() => false), edit: a => { edits.push(a) } }, activateWindow: w => { activated.push(w) },
   })
   calls.length = 0

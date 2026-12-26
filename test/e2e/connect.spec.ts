@@ -1,0 +1,145 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, shot, test } from './support/app.ts'
+import { S3_KEY, S3_SECRET } from './support/servers.ts'
+import { button, check, connected, dialog, field, list, menu, names, openConnection, path, press, row, SFTP, status, trustCertificate } from './support/ui.ts'
+
+test('SFTP: unknown host key, wrong password, then the right one', async ({ duck, servers }) => {
+  const server = await servers.sftp({ password: 'correct horse' })
+  writeFileSync(join(server.root, 'hello.txt'), 'hello')
+  duck.secrets.push('correct horse', 'wrong battery')
+  const page = await duck.start()
+  await shot(duck, page, 'browser-bookmarks-empty')
+  const login = { protocol: SFTP, port: server.port, username: 'duck', password: 'wrong battery' }
+  const knownHosts = join(duck.profile.home, '.ssh', 'known_hosts')
+
+  // Nothing is sent to a server whose key the user does not accept.
+  await openConnection(page, login)
+  const question = dialog(page, 'Unknown fingerprint')
+  await expect(question).toContainText('SHA256:')
+  await expect(question).toContainText('ssh-ed25519')
+  await shot(duck, page, 'dialog-host-key')
+  await button(question, 'Deny').click()
+  const failure = dialog(page, 'Host key verification failed')
+  await expect(failure).toBeVisible()
+  expect(existsSync(knownHosts)).toBe(false)
+  await button(failure, 'Try Again').click()
+  await button(question, 'Allow').click()
+
+  const prompt = dialog(page, 'Login - 127.0.0.1')
+  await expect(prompt).toBeVisible()
+  await shot(duck, page, 'dialog-login')
+  await field(prompt, 'Password:').fill('correct horse')
+  await check(prompt, 'Save Password', false)
+  await button(prompt, 'Login').click()
+  await connected(page, '/')
+  await expect(row(page, 'hello.txt')).toBeVisible()
+  expect(await names(page)).toEqual(['hello.txt'])
+  await shot(duck, page, 'browser-files')
+  expect(readFileSync(knownHosts, 'utf8')).toMatch(new RegExp(`^\\[127\\.0\\.0\\.1\\]:${server.port} ssh-ed25519 `, 'm'))
+  expect(duck.profile.secrets()).toEqual({})
+
+  // The key is known now.
+  await press(page, 'Control+y')
+  await expect(status(page)).toContainText('Ready')
+  await openConnection(page, { ...login, password: 'correct horse' })
+  await connected(page, '/')
+})
+
+test('SFTP: a changed host key is refused by default', async ({ duck, servers }) => {
+  const server = await servers.sftp({ password: 'secret' })
+  const page = await duck.start()
+  const login = { protocol: SFTP, port: server.port, username: 'duck', password: 'secret' }
+  await openConnection(page, login)
+  await button(dialog(page, 'Unknown fingerprint'), 'Allow').click()
+  await connected(page)
+  await press(page, 'Control+y')
+  await server.cut()
+  await server.again({ hostKey: `${server.root}.other` })
+  await openConnection(page, login)
+  const warning = dialog(page, 'Changed fingerprint')
+  await expect(warning).toContainText('has changed')
+  await shot(duck, page, 'dialog-host-key-changed')
+  // Enter takes the default button.
+  await page.keyboard.press('Enter')
+  await expect(dialog(page, 'Host key verification failed')).toBeVisible()
+})
+
+test('FTPS: unknown certificate, wrong password, then the right one, saved for the next start', async ({ duck, servers }) => {
+  const server = await servers.ftps()
+  writeFileSync(join(server.root, 'index.html'), '<h1>duck</h1>')
+  duck.secrets.push('quack', 'moo moo')
+  let page = await duck.start()
+  await openConnection(page, { protocol: 'FTP-SSL (Explicit AUTH TLS)', port: server.port, username: 'duck', password: 'moo moo', save: true })
+  const question = dialog(page, 'Certificate Error - 127.0.0.1')
+  await button(question, 'Show Certificate').click()
+  await expect(question).toContainText('SHA-256:')
+  await expect(question).toContainText('localhost')
+  await shot(duck, page, 'dialog-certificate')
+  await trustCertificate(page)
+  const prompt = dialog(page, 'Login - 127.0.0.1')
+  await field(prompt, 'Password:').fill('quack')
+  await check(prompt, 'Save Password')
+  await button(prompt, 'Login').click()
+  await connected(page, '/')
+  await expect(row(page, 'index.html')).toBeVisible()
+  // Only the password that worked is kept.
+  await expect.poll(() => Object.values(duck.profile.secrets())).toEqual(['quack'])
+  await duck.quit()
+
+  // The workspace opens the connection again: certificate and password are known.
+  page = await duck.start()
+  await connected(page, '/')
+  await expect(row(page, 'index.html')).toBeVisible()
+})
+
+test('WebDAV over TLS: unknown certificate, wrong password, then the right one', async ({ duck, servers }) => {
+  const server = await servers.webdav()
+  writeFileSync(join(server.root, 'plan.txt'), 'plan')
+  duck.secrets.push('s3cret:pass')
+  const page = await duck.start()
+  await openConnection(page, { protocol: 'WebDAV (HTTP/SSL)', port: server.port, username: 'tester', password: 'wrong' })
+  await trustCertificate(page)
+  const prompt = dialog(page, 'Login - 127.0.0.1')
+  await field(prompt, 'Password:').fill('s3cret:pass')
+  await button(prompt, 'Login').click()
+  await connected(page, '/')
+  await expect(row(page, 'plan.txt')).toBeVisible()
+})
+
+test('S3: enable a connection profile, create a bucket, open a signed URL', async ({ duck, servers }) => {
+  const server = await servers.s3()
+  duck.secrets.push(S3_SECRET)
+  const page = await duck.start()
+  await press(page, 'Control+,')
+  const preferences = await duck.window(/^Preferences$/)
+  await preferences.locator('.pref-pages .k-row', { hasText: 'Profiles' }).click()
+  await preferences.getByPlaceholder('Search').fill('s3 (http)')
+  await check(preferences, 'S3 (HTTP)')
+  await shot(duck, preferences, 'preferences-profiles-filtered')
+  await button(preferences.locator('.pref-buttons'), 'Close').click()
+
+  await openConnection(page, { protocol: 'S3 (HTTP)', port: server.port, username: S3_KEY, password: S3_SECRET })
+  await connected(page, '/')
+  await list(page).focus()
+  await page.keyboard.press('Control+Shift+n')
+  const volume = dialog(page, 'New Volume')
+  await field(volume, 'Name:').fill('e2e-bucket')
+  await shot(duck, page, 'dialog-new-volume')
+  await button(volume, 'Create').click()
+  await row(page, 'e2e-bucket').dblclick()
+  await expect(path(page)).toHaveValue('/e2e-bucket')
+  await list(page).focus()
+  await page.keyboard.press('Control+Shift+f')
+  const file = dialog(page, 'New File')
+  await file.getByRole('textbox').fill('empty & more.txt')
+  await button(file, 'Create').click()
+  await row(page, 'empty & more.txt').click()
+  await page.locator('.k-menubar-item', { hasText: /^Edit$/ }).click()
+  await page.locator('.k-menu [data-id="edit.copyUrl"]').click()
+  await page.locator('.k-menu').nth(1).getByRole('menuitem', { name: /Pre-Signed/ }).first().click()
+  await expect.poll(async () => (await duck.desktop()).clipboard).toContain('X-Amz-Signature=')
+  // The server checks the signature.
+  const answer = await fetch((await duck.desktop()).clipboard)
+  expect([answer.status, await answer.text()]).toEqual([200, ''])
+})

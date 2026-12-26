@@ -119,10 +119,13 @@ describe.runIf(hasPython)('Nextcloud', () => {
       await expect(s.features.delete!.run([file('/readonly-delete.txt')])).rejects.toMatchObject({ code: 'access-denied', message: 'Not allowed to delete' })
     })
     it('protects the root folder', async () => {
-      for (const path of ['/', FILES, '/cloud/remote.php/webdav', '/cloud/remote.php']) {
-        await expect(s.features.delete!.run([folder(path)])).rejects.toMatchObject({ code: 'unsupported' })
-        expect(s.features.move!.supported(folder(path), folder('/x'))).toBe(false)
+      // The last form is only an address when the bookmark says so.
+      const other = await connected(cloud, { host: { defaultPath: '/cloud/remote.php' } })
+      for (const [session, path] of [[s, '/'], [s, FILES], [s, '/cloud/remote.php/webdav'], [other, '/cloud/remote.php']] as const) {
+        await expect(session.features.delete!.run([folder(path)])).rejects.toMatchObject({ code: 'unsupported' })
+        expect(session.features.move!.supported(folder(path), folder('/x'))).toBe(false)
       }
+      await other.close()
       expect(cloud.log.some(r => r.method === 'DELETE')).toBe(false)
     })
     it('reports quota and addresses', async () => {

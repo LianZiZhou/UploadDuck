@@ -2,6 +2,13 @@ import type { Host } from '../contracts/host.ts'
 import { stableUuid } from './uuid.ts'
 
 export interface ImportedSite { host: Host; password?: string }
+/** Learns about an entry or file that is not imported. */
+export type Skip = (name: string | undefined, reason: string) => void
+export const NO_SERVER = 'The entry has no server name'
+export const NO_PROTOCOL = 'The protocol is not supported'
+
+/** Looks up a value from a file, which could also be the name of an object member such as `constructor`. */
+export function pick<T>(table: Record<string, T>, key: string | undefined): T | undefined { return key !== undefined && Object.hasOwn(table, key) ? table[key] : undefined }
 
 interface ProtocolDefaults { port: number; hostname?: string }
 /** Protocols other applications can refer to, with what they leave out. */
@@ -76,27 +83,34 @@ export interface SiteFields extends Partial<Omit<Host, 'uuid' | 'protocol' | 'po
   protocol: ImportProtocol
   port?: number | string | undefined
   password?: string | undefined
+  /** FTPS that starts with TLS instead of asking for it. */
+  implicit?: boolean
 }
 type Loose<T> = { [K in keyof T]: T[K] | undefined }
 
-/** Creates a bookmark from the fields of another application, or undefined when they do not name a server. */
-export function createSite(fields: Loose<SiteFields>): ImportedSite | undefined {
-  const { protocol, hostname, port, password, username, nickname, defaultPath, labels, ...rest } = fields
-  if (!protocol) return undefined
+const IMPLICIT_PORT = 990
+
+/** Creates a bookmark from the fields of another application. Without a protocol or server there is none, and `skip` learns why. */
+export function createSite(fields: Loose<SiteFields>, skip?: Skip): ImportedSite | undefined {
+  const { protocol, hostname, port, password, username, nickname, defaultPath, labels, implicit, ...rest } = fields
+  const name = [...labels ?? [], nickname ?? hostname ?? username ?? ''].map(part => part.trim()).filter(Boolean).join('/') || undefined
+  if (!protocol) { skip?.(name, NO_PROTOCOL); return undefined }
   const defaults: ProtocolDefaults = PROTOCOLS[protocol]
   let address = hostname?.trim() || defaults.hostname || ''
   // Azure addresses a storage account by its own host name.
   if (protocol === 'azure' && username && (address === '' || address === AZURE_SUFFIX)) address = `${username.trim()}.${AZURE_SUFFIX}`
   const server = parseServer(address)
-  if (!server) return undefined
+  if (!server) { skip?.(name, NO_SERVER); return undefined }
   const user = username?.trim() || server.username
   const anonymous = rest.anonymous || (protocol === 'ftp' || protocol === 'ftps') && user?.toLowerCase() === 'anonymous'
   const path = (defaultPath?.trim() || server.path)?.replaceAll('\\', '/')
   const title = nickname?.trim()
   const groups = [...new Set((labels ?? []).map(label => label.trim()).filter(Boolean))]
   const host: Host = {
-    uuid: '', protocol, hostname: server.hostname, port: toPort(port) ?? server.port ?? defaults.port,
+    uuid: '', protocol, hostname: server.hostname, port: toPort(port) ?? server.port ?? (implicit ? IMPLICIT_PORT : defaults.port),
   }
+  // Otherwise the port tells which kind it is.
+  if (protocol === 'ftps' && implicit !== undefined && implicit !== (host.port === IMPLICIT_PORT)) host.custom = { 'ftp.tls.implicit': String(implicit) }
   for (const [key, value] of Object.entries(rest)) {
     if (value !== undefined && value !== '') Object.assign(host, { [key]: value })
   }

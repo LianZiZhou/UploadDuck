@@ -32,7 +32,10 @@ for (const [address, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0',
 /** Address without the IPv6 notation of dual-stack sockets. */
 export function plainAddress(address: string): string { return address.replace(/^::ffff:(?=[\d.]+$)/i, '') }
 
-/** Servers behind NAT often announce their internal address, which is only reachable from the inside. */
+/**
+ * Whether an announced address can be meant seriously: servers behind NAT often name their internal one, which is only
+ * reachable from the inside.
+ */
 export function isUsable(announced: string, peer: string): boolean {
   if (!net.isIPv4(announced) || announced.startsWith('0.')) return false
   if (announced.startsWith('127.') || peer.startsWith('127.')) return announced === peer
@@ -61,9 +64,12 @@ export async function passive(c: FtpConnection, mode: 'epsv' | 'pasv', signal?: 
   const target = mode === 'epsv' ? { address: '', port: parseEpsv(reply.text) } : parsePasv(reply.text)
   if (!target?.port) throw new DataConnectionError(new BackendError('interoperability', `Unexpected reply to ${mode.toUpperCase()}: ${reply.text}`))
   const { port } = target
-  const hosts = isUsable(target.address, c.peer) ? [target.address, c.peer] : [c.peer]
+  // Like with EPSV, the connection goes to the server itself. Otherwise it could make us connect to any computer in our network.
+  const elsewhere = target.address !== c.peer && isUsable(target.address, c.peer) ? target.address : undefined
+  const allowed = elsewhere !== undefined && !c.context.options.getBoolean('ftp.datachannel.verify', true)
+  const hosts = allowed ? [elsewhere, c.peer] : [c.peer]
   let failure: BackendError | undefined
-  for (const host of new Set(hosts)) {
+  for (const host of hosts) {
     try {
       const socket = await c.context.connector.connect({ host, port, timeout: Math.min(c.timeout, CONNECT_TIMEOUT), ...(signal && { signal }) })
       socket.on('error', () => { /* seen by the reader or writer of the stream */ })
@@ -73,6 +79,7 @@ export async function passive(c: FtpConnection, mode: 'epsv' | 'pasv', signal?: 
       if (failure.code === 'canceled') throw failure
     }
   }
+  if (elsewhere && !allowed) failure = new BackendError(failure!.code, `${failure!.message}. The server wants to use the address ${elsewhere} for data connections, which the option ftp.datachannel.verify forbids.`, { cause: failure })
   throw new DataConnectionError(failure!)
 }
 

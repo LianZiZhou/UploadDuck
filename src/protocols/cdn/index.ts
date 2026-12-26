@@ -1,13 +1,13 @@
 import type { CdnDistribution, CdnMethod, Host, OpOptions, PathRef, ProtocolDescriptor, SessionContext, UrlEntry } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
-import { encodePath, isDescendant, isFolder, keyOf, volumeOf } from '../../core/util/paths.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
+import { basename, encodePath, isDescendant, isFolder, keyOf, volumeOf } from '../../core/util/paths.ts'
 import type { S3Access } from '../s3/types.ts'
 import { CloudFront, invalidationPath } from './cloudfront.ts'
 import type { Origin } from './cloudfront.ts'
 import type { KeyCdn } from './keycdn.ts'
 import { cloudFrontAccount, keyCdnAccount } from './login.ts'
 import { METHOD_LABELS } from './types.ts'
-import type { CdnProvider } from './types.ts'
+import type { CdnProvider, Distribution } from './types.ts'
 import { readWebsite, websiteDomain, writeWebsite } from './website.ts'
 
 export type { CdnProvider } from './types.ts'
@@ -15,26 +15,35 @@ export type { CdnProvider } from './types.ts'
 /** Remembers what was read, so that links can be offered without asking the service again. */
 class Known {
   readonly #name: string
-  readonly #volumes = new Map<string, Map<CdnMethod, CdnDistribution>>()
+  readonly #volumes = new Map<string, Map<CdnMethod, Distribution>>()
   constructor(name: string) { this.#name = name }
 
-  keep(volume: string, d: CdnDistribution): CdnDistribution {
-    const methods = this.#volumes.get(volume) ?? new Map<CdnMethod, CdnDistribution>()
+  keep(volume: string, d: Distribution): CdnDistribution {
+    const methods = this.#volumes.get(volume) ?? new Map<CdnMethod, Distribution>()
     this.#volumes.set(volume, methods.set(d.method, d))
-    return d
+    const { originPath: _path, insecureNames: _names, ...distribution } = d
+    return distribution
   }
-  index(volume: string, method: CdnMethod): string | undefined { return this.#volumes.get(volume)?.get(method)?.indexDocument }
+  get(volume: string, method: CdnMethod): Distribution | undefined { return this.#volumes.get(volume)?.get(method) }
+  /** The state that the user has changed, unless it is one of another distribution. */
+  shown(volume: string, { method, id }: CdnDistribution): Distribution | undefined { const d = this.get(volume, method); return d?.id === id ? d : undefined }
   /** `path` is encoded and starts with a slash. */
   urls(volume: string, path: string): UrlEntry[] {
-    return [...this.#volumes.get(volume)?.values() ?? []].filter(d => d.enabled && d.url).flatMap(d => {
+    return [...this.#volumes.get(volume)?.values() ?? []].filter(d => d.enabled).flatMap(d => {
       const label = d.method === 'website' ? METHOD_LABELS.website : `${this.#name} ${METHOD_LABELS[d.method]}`
+      const shown = d.originPath ? below(path, encodePath(decode(d.originPath))) : path
+      if (shown === undefined) return []
       return [
-        { kind: 'cdn' as const, url: d.url + path, label: `${label} URL` },
-        ...d.cnames.map(c => ({ kind: 'cdn' as const, url: `https://${c}${path}`, label: `${label} URL (${c})` })),
+        ...(d.url ? [{ kind: 'cdn' as const, url: d.url + shown, label: `${label} URL` }] : []),
+        ...d.cnames.map(c => ({ kind: 'cdn' as const, url: `${d.insecureNames ? 'http' : 'https'}://${c}${shown}`, label: `${label} URL (${c})` })),
       ]
     })
   }
 }
+
+/** `path` relative to `folder`, starting with a slash. */
+function below(path: string, folder: string): string | undefined { return path === folder ? '/' : isDescendant(path, folder) ? path.slice(folder.length) : undefined }
+function decode(path: string): string { try { return decodeURIComponent(path) } catch { return path } }
 
 const STREAMING = 'Amazon CloudFront discontinued streaming (RTMP) distributions on December 31, 2020.'
 
@@ -65,7 +74,7 @@ export function createCloudFrontCdn({ host, context, s3 }: { host: Host; context
     }
     if (method !== 'download') throw new BackendError('unsupported', method === 'streaming' ? STREAMING : 'Not available for buckets.')
     // Older distributions name the bucket as `<bucket>.s3.amazonaws.com` or `<bucket>.s3-<region>.amazonaws.com`.
-    const matches = (d: string) => d.startsWith(`${name}.s3`) && /^\.s3(?:[.-](?:dualstack\.)?[a-z]+-[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$/.test(d.slice(name.length))
+    const matches = (d: string) => d.startsWith(`${name}.s3`) && /^\.s3(?:[.-](?!website-)(?:dualstack\.)?[a-z]+-[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$/.test(d.slice(name.length))
     return { method, domain: `${bucket}.s3.${region}.${s3.dnsSuffix}`, matches, logBucket: bucket }
   }
   return {
@@ -81,29 +90,47 @@ export function createCloudFrontCdn({ host, context, s3 }: { host: Host; context
       const bucket = bucketOf(volume)
       const signal = until(options)
       const { method } = distribution
-      return known.keep(bucket, method === 'website' ? await writeWebsite(s3, bucket, distribution, signal)
-        : await cloudFront.write(await originOf(bucket, method, signal), distribution, signal))
+      return known.keep(bucket, method === 'website' ? await writeWebsite(s3, context, bucket, distribution, signal)
+        : await cloudFront.write(await originOf(bucket, method, signal), distribution, known.shown(bucket, distribution), signal))
     },
     async purge(volume, method, files, options) {
       const bucket = bucketOf(volume)
       const signal = until(options)
       if (method === 'website') throw new BackendError('unsupported', 'The website endpoint has no cache that could be purged.')
-      const paths = purgePaths(files.map(f => ({ path: '/' + keyOf(f.path), folder: isFolder(f) })), known.index(bucket, method))
-      await cloudFront.invalidate(await originOf(bucket, method, signal), paths, signal)
+      const targets = files.map(f => ({ path: '/' + keyOf(f.path), folder: isFolder(f) }))
+      // The website endpoint answers requests for every folder with its index document.
+      const index = method === 'website-cdn' ? (await readWebsite(s3, bucket, signal)).indexDocument : undefined
+      await purgeFiles(cloudFront, known, bucket, await originOf(bucket, method, signal), targets, signal, index)
     },
     urls: file => known.urls(volumeOf(file.path) ?? '', '/' + encodePath(keyOf(file.path))),
     close,
   }
 }
 
-/** Invalidation paths; the default root object is cached under `/` too. */
-function purgePaths(files: { path: string; folder: boolean }[], index: string | undefined): string[] {
+interface Target { path: string; folder: boolean }
+
+/** Invalidates files in the distribution that was shown, or that is found now. */
+async function purgeFiles(cloudFront: CloudFront, known: Known, volume: string, origin: Origin, files: Target[], signal: AbortSignal, folderIndex?: string): Promise<void> {
+  let d = known.get(volume, origin.method)
+  if (!d?.id) known.keep(volume, d = await cloudFront.read(origin, signal))
+  if (!d.id) throw new BackendError('not-found', 'There is no CloudFront distribution to invalidate files of.')
+  const paths = purgePaths(files, d.indexDocument, folderIndex, decode(d.originPath ?? ''))
+  if (!paths.length) throw new BackendError('not-found', `The CloudFront distribution only shows the files below ${d.originPath}.`)
+  await cloudFront.invalidate(d.id, paths, signal)
+}
+
+/** Invalidation paths for a distribution that shows the folder `root`; the default root object is cached under `/` too. */
+function purgePaths(files: Target[], index: string | undefined, folderIndex: string | undefined, root: string): string[] {
   const paths = new Set<string>()
   for (const { path, folder } of files) {
-    if (folder) paths.add(invalidationPath(path === '/' ? '/' : path + '/') + '*')
+    const shown = root ? below(path, root) : path
+    if (folder && (shown === '/' || isDescendant(root, path))) paths.add('/*')
+    else if (shown === undefined) continue
+    else if (folder) paths.add(invalidationPath(shown + '/*'))
     else {
-      paths.add(invalidationPath(path))
-      if (index !== undefined && path === '/' + index) paths.add('/')
+      paths.add(invalidationPath(shown))
+      if (index !== undefined && shown === '/' + index) paths.add('/')
+      if (folderIndex !== undefined && basename(shown) === folderIndex) paths.add(invalidationPath(shown.slice(0, -folderIndex.length)))
     }
   }
   return paths.has('/*') ? ['/*'] : [...paths]
@@ -128,14 +155,16 @@ export function createCustomOriginCdn({ host, context }: { host: Host; descripto
 
   type Account = { kind: 'cloudfront'; cdn: CloudFront } | { kind: 'keycdn'; cdn: KeyCdn }
   let account: Promise<Account> | undefined
-  const connect = (signal: AbortSignal): Promise<Account> => {
-    if (!account) {
-      account = keyCdn
-        ? keyCdnAccount(host, context, cdn => cdn.read(web.origin, 'custom', signal)).then(cdn => ({ kind: 'keycdn' as const, cdn }))
-        : cloudFrontAccount(host, context, cdn => cdn.read(origin, signal)).then(cdn => ({ kind: 'cloudfront' as const, cdn }))
-      account.catch(() => { account = undefined })
+  const connect = async (signal: AbortSignal): Promise<Account> => {
+    account ??= (keyCdn
+      ? keyCdnAccount(host, context, cdn => cdn.read(web.origin, 'custom', signal)).then(cdn => ({ kind: 'keycdn' as const, cdn }))
+      : cloudFrontAccount(host, context, cdn => cdn.read(origin, signal)).then(cdn => ({ kind: 'cloudfront' as const, cdn }))
+    ).catch((e: unknown) => { account = undefined; throw e })
+    try { return await account } catch (e) {
+      // Another caller that shares this login may have been canceled.
+      if (signal.aborted || toBackendError(e).code !== 'canceled') throw e
+      return connect(signal)
     }
-    return account
   }
   const check = (method: CdnMethod) => { if (method !== 'custom') throw new BackendError('unsupported', method === 'streaming' ? STREAMING : 'Only custom origin distributions are available for this server.') }
   return {
@@ -152,14 +181,14 @@ export function createCustomOriginCdn({ host, context }: { host: Host; descripto
       check(distribution.method)
       const signal = until(options)
       const a = await connect(signal)
-      return known.keep('', a.kind === 'keycdn' ? await a.cdn.write(web.origin, distribution, signal) : await a.cdn.write(origin, distribution, signal))
+      return known.keep('', a.kind === 'keycdn' ? await a.cdn.write(web.origin, distribution, signal) : await a.cdn.write(origin, distribution, known.shown('', distribution), signal))
     },
     async purge(_volume, method, files, options) {
       check(method)
       const signal = until(options)
       const a = await connect(signal)
       const targets = files.map(f => ({ path: relative(f.path), folder: isFolder(f) }))
-      if (a.kind === 'cloudfront') return a.cdn.invalidate(origin, purgePaths(targets, known.index('', method)), signal)
+      if (a.kind === 'cloudfront') return purgeFiles(a.cdn, known, '', origin, targets, signal)
       return a.cdn.purge(web.origin, targets.some(t => t.folder) ? undefined : targets.map(t => web.path + encodePath(t.path)), signal)
     },
     urls(file) {

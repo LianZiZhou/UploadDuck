@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { Readable, addAbortSignal } from 'node:stream'
+import { Readable } from 'node:stream'
 import mime from 'mime'
 import type { Acl, Checksum, PathRef, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
@@ -7,7 +7,7 @@ import type { HttpResponse } from '../../core/net/http.ts'
 import { sleep, throwIfAborted } from '../../core/util/async.ts'
 import { createHasher } from '../../core/util/checksum.ts'
 import { basename, encodeRfc3986 } from '../../core/util/paths.ts'
-import { chunked } from '../../core/util/streams.ts'
+import { abortable, chunked } from '../../core/util/streams.ts'
 import { predefinedAcl, toAccessControls } from './acl.ts'
 import { backoff, locateObject, withSignal } from './api.ts'
 import type { Location, StorageApi } from './api.ts'
@@ -52,7 +52,7 @@ export const checksumFields = (checksum: Checksum | undefined): { md5Hash?: stri
 export const hashHeader = (fields: { md5Hash?: string; crc32c?: string }): string =>
   [fields.crc32c && `crc32c=${fields.crc32c}`, fields.md5Hash && `md5=${fields.md5Hash}`].filter(Boolean).join(',')
 
-/** Stores small content with one request (metadata and content in a `multipart/related` body). */
+/** Stores small content with one request (metadata and content in a `multipart/related` body). `create` refuses to replace anything. */
 export async function insertObject(api: StorageApi, target: Location, data: Buffer, o: UploadSettings & { checksum?: Checksum; create?: boolean; signal?: AbortSignal }): Promise<ObjectResource> {
   const hasher = createHasher('crc32c')
   hasher.update(data)
@@ -63,12 +63,17 @@ export async function insertObject(api: StorageApi, target: Location, data: Buff
     const head = Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ ...o.settings, ...acl.settings, ...checksums, name: target.key })}\r\n`
       + `--${boundary}\r\nContent-Type: ${o.settings.contentType}\r\n\r\n`)
     const tail = Buffer.from(`\r\n--${boundary}--\r\n`)
-    return api.json<ObjectResource>({
-      method: 'POST', url: uploadUrl(target.bucket), buckets: [target.bucket], ...withSignal(o.signal),
+    const request = (): Promise<ObjectResource> => api.json<ObjectResource>({
+      method: 'POST', url: uploadUrl(target.bucket), ...(o.create && { retries: 0 }), buckets: [target.bucket], ...withSignal(o.signal),
       query: { uploadType: 'multipart', ...acl.query, ifGenerationMatch: o.create ? 0 : undefined, fields: OBJECT_FIELDS },
       headers: { 'content-type': `multipart/related; boundary=${boundary}` },
       body: () => Readable.from([head, data, tail], { objectMode: false }), contentLength: head.length + data.length + tail.length,
     })
+    if (!o.create) return request()
+    return api.once(request, async started => {
+      const found = await api.newObject(target, started, o.signal)
+      return found?.crc32c === checksums.crc32c && found.contentType === o.settings.contentType ? found : undefined
+    }, o.signal)
   }
   return o.acl ? api.withAcl(target.bucket, () => send(aclParameters(o.acl)), () => send(aclParameters(undefined))) : send(aclParameters(undefined))
 }
@@ -80,8 +85,7 @@ export async function write(api: StorageApi, file: PathRef, source: Readable, op
   throwIfAborted(options.signal)
   // Failures are seen by whoever reads the stream, but it may be destroyed while nobody does.
   source.on('error', () => undefined)
-  if (options.signal) addAbortSignal(options.signal, source)
-  const chunks = chunked(source, CHUNK_SIZE)
+  const chunks = chunked(abortable(source, options.signal), CHUNK_SIZE)
   try {
     const settings = uploadSettings(api, file, options)
     const first = (await chunks.next()).value ?? Buffer.alloc(0)
@@ -90,7 +94,7 @@ export async function write(api: StorageApi, file: PathRef, source: Readable, op
     const object = second
       ? await uploadInSession(api, target, prepend([first, second], chunks), settings, options)
       : await insertObject(api, target, first, { ...settings, ...(options.checksum && { checksum: options.checksum }), ...withSignal(options.signal) })
-    return { ref: { path: file.path, type: 'file' }, attributes: objectItem(target.bucket, object).attributes }
+    return { ref: { path: file.path, type: 'file' }, attributes: objectItem(target.bucket, object, false).attributes }
   } catch (e) {
     throw options.signal?.aborted ? new BackendError('canceled') : toBackendError(e, { path: file.path })
   } finally {

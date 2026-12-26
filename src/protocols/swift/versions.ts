@@ -3,7 +3,8 @@ import { BackendError } from '../../core/errors.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { encodeRfc3986 } from '../../core/util/paths.ts'
 import { objectItem } from './browse.ts'
-import { discardSegments, inspectObject, isSegmentsContainer, PARALLEL, segmentsOf, serverCopy, versioningOf } from './segments.ts'
+import { archiveContainer, cleansSegments, discardSegments, inspectObject, isSegmentsContainer, PARALLEL, readManifest, serverCopy, versioningOf } from './segments.ts'
+import type { Leftovers } from './segments.ts'
 import type { ObjectPlace, SwiftStore } from './store.ts'
 
 /** Name prefix in an archive container: length of the name in bytes as three hexadecimal digits, then the name. */
@@ -41,22 +42,23 @@ async function versions(store: SwiftStore, file: PathRef, { signal }: OpOptions 
 export async function deleteVersion(store: SwiftStore, version: PathRef, signal?: AbortSignal): Promise<void> {
   const place = await store.locate(version, signal)
   const info = await inspectObject(store, place, signal)
-  const segments = info?.large && store.options.getBoolean('openstack.delete.largeobject.segments', true) ? await exclusiveSegments(store, version, place, signal) : []
+  const leftovers = info?.large && cleansSegments(store) ? [await exclusiveSegments(store, version, place, signal)] : []
   await store.send(place, { method: 'DELETE', allow: [404], ...(signal && { signal }) })
-  await discardSegments(store, segments, signal)
+  await discardSegments(store, leftovers, signal)
 }
 
 /** Segments of one version that no other version refers to; restoring a version leaves two manifests for the same data. */
-async function exclusiveSegments(store: SwiftStore, version: PathRef, place: ObjectPlace, signal?: AbortSignal): Promise<ObjectPlace[]> {
+async function exclusiveSegments(store: SwiftStore, version: PathRef, place: ObjectPlace, signal?: AbortSignal): Promise<Leftovers> {
   const collect = async (ref: PathRef) => {
     const target = await store.locate(ref, signal)
     const info = await inspectObject(store, target, signal)
-    return info?.large ? segmentsOf(store, target, info, signal) : []
+    return info?.large ? readManifest(store, target, info, signal) : { segments: [], signatures: [] }
   }
   const current: PathRef = { path: version.path, type: 'file', ...(version.region !== undefined && { region: version.region }) }
   const others = (await versions(store, current, signal && { signal })).filter(v => v.versionId !== version.versionId && !v.attributes.deleteMarker)
-  const used = new Set((await mapLimit([current, ...others], PARALLEL, collect)).flat().map(s => `${s.container}/${s.key}`))
-  return (await collect(version)).filter(s => s.container !== place.container && isSegmentsContainer(s.container) && !used.has(`${s.container}/${s.key}`))
+  const used = new Set((await mapLimit([current, ...others], PARALLEL, collect)).flatMap(m => m.segments).map(s => `${s.container}/${s.key}`))
+  const { segments, signatures } = await collect(version)
+  return { owner: { ...place }, signatures, segments: segments.filter(s => s.container !== place.container && isSegmentsContainer(s.container) && !used.has(`${s.container}/${s.key}`)) }
 }
 
 export function createVersioning(store: SwiftStore): VersioningFeature | undefined {
@@ -90,7 +92,7 @@ export function createVersioning(store: SwiftStore): VersioningFeature | undefin
         if (!enabled) await post(mode?.kind === 'objects' ? { 'X-Versions-Enabled': 'false' } : { 'X-Remove-Versions-Location': 'x' })
         else if (region.capabilities.objectVersioning) await post({ 'X-Versions-Enabled': 'true' })
         else {
-          const archive = `.${container}-versions`
+          const archive = archiveContainer(container)
           await store.send({ region, container: archive }, { method: 'PUT', ...(signal && { signal }) })
           await post({ 'X-Versions-Location': encodeRfc3986(archive) })
         }

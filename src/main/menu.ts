@@ -26,18 +26,22 @@ export function macMenu(state: MenuState, actions: MenuActions): MenuItemConstru
     const spec = command(id)
     if (spec.platform && !spec.platform.includes('darwin')) return []
     if ((id === 'help.help' && !LINKS.help) || (id === 'help.report' && !LINKS.issues)) return []
-    if (spec.dynamic === 'bookmarks') return hosts('bookmarks')
+    if (spec.dynamic === 'bookmarks') return [...labels(), ...entries(state.hosts.bookmarks.filter(h => !h.labels?.length))]
     if (spec.dynamic === 'windows') return state.windows.map(w => ({ label: w.title, type: 'checkbox', checked: w.focused, click: w.focus }))
     const submenu = choices(spec)
     const accelerator = spec.macKey ?? spec.key
     return [{ id, label: label ?? plain(spec.label), ...(submenu ? { submenu } : { click: () => actions.run(id), ...(accelerator && { accelerator }) }) }]
   }
-  const hosts = (source: keyof MenuState['hosts']): MenuItemConstructorOptions[] =>
-    state.hosts[source].map(h => ({ label: h.nickname || h.hostname, click: () => actions.connect(h) }))
+  const entries = (hosts: Host[]): MenuItemConstructorOptions[] => hosts.map(h => ({ label: h.nickname || h.hostname, click: () => actions.connect(h) }))
+  /** One submenu for every bookmark label. */
+  const labels = (): MenuItemConstructorOptions[] => {
+    const { bookmarks } = state.hosts
+    return [...new Set(bookmarks.flatMap(h => h.labels ?? []))].sort((a, b) => a.localeCompare(b)).map(label => ({ label, submenu: entries(bookmarks.filter(h => h.labels?.includes(label))) }))
+  }
   const choices = (spec: CommandSpec): MenuItemConstructorOptions[] | undefined => {
     const value = (label: string, args: string): MenuItemConstructorOptions => ({ label, click: () => actions.run(spec.id, args) })
     switch (spec.dynamic) {
-      case 'history': case 'bonjour': return orNone(hosts(spec.dynamic))
+      case 'history': case 'bonjour': return orNone(entries(state.hosts[spec.dynamic]))
       case 'archives': return ARCHIVES.map(a => value(a, a))
       case 'encodings': return ENCODINGS.map(e => value(e, e))
       case 'columns': return COLUMNS.map(c => value(plain(c.label), c.id))

@@ -76,6 +76,14 @@ describe('SharePoint', () => {
     expect(names(await listAll(again, folder('/Groups')))).toEqual(['R∕D'])
     await again.close()
   })
+  it('does not open the browser again for every connection when the permission is never granted', async () => {
+    mock.groupAccess = 'limited'
+    let forced = 0
+    const oauth = { authorize: async (_h: unknown, _d: unknown, _c: unknown, o?: { force?: boolean }) => { if (o?.force) forced++; return { accessToken: mock.token } } }
+    for (let i = 0; i < 3; i++) await (await connect(mock, 'sharepoint', { oauth, options: { 'sharepoint.groups.enable': 'true' } }, 'pool')).session.close()
+    mock.groupAccess = 'full'
+    expect(forced).toBe(1)
+  })
   it('explains who has to approve the permission for groups, and that the login has to be repeated', async () => {
     const options = { 'sharepoint.groups.enable': 'true' }
     const explained = { message: expect.stringMatching(/GroupMember\.Read\.All.*administrator.*log in again.*sharepoint\.groups\.enable/i) as string }

@@ -4,11 +4,12 @@ import { pipeline } from 'node:stream'
 import type { Checksum, MultipartFeature, MultipartUpload, OpOptions, PathRef } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
-import { basename, dirname } from '../../core/util/paths.ts'
+import { basename } from '../../core/util/paths.ts'
 import { SliceStream } from '../../core/util/streams.ts'
 import { MIN_CHUNK, partSizeFor } from './chunks.ts'
-import { uploaded } from './dav.ts'
+import { etagOf, isReplaced, uploaded } from './dav.ts'
 import type { DavFiles } from './dav.ts'
+import { isStorableTime } from '../webdav/properties.ts'
 import { unixTime } from './properties.ts'
 
 const VERSION = { 'tus-resumable': '1.0.0' }
@@ -60,6 +61,12 @@ export function tusUpload(dav: DavFiles, o: TusOptions): MultipartFeature {
     if (!response.ok) throw gone(upload.file)
     return offsetOf(response)
   }
+  /** The server forgets an upload with its last byte. When that answer got lost, the file itself has to tell. */
+  const isFinished = async (upload: MultipartUpload, signal?: AbortSignal): Promise<boolean> => {
+    const { size, modified } = stateOf(upload)
+    const { before, checksum } = upload.state!
+    return isReplaced(dav, upload.file, { size, ...(modified !== undefined && { modified }), ...(checksum && { checksum }) }, before, { ...(signal && { signal }) })
+  }
 
   return {
     threshold: o.threshold,
@@ -68,24 +75,27 @@ export function tusUpload(dav: DavFiles, o: TusOptions): MultipartFeature {
     partSize: size => partSizeFor(size, o.chunkSize, limit),
     parallel: false,
     async create(file, options) {
-      const { size, modified, checksum, signal } = options
+      const { size, modified, checksum, lockToken, signal } = options
       if (size === undefined) throw new BackendError('invalid-argument', 'Resumable uploads need the size of the file', { path: file.path })
       const metadata = {
         filename: basename(file.path),
-        ...(modified !== undefined && { mtime: unixTime(modified) }),
+        ...(modified !== undefined && isStorableTime(modified) && { mtime: unixTime(modified) }),
         ...(accepts(checksum) && { checksum: `${checksum.algorithm} ${checksum.hash}` }),
       }
+      const token = lockToken ?? dav.heldLock(file)
+      const before = await etagOf(dav, file, { ...(signal && { signal }) })
       const response = await dav.send({
-        method: 'POST', url: dav.urlFor({ path: dirname(file.path), type: 'directory' }), retries: 0,
-        headers: { ...VERSION, 'upload-length': size, 'upload-metadata': Object.entries(metadata).map(([k, v]) => `${k} ${base64(v)}`).join(',') }, ...(signal && { signal }),
+        // Not the session path of the parent, which can be a virtual folder.
+        method: 'POST', url: new URL('.', dav.urlFor({ path: file.path, type: 'file' })), retries: 0,
+        headers: { ...VERSION, ...(token && { if: `(<${token}>)` }), 'upload-length': size, 'upload-metadata': Object.entries(metadata).map(([k, v]) => `${k} ${base64(v)}`).join(',') }, ...(signal && { signal }),
       })
       const location = response.header('location')
       if (!location) throw new BackendError('interoperability', 'The server did not return the address of the upload', { path: file.path })
       const upload: MultipartUpload = {
         id: randomUUID(), file, createdAt: Date.now(),
         state: {
-          url: new URL(location, response.url).href, size: String(size), parts: '',
-          ...(modified !== undefined && { modified: String(modified) }),
+          url: new URL(location, response.url).href, size: String(size), parts: '', before,
+          ...(modified !== undefined && { modified: String(modified) }), ...(checksum && { checksum: `${checksum.algorithm}:${checksum.hash}` }),
         },
       }
       noteExpiry(upload, response)
@@ -93,10 +103,13 @@ export function tusUpload(dav: DavFiles, o: TusOptions): MultipartFeature {
       return upload
     },
     async uploadPart(upload, number, source, part) {
-      const { url } = stateOf(upload)
+      const { url, size } = stateOf(upload)
       const { signal } = part
       const end = part.offset + part.size
-      const offset = offsets.get(upload.id) === part.offset ? part.offset : await offsetFromServer(upload, signal)
+      const offset = offsets.get(upload.id) === part.offset ? part.offset : await offsetFromServer(upload, signal).catch(async e => {
+        if (end === size && toBackendError(e).code === 'not-found' && await isFinished(upload, signal)) return size
+        throw e
+      })
       offsets.delete(upload.id)
       if (offset < part.offset) throw new BackendError('conflict', `The server only has ${offset} bytes of the file`, { path: upload.file.path })
       if (offset < end) {
@@ -150,7 +163,8 @@ function remaining(source: Readable, skip: number): Readable {
 
 function partError(e: unknown, file: PathRef): BackendError {
   const error = toBackendError(e)
-  const options = { path: file.path, cause: error, ...(error.status !== undefined && { status: error.status }) }
+  // The path of the original error is the address of the upload, which contains a token.
+  const options = { path: file.path, ...(error.status !== undefined && { status: error.status }), ...(error.retryAfter !== undefined && { retryAfter: error.retryAfter }) }
   switch (error.status) {
     case 460: return new BackendError('checksum-mismatch', 'The server received different data than was sent', options)
     // Another offset than expected; the next attempt asks the server for it.
@@ -158,6 +172,6 @@ function partError(e: unknown, file: PathRef): BackendError {
     // The server still handles an interrupted request.
     case 423: return new BackendError('retriable', 'The server is still busy with the previous part', options)
     case 404: case 410: return new BackendError('not-found', 'The upload has expired on the server', options)
-    default: return error
+    default: return new BackendError(error.code, error.message, options)
   }
 }

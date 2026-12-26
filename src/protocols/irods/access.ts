@@ -1,7 +1,6 @@
 import type { Acl, AclEntry, PathRef } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
-import { isFolder } from '../../core/util/paths.ts'
-import { dataObject } from './catalog.ts'
+import { dataObject, isCollection } from './catalog.ts'
 import type { IrodsConnection } from './connection.ts'
 import { pack } from './packing.ts'
 import { queryAll } from './query.ts'
@@ -20,7 +19,7 @@ interface Options { signal?: AbortSignal | undefined }
 
 export async function readAcl(connection: IrodsConnection, item: PathRef, zone: string, options: Options): Promise<Acl> {
   const { path } = item
-  const grants = isFolder(item)
+  const grants = isCollection(item)
     ? (await queryAll(connection, { select: ['COLL_ACCESS_USER_ID', 'COLL_ACCESS_NAME'], where: { COLL_NAME: path, COLL_TOKEN_NAMESPACE: 'access_type' }, path }, options))
       .map(r => ({ id: r.COLL_ACCESS_USER_ID, level: r.COLL_ACCESS_NAME }))
     : (await queryAll(connection, { select: ['DATA_ACCESS_USER_ID', 'DATA_ACCESS_NAME'], where: { ...dataObject(path), DATA_TOKEN_NAMESPACE: 'access_type' }, path }, options))
@@ -38,7 +37,7 @@ export async function readAcl(connection: IrodsConnection, item: PathRef, zone: 
     const role = level.replaceAll(' ', '_')
     if (user && role !== 'null') entries.push({ kind: user.group ? 'group' : 'user', identifier: user.name, role: ALIASES[role] ?? role })
   }
-  if (isFolder(item) && await inherits(connection, path, options)) entries.push({ kind: 'other', identifier: INHERIT, displayName: 'Inheritance', role: INHERIT })
+  if (isCollection(item) && await inherits(connection, path, options)) entries.push({ kind: 'other', identifier: INHERIT, displayName: 'Inheritance', role: INHERIT })
   return { entries }
 }
 
@@ -62,7 +61,7 @@ export async function writeAcl(connection: IrodsConnection, item: PathRef, acl: 
   // One's own level goes last, since the other changes need it.
   changes.sort(([a], [b]) => Number(a === self) - Number(b === self))
   const flag = acl.entries.some(isFlag)
-  if (isFolder(item) && flag !== current.some(isFlag)) await modify(connection, item.path, flag ? 'inherit' : 'noinherit', '', '', options)
+  if (isCollection(item) && flag !== current.some(isFlag)) await modify(connection, item.path, flag ? 'inherit' : 'noinherit', '', '', options)
   for (const [identifier, level] of changes) {
     const [user = '', userZone = zone] = identifier.split('#')
     await modify(connection, item.path, level, user, userZone, options)

@@ -63,8 +63,9 @@ export function conformance(name: string, target: ConformanceTarget): void {
       const dir = await fresh('c-range')
       await put(joinPath(dir, 'r.txt'), '0123456789')
       const f = await refFor(joinPath(dir, 'r.txt'))
-      expect((await readAll(await s.features.read(f, { offset: 4 }))).toString()).toBe('456789')
-      expect((await readAll(await s.features.read(f, { offset: 2, length: 3 }))).toString()).toBe('234')
+      const partial = await s.features.ranges?.(f) === false ? { unverified: true } : {}
+      expect((await readAll(await s.features.read(f, { offset: 4, ...partial }))).toString()).toBe('456789')
+      expect((await readAll(await s.features.read(f, { offset: 2, length: 3, ...partial }))).toString()).toBe('234')
     })
     it('stores empty files and overwrites', async () => {
       const dir = await fresh('c-empty')

@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { chmod, copyFile, mkdir, rm, stat } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { watch } from 'chokidar'
@@ -9,7 +10,7 @@ import type { CustomVersioning, PreferenceStore, SessionPool } from '../contract
 import { BackendError, toBackendError } from '../errors.ts'
 import { sanitizeLocalName } from '../transfer/names.ts'
 import { Mutex, sleep } from '../util/async.ts'
-import { refOf } from '../util/paths.ts'
+import { isDescendant, refOf } from '../util/paths.ts'
 import { hashStream } from '../util/streams.ts'
 import type { EditOptions } from './index.ts'
 import { removeWorkingCopy, writeRecord } from './leftovers.ts'
@@ -26,19 +27,24 @@ export interface EditSessionOptions {
   options: EditOptions
 }
 
+const codeOf = (e: unknown) => (e as NodeJS.ErrnoException).code ?? ''
+/** The file is in use by another program. */
+const BUSY = ['EBUSY', 'EPERM', 'EACCES']
+
 /** One file opened in an external editor: a working copy that is uploaded after every change until it is closed. */
 export class EditSession {
   readonly localPath: string
-  /** Resolves when the working copy is gone. */
+  /** Resolves when the working copy is gone, or left alone because of its changes. */
   readonly closed: Promise<void>
   readonly #o: EditSessionOptions
   readonly #folder: string
-  /** What is opened: the current file, or one previous version, which is never written back. */
-  readonly #source: PathRef
   readonly #mutex = new Mutex()
   #done!: () => void
+  #started: Promise<void> | undefined
   #watcher: FSWatcher | undefined
   #timer: NodeJS.Timeout | undefined
+  /** Where the file is now: the current one, or one previous version, which is never written back. */
+  #file: PathRef
   /** Content and attributes of the last state both sides had in common. */
   #hash = ''
   #remote: RemoteItem
@@ -49,32 +55,61 @@ export class EditSession {
   constructor(o: EditSessionOptions) {
     this.#o = o
     this.#remote = o.file
-    this.#source = o.file.attributes.previousVersion ? refOf(o.file) : currentRef(o.file)
+    this.#file = o.file.attributes.previousVersion ? refOf(o.file) : currentRef(o.file)
     this.#folder = join(o.folder, o.id)
     this.localPath = join(this.#folder, sanitizeLocalName(o.file.name))
     this.closed = new Promise(resolve => { this.#done = resolve })
   }
 
-  async start(signal?: AbortSignal): Promise<void> {
+  /** Bookmark and address of the remote file. */
+  get address(): { host: SessionPool['host']; file: PathRef } { return { host: this.#o.pool.host, file: this.#file } }
+  isFor(host: SessionPool['host'], item: RemoteItem): boolean {
+    const { path, versionId } = item.attributes.previousVersion ? item : currentRef(item)
+    return host.uuid === this.#o.pool.host.uuid && path === this.#file.path && versionId === this.#file.versionId && (item.fileId === undefined || this.#file.fileId === undefined || item.fileId === this.#file.fileId)
+  }
+
+  start(signal?: AbortSignal): Promise<void> { return this.#started = this.#start(signal) }
+  async #start(signal?: AbortSignal): Promise<void> {
     try {
-      await mkdir(this.#folder, { recursive: true })
+      await mkdir(this.#folder, { recursive: true, mode: 0o700 })
+      // First of all, so that a crash leaves nothing behind that nobody knows about.
+      await writeRecord(this.#folder, this.localPath)
       const writable = await this.#download(signal)
-      if (writable && !this.#source.versionId && !this.#o.file.attributes.previousVersion) await this.#watch()
-      else await chmod(this.localPath, 0o444)
+      if (writable && this.#file.versionId === undefined && !this.#o.file.attributes.previousVersion) await this.#watch()
+      else await chmod(this.localPath, 0o400)
     } catch (e) {
       await this.close()
       throw toBackendError(e, { path: this.#o.file.path })
     }
   }
 
-  /** The file is opened again: fetches it anew when only the server's copy has changed. */
-  async refresh(options: EditOptions): Promise<void> {
+  /** The file is opened again: fetches it anew when only the server's copy has changed. False when this session has ended. */
+  async join(options: EditOptions): Promise<boolean> {
+    await this.#started?.catch(() => undefined)
+    if (this.#closing) { await this.closed; return false }
     this.#o.options = options
     await this.#synchronize()
+    const { signal } = options, o = signal ? { signal } : {}
     await this.#mutex.run(async () => {
       if (!this.#watcher || await this.#hashLocal() !== this.#hash) return
-      const remote = await this.#o.pool.use(s => s.features.stat(this.#source, options.signal ? { signal: options.signal } : {}), options.signal ? { signal: options.signal } : {})
-      if (!sameRevision(remote.attributes, this.#remote.attributes)) await this.#download(options.signal)
+      const remote = await this.#o.pool.use(s => s.features.stat(this.#file, o), o)
+      if (!sameRevision(remote.attributes, this.#remote.attributes)) await this.#download(signal)
+    })
+    return !this.#closing
+  }
+
+  /** The file, or a folder above it, was moved. Later changes go to the new place. */
+  moved(source: RemoteItem, target: RemoteItem): void {
+    void this.#mutex.run(async () => {
+      const { path, fileId } = this.#file
+      if (path !== source.path) {
+        if (isDescendant(path, source.path)) this.#file = { ...this.#file, path: target.path + path.slice(source.path.length) }
+        return
+      }
+      const id = target.fileId ?? fileId
+      this.#file = { ...currentRef(target), ...(id !== undefined && { fileId: id }) }
+      // Some servers give a moved file a new date.
+      if (sameRevision(source.attributes, this.#remote.attributes)) this.#remote = target
     })
   }
 
@@ -84,27 +119,53 @@ export class EditSession {
       clearTimeout(this.#timer)
       if (this.#watcher) {
         await this.#watcher.close()
+        await this.#reappeared()
         await this.#synchronize()
-        const hash = await this.#hashLocal().catch(() => this.#hash)
+        const hash = await this.#hashLocal().catch(() => '')
         if (hash !== undefined && hash !== this.#hash) return
       }
       await removeWorkingCopy(this.#folder)
     })().finally(() => this.#done())
     return this.#closing
   }
+  /** Editors that save by replacing the file delete it for a moment. The new content is in another file then. */
+  async #reappeared(): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+      const names = await readdir(this.#folder).catch(() => [])
+      if (!names.length || await this.#exists()) return
+      await sleep(100)
+    }
+  }
+  async #exists(): Promise<boolean> { return stat(this.localPath).then(() => true, e => codeOf(e) !== 'ENOENT') }
 
-  /** Returns whether the connection allows writing. */
+  /**
+   * Returns whether the connection allows writing. The working copy is replaced only by a complete file, because everything
+   * that differs from the last common state is taken for a change of the user and uploaded.
+   */
   async #download(signal?: AbortSignal): Promise<boolean> {
-    const o = signal ? { signal } : {}
-    return this.#o.pool.use(async session => {
-      const { features } = session
-      this.#remote = await features.stat(this.#source, o)
-      await pipeline(await features.read(this.#source, o), createWriteStream(this.localPath), o)
-      this.#hash = await hashStream(createReadStream(this.localPath), 'sha256')
+    const o = signal ? { signal } : {}, target = this.#folder + '.download'
+    try {
+      const { remote, writable } = await this.#o.pool.use(async session => {
+        const { features } = session
+        const remote = await features.stat(this.#file, o)
+        const output = createWriteStream(target, { mode: 0o600 })
+        await pipeline(await features.read(this.#file, o), output, o)
+        const { size } = remote.attributes
+        if (size !== undefined && remote.type === 'file' && output.bytesWritten !== size) throw new BackendError('interoperability', `Only ${output.bytesWritten} of ${size} bytes could be read`)
+        return { remote, writable: features.write !== undefined && !session.host.readOnly }
+      }, o)
+      const hash = await hashStream(createReadStream(target), 'sha256')
+      try { await rename(target, this.localPath) } catch (e) {
+        // An editor keeps the file locked. It goes on with the version it has, and the next upload finds the conflict.
+        if (this.#hash && BUSY.includes(codeOf(e))) return writable
+        throw e
+      }
+      this.#remote = remote
+      this.#hash = hash
       this.#declined = undefined
-      await writeRecord(this.#folder, this.localPath, this.#hash)
-      return features.write !== undefined && !session.host.readOnly
-    }, o)
+      await writeRecord(this.#folder, this.localPath, hash)
+      return writable
+    } finally { await rm(target, { force: true }).catch(() => undefined) }
   }
 
   /** Watches the folder: many editors save by replacing the file, which ends a watch on the file itself. */
@@ -117,6 +178,7 @@ export class EditSession {
   }
 
   #schedule(): void {
+    if (this.#closing) return
     clearTimeout(this.#timer)
     this.#timer = setTimeout(() => { void this.#synchronize() }, this.#o.debounce)
   }
@@ -130,7 +192,7 @@ export class EditSession {
         const source = await this.#snapshot(snapshot)
         if (source && source.hash !== this.#hash && source.hash !== this.#declined) await this.#upload(source)
       } catch (e) {
-        this.#o.options.onError?.(toBackendError(e, { path: this.#o.file.path }))
+        this.#o.options.onError?.(toBackendError(e, { path: this.#file.path }))
       } finally {
         await rm(snapshot, { force: true }).catch(() => undefined)
       }
@@ -145,30 +207,37 @@ export class EditSession {
         await copyFile(this.localPath, target)
         await sleep(Math.min(this.#o.debounce, 200))
         const after = await stat(this.localPath)
-        if (before.size === after.size && before.mtimeMs === after.mtimeMs) return { path: target, size: after.size, hash: await hashStream(createReadStream(target), 'sha256') }
+        if (before.size === after.size && before.mtimeMs === after.mtimeMs && (await stat(target)).size === after.size) return { path: target, size: after.size, hash: await hashStream(createReadStream(target), 'sha256') }
       } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code
         // Being saved: the event of the new file starts another attempt.
-        if (code === 'ENOENT') return undefined
-        if (!['EBUSY', 'EPERM', 'EACCES'].includes(code ?? '') || attempt >= 50) throw e
+        if (codeOf(e) === 'ENOENT') return undefined
+        if (!BUSY.includes(codeOf(e)) || attempt >= 50) throw e
         await sleep(200)
       }
     }
   }
 
   async #upload(source: { path: string; size: number; hash: string }): Promise<void> {
-    const { pool, preferences, versioning, options: { onConflict, onUploaded } } = this.#o
-    const file = currentRef(this.#o.file)
+    const { pool, preferences, versioning, options: { onConflict, onUploaded, beforeUpload } } = this.#o
+    const file = this.#file
+    beforeUpload?.(file)
     const current = await pool.use(session => statOrUndefined(session, file))
     if (current && !sameRevision(current.attributes, this.#remote.attributes)) {
       if (!onConflict) throw new BackendError('conflict', 'The file was changed on the server since it was opened', { path: file.path })
       // Asked without occupying a connection.
       if (!await onConflict(this.#o.file, current)) { this.#declined = source.hash; return }
+      beforeUpload?.(file)
     }
+    const temporaryId = randomUUID()
+    let repeated = false
     const uploaded = await pool.use(async session => {
-      await replaceFile(session, file, current, source, { options: preferences.forHost(session.host, session.descriptor), versioning })
-      return session.features.stat(file)
+      const o = { options: preferences.forHost(session.host, session.descriptor), versioning, temporaryId, repeated }
+      // The lost attempt may have given the file a new id.
+      const target: PathRef = repeated ? { path: file.path, type: file.type, ...(file.region !== undefined && { region: file.region }) } : file
+      repeated = true
+      return session.features.stat(await replaceFile(session, target, current, source, o))
     })
+    this.#file = currentRef({ ...file, ...refOf(uploaded) })
     this.#remote = uploaded
     this.#hash = source.hash
     await writeRecord(this.#folder, this.localPath, this.#hash)
@@ -178,7 +247,7 @@ export class EditSession {
   /** Undefined when the working copy was deleted. */
   async #hashLocal(): Promise<string | undefined> {
     try { return await hashStream(createReadStream(this.localPath), 'sha256') } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      if (codeOf(e) === 'ENOENT') return undefined
       throw e
     }
   }

@@ -64,9 +64,6 @@ const CODES: Record<string, [BackendErrorCode, string?]> = {
   too_large: ['invalid-argument', 'The file exceeds the maximum size supported by Dropbox'],
   encryption_not_supported: ['unsupported', 'The folder requires encryption, which is not available to applications'],
   incorrect_offset: ['interoperability', 'The upload session continues at a different offset'],
-  concurrent_session_missing_data: ['interoperability', 'Not all parts of the file were uploaded'],
-  concurrent_session_invalid_offset: ['invalid-argument', 'Parts have to start at a multiple of 4 MiB'],
-  concurrent_session_invalid_data_size: ['invalid-argument', 'The size of parts has to be a multiple of 4 MiB'],
   // Revisions
   invalid_revision: ['not-found', 'The version does not exist or cannot be restored'],
   in_progress: ['retriable', 'The file is still being restored'],
@@ -120,15 +117,15 @@ export function unionError(union: Union, options: { path?: string; status?: numb
   return new DropboxError(union, code, message ?? text, rest)
 }
 
-function parse(body: Buffer): { error?: unknown; user_message?: unknown } | undefined {
+function parse(body: string): { error?: unknown; user_message?: unknown } | undefined {
   try {
-    const json: unknown = JSON.parse(body.toString('utf8'))
+    const json: unknown = JSON.parse(body)
     return json && typeof json === 'object' ? json : undefined
   } catch { return undefined }
 }
 
 /** Maps an unsuccessful response. Bodies are JSON or plain text. */
-export function responseError(response: HttpResponse, body: Buffer, path?: string): BackendError {
+export function responseError(response: HttpResponse, body: string, path?: string): BackendError {
   const { status } = response
   const options = { status, ...(path !== undefined && { path }) }
   const json = parse(body)
@@ -144,6 +141,6 @@ export function responseError(response: HttpResponse, body: Buffer, path?: strin
   }
   if (status === 401) return new BackendError('expired-token', message, options)
   // Rejected arguments are described in plain text.
-  const text = status === 400 && !json ? body.toString('utf8', 0, 500).trim() : ''
+  const text = status === 400 && !json ? body.slice(0, 500).trim() : ''
   return new BackendError(httpStatusToCode(status), message || text || `Dropbox replied with ${status} ${response.statusText}`.trim(), options)
 }

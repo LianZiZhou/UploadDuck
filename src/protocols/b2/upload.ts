@@ -8,7 +8,7 @@ import { abortable, readAll } from '../../core/util/streams.ts'
 import { encodeB2 } from './encoding.ts'
 import { PLACEHOLDER, locate } from './files.ts'
 import { AUTO_CONTENT_TYPE, attributesOf, uploadInfo } from './metadata.ts'
-import { MAX_PARTS, cancel, finish, start, uploadPart } from './large.ts'
+import { MAX_PARTS, finish, giveUp, start, uploadPart } from './large.ts'
 import { MAX_SINGLE_SIZE } from './services.ts'
 import type { B2Services } from './services.ts'
 import type { B2File, B2Part } from './types.ts'
@@ -130,7 +130,7 @@ async function writeParts(b2: B2Services, file: PathRef, source: Readable, optio
     if (hash && hash.digest('hex') !== checksum!.hash) throw new BackendError('checksum-mismatch', undefined, { path: file.path })
     return writeResult(file, await finish(b2, fileId, parts, signal))
   } catch (e) {
-    if (fileId !== undefined) await cancel(b2, fileId).catch(() => { /* the first error counts */ })
+    if (fileId !== undefined) await giveUp(b2, fileId, signal)
     throw e
   } finally { content.close() }
 }

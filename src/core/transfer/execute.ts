@@ -54,6 +54,7 @@ export interface Execution {
   snapshot(): TransferSnapshot
   enter(state: 'preparing' | 'prompt' | 'running', message: string): void
   message(text: string): void
+  report(error: BackendError): void
   /** Persists the decisions and pending targets. */
   save(): Promise<void>
   fail(error: unknown): void
@@ -61,7 +62,7 @@ export interface Execution {
 
 /** Runs a transfer to its end. Rejects when it could not go on; single failed files are only counted. */
 export async function execute(x: Execution): Promise<void> {
-  const { request, deps, signal } = x
+  const { request, signal } = x
   x.enter('preparing', 'Preparing {0}')
   const source = await x.connections.acquire(request.host, x.snapshot(), signal)
   let target: Connection | undefined
@@ -102,7 +103,7 @@ function createRun(x: Execution, source: Connection, target: Connection, finishe
       list: folder => listFolder(run, folder, finished), transfer: unit => transferUnit(run, unit),
     }),
     fresh: x.reload, action: 'overwrite', excluded: new Set(decisions.excluded), stamp: decisions.stamp, pending: x.pending, uploads: x.uploads, bulk: false,
-    message: x.message, questions: new Mutex(), ask: (file, error) => abandonable(deps.prompter.failed(x.snapshot(), file, error), x.signal),
+    message: x.message, report: x.report, questions: new Mutex(), ask: (file, error) => abandonable(deps.prompter.failed(x.snapshot(), file, error), x.signal),
   }
   return run
 }

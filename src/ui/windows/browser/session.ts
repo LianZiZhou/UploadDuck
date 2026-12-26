@@ -46,6 +46,8 @@ export interface SessionOptions {
 /** Folders kept in memory in addition to the visible ones. The engine has its own cache. */
 const CACHED = 200
 const NOTHING: ReadonlySet<string> = new Set()
+/** Commands that change files. Their results are selected. */
+const CHANGES = /^files\.(?!urls|preview|size|share)/
 const DISCONNECTED = {
   status: 'idle', host: undefined, connection: undefined, workdir: undefined, history: emptyHistory, listings: new Map<string, Listing>(),
   expanded: NOTHING, selection: NOTHING, filter: '', search: undefined, editing: undefined, message: '',
@@ -72,6 +74,7 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
 
   // ---- activity
   let pending = 0, engineBusy = false
+  let changing = 0
   let busyTimer: ReturnType<typeof setTimeout> | undefined
   function updateBusy() {
     if (engineBusy || !pending) { clearTimeout(busyTimer); busyTimer = undefined; store.set({ busy: engineBusy }) }
@@ -79,8 +82,9 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
     else if (!get().busy) busyTimer ??= setTimeout(() => store.set({ busy: true }), 150)
   }
   const call = (async (method: keyof EngineMethods, ...args: never[]) => {
-    pending++; updateBusy()
-    try { return await (engine.call as (m: string, ...a: never[]) => Promise<unknown>)(method, ...args) } finally { pending--; updateBusy() }
+    const change = CHANGES.test(method) ? 1 : 0
+    pending++; changing += change; updateBusy()
+    try { return await (engine.call as (m: string, ...a: never[]) => Promise<unknown>)(method, ...args) } finally { pending--; changing -= change; updateBusy() }
   }) as DuckBridge['engine']['call']
 
   // ---- rows
@@ -102,6 +106,10 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
     const all = rows()
     if (selectedFor?.rows !== all || selectedFor.selection !== selection) selectedFor = { rows: all, selection, items: selection.size ? all.filter(r => selection.has(r.key)).map(r => r.item) : [] }
     return selectedFor.items
+  }
+  /** Key of the row that shows `item`, also after the folder was listed again. */
+  function keyOf(item: RemoteItem): string | undefined {
+    return rows().find(({ item: i }) => i === item || (i.path === item.path && i.fileId === item.fileId && !!i.attributes.previousVersion === !!item.attributes.previousVersion && (!i.attributes.previousVersion || i.versionId === item.versionId)))?.key
   }
   /** Item of a loaded folder. */
   function known(path: string): RemoteItem | undefined { return get().listings.get(dirname(path))?.items.find(i => i.path === path && !i.attributes.previousVersion) }
@@ -171,8 +179,12 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
   function updateResults(path: string, items: RemoteItem[]) {
     const { search } = get()
     if (!search || search.running || !search.results.some(r => dirname(r.path) === path)) return
-    const now = new Map(items.map(i => [i.path, i]))
-    const results = search.results.flatMap(r => { const i = dirname(r.path) === path ? now.get(r.path) : r; return i ? [i] : [] })
+    const idOf = (i: RemoteItem) => `${i.path}\0${i.fileId ?? ''}\0${i.attributes.previousVersion ? i.versionId : ''}`
+    const now = new Map(items.map(i => [idOf(i), i]))
+    // Providers may give a file a new id when its contents change; then only its path tells which one it is.
+    const byPath = new Map(items.map(i => [i.path, i]))
+    const unique = items.length === byPath.size
+    const results = search.results.flatMap(r => { const i = dirname(r.path) === path ? now.get(idOf(r)) ?? (unique ? byPath.get(r.path) : undefined) : r; return i ? [i] : [] })
     store.set({ search: { ...search, results } })
   }
   function trimCache() {
@@ -188,9 +200,11 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
     if (keys.length) store.set({ selection: new Set(keys) })
   }
   function pruneSelection() {
-    const { selection } = get()
+    const { selection, editing } = get()
+    const all = rows()
+    if (editing && !all.some(r => r.key === editing.key)) store.set({ editing: undefined })
     if (!selection.size) return
-    const present = new Set(rows().map(r => r.key))
+    const present = new Set(all.map(r => r.key))
     const kept = [...selection].filter(k => present.has(k))
     if (kept.length !== selection.size) store.set({ selection: new Set(kept) })
   }
@@ -399,16 +413,20 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
       if (get().status === 'connecting') selectFirst = r.select
       if (get().status !== 'connected') return
       const run = connectionRun
+      // A transfer that ends in the background must not replace the files the user is about to delete.
+      const own = changing > 0
       const visible = visibleFolders()
       const stale = new Set(r.directories)
       store.set({ listings: new Map([...get().listings].filter(([p]) => visible.includes(p) || !stale.has(p))) })
       await reload(visible.filter(p => stale.has(p)))
-      if (run === connectionRun && r.select?.length && !get().editing) selectPaths(r.select)
+      if (run === connectionRun && r.select?.length && !get().editing && (own || !get().selection.size)) selectPaths(r.select)
     }),
   ]
 
   return {
-    store, rows, selected, known, folder, call, connect, disconnect, resume, navigate, go, up, goTo, toggle, refresh, setFilter, find,
+    store, rows, selected, keyOf, known, folder, call, connect, disconnect, resume, navigate, go, up, goTo, toggle, refresh, setFilter, find,
+    /** Grows with every connection; tells whether something still belongs to the current one. */
+    connectionId: () => connectionRun,
     stop() { engine.call('browser.stop', id).catch(report) },
     select(selection: ReadonlySet<string>) { store.set({ selection }) },
     selectAll() { store.set({ selection: new Set(rows().map(r => r.key)) }) },

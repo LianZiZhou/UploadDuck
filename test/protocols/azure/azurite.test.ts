@@ -30,7 +30,8 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
     [server, versioned] = await Promise.all([startAzurite(), startAzurite({ versioning: true })])
     s = (await connect(server)).session
     v = (await connect(versioned)).session
-    raw = new AzureClient(createTestContext(), { account: ACCOUNT, blob: `http://127.0.0.1:${server.port}/${ACCOUNT}` }, { kind: 'key', account: ACCOUNT, key: Buffer.from(KEY, 'base64') })
+    // Azurite closes connections that were idle for some seconds.
+    raw = new AzureClient(createTestContext({ options: { 'connection.retry': '2' } }), { account: ACCOUNT, blob: `http://127.0.0.1:${server.port}/${ACCOUNT}` }, { kind: 'key', account: ACCOUNT, key: Buffer.from(KEY, 'base64') })
     await s.features.mkdir!(folder('/data'))
     await v.features.mkdir!(folder('/data'))
   })
@@ -77,6 +78,9 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       await put(s, '/data/one.txt', 'one')
       const reader = (await connect(server, { credentials: { password: sas('rl') }, host: { defaultPath: '/data' } })).session
       expect(await listAll(reader, folder('/'))).toMatchObject([{ name: 'data', type: 'volume' }])
+      // Uploads look at the parent folder first.
+      expect(await reader.features.stat(volume('data'))).toMatchObject({ name: 'data', type: 'volume' })
+      await expect(reader.features.stat(volume('other'))).rejects.toMatchObject({ name: 'BackendError' })
       expect((await listAll(reader, folder('/data'))).map(i => i.name)).toContain('one.txt')
       expect(await text(reader, file('/data/one.txt'))).toBe('one')
       expect(reader.features).not.toHaveProperty('write')
@@ -206,6 +210,24 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       await expect(s.features.metadata!.set(item, { 'my-name': 'x' })).rejects.toMatchObject({ code: 'invalid-argument' })
       await expect(s.features.metadata!.set(item, { name: 'ü' })).rejects.toMatchObject({ code: 'invalid-argument' })
     })
+    it('shows names with empty segments, and moves folders with them', async () => {
+      for (const n of ['odd//deep', 'odd/plain', 'odd/file/']) await raw.send({ method: 'PUT', container: 'data', key: n, headers: { 'x-ms-blob-type': 'BlockBlob' }, body: Buffer.from(n) })
+      const list = async (path: string) => (await listAll(s, folder(path))).map(i => [i.name, i.type]).sort()
+      expect(await list('/data/odd')).toEqual([['file', 'directory'], ['plain', 'file'], ['∅', 'directory']])
+      expect(await list('/data/odd/∅')).toEqual([['deep', 'file']])
+      expect(await list('/data/odd/file')).toEqual([['∅', 'file']])
+      expect(await text(s, file('/data/odd/∅/deep'))).toBe('odd//deep')
+      expect(await text(s, file('/data/odd/file/∅'))).toBe('odd/file/')
+      await s.features.copy!.run(file('/data/odd/∅/deep'), file('/data/even/deep'))
+      expect(await text(s, file('/data/even/deep'))).toBe('odd//deep')
+      await s.features.delete!.run([file('/data/odd/∅/deep')])
+      expect(await list('/data/odd')).toEqual([['file', 'directory'], ['plain', 'file']])
+    })
+    it('does not append when the source ends early', async () => {
+      await put(s, '/data/grow.txt', 'abc')
+      for (const data of ['d', 'defgh']) await expect(s.features.write!(file('/data/grow.txt'), bufferStream(data), { append: true, offset: 3, size: 3 })).rejects.toMatchObject({ code: 'invalid-argument' })
+      expect(await text(s, file('/data/grow.txt'))).toBe('abc')
+    })
     it('applies default metadata', async () => {
       const { session } = await connect(server, { options: { 'azure.metadata.default': 'Cache-Control=public,max-age=86400 Creator=UploadDuck' } })
       await put(session, '/data/defaults.txt', 'x', { metadata: { creator: 'Somebody' } })
@@ -283,6 +305,40 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       expect(await s.features.metadata!.get(file('/data/resume.txt'))).toMatchObject({ Kept: 'yes', 'Content-Language': 'en', 'Content-Type': 'text/plain' })
       await expect(s.features.write!(file('/data/resume.txt'), bufferStream('x'), { append: true, offset: 3, size: 1 })).rejects.toMatchObject({ code: 'conflict' })
     })
+    it('does not continue a file that was replaced meanwhile', async () => {
+      const target = file('/data/moving.txt')
+      await put(s, target.path, 'first ')
+      const source = Readable.from((async function* () { await put(s, target.path, 'other '); yield Buffer.from('end') })(), { objectMode: false })
+      await expect(s.features.write!(target, source, { append: true, offset: 6, size: 3 })).rejects.toMatchObject({ code: 'conflict' })
+      expect(await text(s, target)).toBe('other ')
+    })
+    it('notices data behind the announced end', async () => {
+      const chunk = Buffer.alloc(MIB), longer = () => Readable.from((function* () { for (let i = 0; i < 265; i++) yield chunk })(), { objectMode: false })
+      await expect(s.features.write!(file('/data/longer.bin'), longer(), { size: 264 * MIB })).rejects.toMatchObject({ code: 'invalid-argument', message: expect.stringContaining('more data') })
+      await expect(s.features.stat(file('/data/longer.bin'))).rejects.toMatchObject({ code: 'not-found' })
+    }, 60_000)
+    it('does not replace a file with a new empty one', async () => {
+      await put(s, '/data/taken.txt', 'content')
+      await expect(s.features.touch!(file('/data/taken.txt'))).rejects.toMatchObject({ code: 'conflict' })
+      expect(await text(s, file('/data/taken.txt'))).toBe('content')
+    })
+    it('stores what it can of metadata from other servers', async () => {
+      await put(s, '/data/foreign-meta.txt', 'x', { metadata: { 'my-name': 'a', '1st': 'b', Title: 'Zürich', hdi_isfolder: 'true', 'Cache-Control': 'no-store' } })
+      expect((await s.features.stat(file('/data/foreign-meta.txt'))).type).toBe('file')
+      expect(await s.features.metadata!.get(file('/data/foreign-meta.txt'))).toMatchObject({ my_name: 'a', _1st: 'b', Title: 'Z%C3%BCrich', 'Cache-Control': 'no-store' })
+    })
+    it('keeps index tags when copying', async () => {
+      await put(s, '/data/tagged.txt', 'x')
+      await raw.send({ method: 'PUT', container: 'data', key: 'tagged.txt', query: { comp: 'tags' }, headers: { 'content-type': 'application/xml' }, body: '<?xml version="1.0" encoding="utf-8"?><Tags><TagSet><Tag><Key>state</Key><Value>a + b</Value></Tag></TagSet></Tags>' })
+      await s.features.copy!.run(file('/data/tagged.txt'), file('/data/tagged2.txt'))
+      const tags = await (await raw.open({ container: 'data', key: 'tagged2.txt', query: { comp: 'tags' } })).text()
+      expect(tags).toContain('<Value>a + b</Value>')
+    })
+    it('refuses to copy a file onto itself', async () => {
+      await put(s, '/data/self.txt', 'x')
+      await expect(s.features.copy!.run(file('/data/self.txt'), file('/data/self.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+      expect(await text(s, file('/data/self.txt'))).toBe('x')
+    })
     it('stores append blobs and continues them', async () => {
       const { session } = await connect(server, { options: { 'azure.upload.blobtype': 'APPEND_BLOB' } })
       expect(session.features.multipart).toBeUndefined()
@@ -354,9 +410,6 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       expect((await collect(s.features.list(folder('/data'), { versions: true }))).find(i => i.name === 'resumed.bin')?.attributes.incompleteUpload).toBe(true)
       // A new session, as after a restart of the application.
       const other = (await connect(server)).session.features.multipart!
-      const [pending] = await other.pending!(target)
-      expect(pending).toMatchObject({ id: upload.id, file: target })
-      expect(Math.abs(pending!.createdAt! - Date.now())).toBeLessThan(60_000)
       const done = await other.listParts!(upload)
       expect(done.map(p => [p.number, p.size])).toEqual([[1, sizes[0]], [3, sizes[2]]])
       done.push(await other.uploadPart(upload, 2, stream(part(2)), { offset: offsets[1]!, size: sizes[1]! }))
@@ -368,21 +421,61 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       const item = await s.features.stat(target)
       expect(item.attributes).toMatchObject({ contentType: 'text/x-test', metadata: { Tag: 'T' }, checksum: { hash: md5(data) } })
       expect(md5(await readAll(await s.features.read(item)))).toBe(md5(data))
-      expect(await other.pending!(target)).toEqual([])
+      expect(await other.listParts!(upload)).toEqual([])
     })
     it('abort without touching committed files', async () => {
       const mp = s.features.multipart!
       const fresh = await mp.create(file('/data/aborted.bin'), {})
       await mp.uploadPart(fresh, 1, bufferStream('abc'), { offset: 0, size: 3 })
       await mp.abort(fresh)
-      expect(await mp.pending!(file('/data/aborted.bin'))).toEqual([])
+      expect(await mp.listParts!(fresh)).toEqual([])
+      expect((await collect(s.features.list(folder('/data'), { versions: true }))).map(i => i.name)).not.toContain('aborted.bin')
       await put(s, '/data/kept.bin', 'kept')
       const second = await mp.create(file('/data/kept.bin'), {})
       await mp.uploadPart(second, 1, bufferStream('abc'), { offset: 0, size: 3 })
       await mp.abort(second)
       expect(await text(s, file('/data/kept.bin'))).toBe('kept')
     })
-    it('clears blocks of other programs that would be in the way', async () => {
+    it('replaces append blobs only when the new file is complete', async () => {
+      const appending = (await connect(server, { options: { 'azure.upload.blobtype': 'APPEND_BLOB' } })).session
+      const mp = s.features.multipart!, target = file('/data/logs/app.log')
+      await put(appending, target.path, 'precious log')
+      const failed = await mp.create(target, {})
+      await mp.uploadPart(failed, 1, bufferStream('new'), { offset: 0, size: 3 })
+      expect(await text(s, target)).toBe('precious log')
+      await mp.abort(failed)
+      const broken = Readable.from((async function* () { yield randomBytes(9 * MIB); throw new Error('disk error') })(), { objectMode: false })
+      await expect(s.features.write!(target, broken, {})).rejects.toThrow('disk error')
+      expect(await text(s, target)).toBe('precious log')
+      const data = randomBytes(9 * MIB)
+      const { attributes } = await s.features.write!(target, stream(data), {})
+      expect(attributes.checksum?.hash).toBe(md5(data))
+      expect((await s.features.stat(target)).attributes).toMatchObject({ size: data.length, custom: { 'azure.blobType': 'BlockBlob' } })
+      expect(md5(await readAll(await s.features.read(target)))).toBe(md5(data))
+      expect((await collect(s.features.list(folder('/data/logs'), { versions: true }))).map(i => i.name)).toEqual(['app.log'])
+      await appending.close()
+    })
+    it('replaces a file for which another program has staged blocks', async () => {
+      await put(s, '/data/shared.bin', 'old')
+      await raw.send({ method: 'PUT', container: 'data', key: 'shared.bin', query: { comp: 'block', blockid: Buffer.from('0001').toString('base64') }, body: Buffer.from('x') })
+      const mp = s.features.multipart!
+      const upload = await mp.create(file('/data/shared.bin'), { contentType: 'text/x-mine', metadata: { By: 'me' } })
+      const parts = [await mp.uploadPart(upload, 1, bufferStream('mine'), { offset: 0, size: 4 })]
+      expect(await text(s, file('/data/shared.bin'))).toBe('old')
+      await mp.complete(upload, parts)
+      expect(await text(s, file('/data/shared.bin'))).toBe('mine')
+      expect((await s.features.stat(file('/data/shared.bin'))).attributes).toMatchObject({ contentType: 'text/x-mine', metadata: { By: 'me' } })
+    })
+    it('tells that parts are gone when another upload was faster', async () => {
+      const mp = s.features.multipart!, target = file('/data/race.bin')
+      const slow = await mp.create(target, {}), fast = await mp.create(target, {})
+      const part = await mp.uploadPart(slow, 1, bufferStream('slow'), { offset: 0, size: 4 })
+      await mp.complete(fast, [await mp.uploadPart(fast, 1, bufferStream('fast'), { offset: 0, size: 4 })])
+      await expect(mp.complete(slow, [part])).rejects.toMatchObject({ code: 'not-found', message: expect.stringContaining('another upload') })
+      await mp.abort(slow)
+      expect(await text(s, target)).toBe('fast')
+    })
+    it('starts files over that only have blocks of other programs', async () => {
       await raw.send({ method: 'PUT', container: 'data', key: 'foreign.bin', query: { comp: 'block', blockid: Buffer.from('0001').toString('base64') }, body: Buffer.from('x') })
       const mp = s.features.multipart!
       const upload = await mp.create(file('/data/foreign.bin'), {})

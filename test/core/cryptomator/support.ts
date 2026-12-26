@@ -11,7 +11,8 @@ import { memoryDescriptor, memoryProtocol, MemoryServer } from '../../support/me
 
 /** Passphrase of the vaults written by cryptofs, see fixtures/README.md. */
 export const PASSPHRASE = 'correct horse battery staple'
-export type FixtureName = 'v6' | 'v7' | 'v8-ctrmac' | 'v8-gcm' | 'uvf'
+export type FixtureName = 'v6' | 'v7' | 'v8-ctrmac' | 'v8-gcm' | 'uvf' | 'uvf-cryptolib'
+const PASSPHRASES: Partial<Record<FixtureName, string>> = { uvf: 'password', 'uvf-cryptolib': 'correct horse' }
 export interface FixtureNode { path: string; type: 'file' | 'directory' | 'symlink'; size?: number; sha256?: string; target?: string }
 export const fixtureFile = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url))
 
@@ -86,7 +87,7 @@ export async function openFixture(name: FixtureName, change: (s: Session) => Ses
   const nodes = loadFixture(server, name, '/vault')
   const raw = change(await memorySession(server))
   const service = createVaultService()
-  await service.unlock(raw, folder('/vault'), name === 'uvf' ? 'password' : PASSPHRASE)
+  await service.unlock(raw, folder('/vault'), PASSPHRASES[name] ?? PASSPHRASE)
   return { server, service, raw, session: service.wrap(raw), nodes }
 }
 

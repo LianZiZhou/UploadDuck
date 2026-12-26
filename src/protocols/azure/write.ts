@@ -1,11 +1,11 @@
 import type { Readable } from 'node:stream'
 import type { PathRef, WriteAttributes, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
-import { blobName } from './client.ts'
+import { blobName, createdSince } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
 import { azureCode } from './errors.ts'
-import { blockId, blockList, commitBlocks, discardBlocks, MAX_BLOCKS, newUploadId, prepareStaging } from './multipart.ts'
+import { blockId, blockList, commitBlocks, discardBlocks, leaseHeader, MAX_BLOCKS, newUploadId, stagingName, storeBlocks } from './multipart.ts'
 import { md5Base64, uploadHeaders } from './properties.ts'
 import { editableMetadata } from './settings.ts'
 import { sendBuffer, sendPiece, Splitter, uploadResult } from './transfer.ts'
@@ -17,7 +17,7 @@ export function parseBlobType(text: string): BlobType {
   return text.toUpperCase() === 'APPEND_BLOB' ? 'AppendBlob' : text.toUpperCase() === 'PAGE_BLOB' ? 'PageBlob' : 'BlockBlob'
 }
 
-export interface UploadSettings { type: BlobType; defaults: Record<string, string> }
+export interface UploadSettings { type: BlobType; defaults: Record<string, string>; hierarchical: boolean }
 
 const MIB = 1024 * 1024
 /** Larger files are staged in blocks. The service takes up to 5000 MiB, but a failure late in one request costs everything. */
@@ -48,6 +48,10 @@ function blockSize(smallest: number, largest: number, index: number, total?: num
   if (total !== undefined) return Math.max(smallest, Math.ceil(total / MAX_BLOCKS / MIB) * MIB)
   if (index >= MAX_BLOCKS) throw new BackendError('unsupported', 'The file is too large for an upload without known size')
   return Math.min(smallest * 4 ** Math.floor(index / 10_000), largest)
+}
+
+function assertSize(o: WriteOptions, size: number): void {
+  if (o.size !== undefined && size !== o.size) throw new BackendError('invalid-argument', `The source has ${size} instead of ${o.size} bytes`)
 }
 
 function put(name: BlobName, headers: Record<string, string>, signal?: AbortSignal) {
@@ -84,10 +88,11 @@ async function writePages(client: AzureClient, name: BlobName, splitter: Splitte
     }
     position += data.length
   }
+  await splitter.end()
   return response
 }
 
-async function putBlockBlob(client: AzureClient, name: BlobName, splitter: Splitter, headers: Record<string, string>, o: WriteOptions): Promise<{ response: HttpResponse; size: number; md5: string | undefined }> {
+async function putBlockBlob(client: AzureClient, name: BlobName, splitter: Splitter, headers: Record<string, string>, o: WriteOptions, hierarchical: boolean): Promise<{ response: HttpResponse; size: number; md5: string | undefined }> {
   const single = put(name, { ...headers, 'x-ms-blob-type': 'BlockBlob' }, o.signal)
   if (o.size !== undefined && o.size <= SINGLE_REQUEST) {
     if (o.size === 0) await splitter.end()
@@ -103,27 +108,27 @@ async function putBlockBlob(client: AzureClient, name: BlobName, splitter: Split
       return { response, size: next.length, md5: response.header('content-md5') }
     }
   }
-  await prepareStaging(client, name, headers, o.signal)
   const upload = newUploadId()
+  const staged = await stagingName(client, name, upload, hierarchical, o.signal)
   try {
-    const { ids, size } = await stageBlocks(client, name, splitter, upload, o, next)
+    const { ids, size } = await stageBlocks(client, staged, staged.key === name.key ? leaseHeader(headers) : {}, splitter, upload, o, next)
     const md5 = md5Base64(splitter.md5())
     if ((headers['x-ms-blob-content-md5'] ?? md5) !== md5) throw new BackendError('checksum-mismatch', 'The data was damaged during the upload')
     // Unlike for single requests the service does not calculate the checksum of the whole content.
-    return { response: await commitBlocks(client, name, ids.map(id => ({ from: 'Latest', id })), { ...headers, 'x-ms-blob-content-md5': md5 }, o.signal), size, md5 }
+    return { response: await storeBlocks(client, staged, name, ids, { ...headers, 'x-ms-blob-content-md5': md5 }, hierarchical, o.signal), size, md5 }
   } catch (e) {
-    await discardBlocks(client, name, upload).catch(() => undefined)
+    await discardBlocks(client, staged, upload).catch(() => undefined)
     throw e
   }
 }
 
-async function stageBlocks(client: AzureClient, name: BlobName, splitter: Splitter, upload: string, o: WriteOptions, first?: Buffer): Promise<{ ids: string[]; size: number }> {
+async function stageBlocks(client: AzureClient, name: BlobName, lease: Record<string, string>, splitter: Splitter, upload: string, o: WriteOptions, first?: Buffer): Promise<{ ids: string[]; size: number }> {
   const ids: string[] = []
   let size = 0
   for (let index = 0; o.size === undefined || size < o.size; index++) {
     const length = blockSize(8 * MIB, MAX_BUFFER, index, o.size)
     const id = blockId(upload, index + 1)
-    const request = { ...put(name, o.lockToken ? { 'x-ms-lease-id': o.lockToken } : {}, o.signal), query: { comp: 'block', blockid: id } }
+    const request = { ...put(name, lease, o.signal), query: { comp: 'block', blockid: id } }
     if (length > MAX_BUFFER) {
       const left = o.size! - size
       const piece = left > length ? splitter.piece(length) : splitter.last(left)
@@ -138,7 +143,8 @@ async function stageBlocks(client: AzureClient, name: BlobName, splitter: Splitt
     }
     ids.push(id)
   }
-  if (o.size !== undefined && size !== o.size) throw new BackendError('invalid-argument', `The source has ${size} instead of ${o.size} bytes`)
+  assertSize(o, size)
+  await splitter.end()
   return { ids, size }
 }
 
@@ -146,10 +152,11 @@ async function stageBlocks(client: AzureClient, name: BlobName, splitter: Splitt
 async function append(client: AzureClient, file: PathRef, splitter: Splitter, offset: number, o: WriteOptions, defaults: Record<string, string>): Promise<WriteResult> {
   const name = blobName({ path: file.path, type: 'file' })
   const current = await client.head(name, o.signal)
-  const type = current.header('x-ms-blob-type')
+  const type = current.header('x-ms-blob-type'), etag = current.header('etag')
   if (Number(current.header('content-length')) !== offset) throw new BackendError('conflict', 'The size of the file on the server has changed', { path: file.path })
   if (type === 'AppendBlob') {
     const size = await appendBlocks(client, name, splitter, offset, o)
+    assertSize(o, size - offset)
     return uploadResult(file.path, await client.head(name, o.signal), {}, size)
   }
   if (type !== 'BlockBlob') throw new BackendError('unsupported', 'Page blobs cannot be continued', { path: file.path })
@@ -165,7 +172,7 @@ async function append(client: AzureClient, file: PathRef, splitter: Splitter, of
     const id = blockId(upload, ++number)
     await client.send({
       ...put(name, {}, o.signal), query: { comp: 'block', blockid: id }, timeout: 5 * 60_000,
-      headers: { ...await client.copySource(name, false), 'x-ms-source-range': `bytes=${start}-${Math.min(start + MAX_BLOCK, offset) - 1}`, 'x-ms-lease-id': o.lockToken },
+      headers: { ...await client.copySource(name, false), 'x-ms-source-range': `bytes=${start}-${Math.min(start + MAX_BLOCK, offset) - 1}`, 'x-ms-source-if-match': etag, 'x-ms-lease-id': o.lockToken },
     })
     existing.push({ from: 'Uncommitted', id })
   }
@@ -178,17 +185,24 @@ async function append(client: AzureClient, file: PathRef, splitter: Splitter, of
     existing.push({ from: 'Uncommitted', id })
     size += data.length
   }
-  return uploadResult(file.path, await commitBlocks(client, name, existing, headers, o.signal), headers, size)
+  assertSize(o, size - offset)
+  // Somebody else may have replaced the file meanwhile.
+  const response = await commitBlocks(client, name, existing, { ...headers, ...(etag && { 'if-match': etag }) }, o.signal, async () => {
+    // Ids are unique, so these blocks can only have been committed here.
+    const { committed: now } = await blockList(client, name, o.signal)
+    return now.length === existing.length && now.at(-1)?.id === existing.at(-1)?.id ? client.head(name, o.signal) : undefined
+  })
+  return uploadResult(file.path, response, headers, size)
 }
 
 export async function writeBlob(client: AzureClient, file: PathRef, source: Readable, o: WriteOptions, settings: UploadSettings): Promise<WriteResult> {
-  const splitter = new Splitter(source)
+  const splitter = new Splitter(source, o.signal)
   try {
     if (o.append && o.offset) return await append(client, file, splitter, o.offset, o, settings.defaults)
     const name = blobName({ path: file.path, type: 'file' })
     const headers = blobHeaders(file.path, o, settings.defaults)
     if (settings.type === 'BlockBlob') {
-      const { response, size, md5 } = await putBlockBlob(client, name, splitter, headers, o)
+      const { response, size, md5 } = await putBlockBlob(client, name, splitter, headers, o, settings.hierarchical)
       return uploadResult(file.path, response, headers, size, md5)
     }
     const plain = withoutTier(headers)
@@ -198,15 +212,21 @@ export async function writeBlob(client: AzureClient, file: PathRef, source: Read
     }
     const created = await client.send(put(name, { ...plain, 'x-ms-blob-type': 'AppendBlob' }, o.signal))
     const size = await appendBlocks(client, name, splitter, 0, o)
-    if (o.size !== undefined && size !== o.size) throw new BackendError('invalid-argument', `The source has ${size} instead of ${o.size} bytes`)
+    assertSize(o, size)
     return uploadResult(file.path, size ? await client.head(name, o.signal) : created, plain, size)
+  } catch (e) {
+    throw toBackendError(e, { path: file.path })
   } finally { source.destroy() }
 }
 
-/** Creates an empty file. */
+/** Creates an empty file where none exists. */
 export async function createBlob(client: AzureClient, file: PathRef, o: WriteAttributes & { signal?: AbortSignal }, settings: UploadSettings): Promise<WriteResult> {
   const headers = blobHeaders(file.path, o, settings.defaults)
   const type = { 'x-ms-blob-type': settings.type, ...(settings.type === 'PageBlob' && { 'x-ms-blob-content-length': '0' }) }
-  const response = await client.send(put(blobName(file), { ...settings.type === 'BlockBlob' ? headers : withoutTier(headers), ...type }, o.signal))
+  const name = blobName(file)
+  const response = await client.once(put(name, { ...settings.type === 'BlockBlob' ? headers : withoutTier(headers), ...type, 'if-none-match': '*' }, o.signal), async started => {
+    const found = await client.head(name, o.signal)
+    return createdSince(started, found) && found.header('content-length') === '0' ? found : undefined
+  })
   return uploadResult(file.path, response, headers, 0)
 }

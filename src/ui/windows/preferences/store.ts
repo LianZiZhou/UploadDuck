@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import type { DuckBridge } from '../../../shared/api.ts'
 import { DEFAULTS } from '../../../shared/defaults.ts'
+import { AUTOMATIC } from './catalogue.ts'
 
 export interface PrefStore {
   /** Effective value; empty string for unknown keys. */
@@ -70,7 +71,7 @@ export async function loadPrefStore(engine: Pick<DuckBridge['engine'], 'call' | 
   return {
     get: key => explicit.get(key) ?? DEFAULTS[key] ?? '',
     modified: key => explicit.has(key),
-    keys: () => [...new Set([...Object.keys(DEFAULTS), ...explicit.keys()])],
+    keys: () => [...new Set([...Object.keys(DEFAULTS), ...AUTOMATIC, ...explicit.keys()])],
     set(key, value) { set(key, normal(key, value)); publish() },
     reset(keys) { for (const key of keys) if (explicit.has(key)) set(key, undefined); epoch++; publish() },
     version: () => version,

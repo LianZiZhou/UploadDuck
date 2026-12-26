@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream'
 import { SocksClient } from 'socks'
 import type { CertificateCallback, Connector, ConnectOptions, TlsOptions } from '../contracts/context.ts'
 import { BackendError, toBackendError } from '../errors.ts'
+import { openTunnel } from './tunnel.ts'
 
 export interface ProxySettings {
   kind: 'http' | 'https' | 'socks4' | 'socks5'
@@ -42,42 +43,17 @@ export function createConnector(config: ConnectorOptions): Connector {
     } catch (e) {
       const err = toBackendError(e)
       if (err.code === 'canceled') throw err
-      throw new BackendError('proxy-failure', `Proxy ${proxy.host}:${proxy.port}: ${err.message}`, { cause: e })
+      throw new BackendError('proxy-failure', `The proxy ${proxy.host}:${proxy.port} failed: ${err.message}`, { cause: e })
     }
   }
 
-  async function httpTunnel(proxy: ProxySettings, o: ConnectOptions, timeout: number): Promise<net.Socket> {
-    let socket = await tcp(proxy.host, proxy.port, timeout, o.signal)
-    if (proxy.kind === 'https') socket = await secure(socket, proxy.host, {}, timeout, o.signal)
-    const authority = `${o.host.includes(':') ? `[${o.host}]` : o.host}:${o.port}`
-    const auth = proxy.username === undefined ? '' : `Proxy-Authorization: Basic ${Buffer.from(`${proxy.username}:${proxy.password ?? ''}`).toString('base64')}\r\n`
-    socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${auth}\r\n`)
-    return new Promise((resolve, reject) => {
-      let head = Buffer.alloc(0)
-      const done = (e?: Error) => {
-        clearTimeout(timer); socket.off('readable', onReadable); socket.off('error', done); socket.off('close', onClose); o.signal?.removeEventListener('abort', onAbort)
-        if (e) { socket.destroy(); reject(e) } else resolve(socket)
-      }
-      const onClose = () => done(new Error('Connection closed by proxy'))
-      const onAbort = () => done(new BackendError('canceled'))
-      const timer = setTimeout(() => done(new Error('Timeout waiting for proxy response')), timeout)
-      // `readable` instead of `data`: the stream must be left neither flowing nor paused for its next owner.
-      const onReadable = () => {
-        const chunk = socket.read() as Buffer | null
-        if (!chunk) return
-        head = Buffer.concat([head, chunk])
-        const end = head.indexOf('\r\n\r\n')
-        if (end < 0) { if (head.length > 65536) done(new Error('Invalid proxy response')); return }
-        const status = /^HTTP\/1\.[01] (\d{3})/.exec(head.toString('latin1'))?.[1]
-        if (!status?.startsWith('2')) return done(new Error(status === '407' ? 'Proxy authentication required' : `Proxy refused the tunnel (${status ?? 'invalid response'})`))
-        const rest = head.subarray(end + 4)
-        done()
-        if (rest.length) socket.unshift(rest)
-      }
-      socket.on('readable', onReadable); socket.once('error', done); socket.once('close', onClose)
-      o.signal?.addEventListener('abort', onAbort, { once: true })
-    })
-  }
+  const httpTunnel = (proxy: ProxySettings, o: ConnectOptions, timeout: number): Promise<net.Socket> => openTunnel({
+    proxy, timeout, signal: o.signal, authority: `${o.host.includes(':') ? `[${o.host}]` : o.host}:${o.port}`,
+    dial: async () => {
+      const socket = await tcp(proxy.host, proxy.port, timeout, o.signal)
+      return proxy.kind === 'https' ? secure(socket, proxy.host, {}, timeout, o.signal) : socket
+    },
+  })
 
   /** TLS handshake; certificates that fail validation are referred to the trust callback. */
   function secure(socket: Duplex, host: string, t: TlsOptions, timeout: number, signal?: AbortSignal): Promise<tls.TLSSocket> {

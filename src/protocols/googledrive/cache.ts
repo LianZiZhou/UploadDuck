@@ -8,6 +8,10 @@ const LIFETIME = 60_000
 export class DriveCache {
   /** Resource keys by file id. */
   readonly resourceKeys = new Map<string, string>()
+  /** Reserved ids for new files. */
+  readonly ids: string[] = []
+  /** Shared drives that the user is not a member of, although some of their folders are shared with the user. */
+  readonly foreignDrives = new Set<string>()
   readonly #files = new Map<string, DriveFile>()
   readonly #paths = new Map<string, { id: string; since: number }>()
 

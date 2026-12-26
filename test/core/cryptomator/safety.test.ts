@@ -2,6 +2,9 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Logger, RemoteItem, Session, VaultService } from '../../../src/core/contracts/index.ts'
 import { createVaultService } from '../../../src/core/cryptomator/index.ts'
+import { layout7 } from '../../../src/core/cryptomator/layout.ts'
+import { openMasterkey } from '../../../src/core/cryptomator/masterkey.ts'
+import { Vault } from '../../../src/core/cryptomator/vault.ts'
 import { BackendError } from '../../../src/core/errors.ts'
 import { layeredOptions } from '../../../src/core/util/options.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
@@ -73,7 +76,7 @@ describe('entries that cannot be read', () => {
     o.server.before = (operation, path) => { if (operation === 'read' && path === mapping) for (const p of [...o.server.nodes.keys()]) if (p.startsWith(dirOf(mapping))) o.server.nodes.delete(p) }
     expect(await collect(other)).toEqual({ names: ['good'], unreadable: [] })
   })
-  it('stop a copy of the folder, and go away with it when it is deleted', async () => {
+  it('stop copies and deletions of the folder before anything has changed', async () => {
     for (const raw of [undefined, (s: Session, server: MemoryServer) => altered(s, objectStore(server))]) {
       const o = await newVault({ ...(raw && { raw }) })
       await o.session.features.mkdir!(folder('/vault/sub'))
@@ -81,8 +84,12 @@ describe('entries that cannot be read', () => {
       const storage = storages(o.server).find(p => p !== rootOf(o.server))!
       o.server.put(`${storage}/AAAAAAAAAAAAAAAAAAAAAAAAAAAA.c9r`, 'x')
       await expect(o.session.features.copy!.run(folder('/vault/sub'), folder('/vault/copy'))).rejects.toMatchObject({ code: 'vault-failure' })
-      await o.session.features.delete!.run([folder('/vault/sub')])
-      expect(o.server.nodes.has(storage)).toBe(false)
+      const before = [...o.server.nodes.keys()]
+      await expect(o.session.features.delete!.run([folder('/vault/sub')])).rejects.toMatchObject({ code: 'vault-failure', path: '/vault/sub' })
+      expect([...o.server.nodes.keys()]).toEqual(before)
+      expect((await get(o.session, '/vault/sub/good')).toString()).toBe('x')
+      // The vault as a whole can always be removed.
+      if (!raw) await o.session.features.delete!.run([folder('/vault')])
     }
   })
   it('do not stop a search', async () => {
@@ -228,8 +235,83 @@ describe('operations that fail half-way', () => {
   })
 })
 
+describe('folders and links', () => {
+  it('cannot be moved or copied into themselves through a link', async () => {
+    const o = await newVault()
+    const { mkdir, symlink, move, copy } = o.session.features
+    await mkdir!(folder('/vault/a')); await mkdir!(folder('/vault/a/b'))
+    await put(o.session, '/vault/a/b/precious', 'x')
+    await symlink!(file('/vault/link'), 'a/b')
+    const before = [...o.server.nodes.keys()]
+    for (const run of [move!.run, copy!.run]) for (const target of ['/vault/link/c', '/vault/a/c', '/vault/a/b/c']) {
+      await expect(run(folder('/vault/a'), folder(target)), target).rejects.toMatchObject({ code: 'invalid-argument' })
+    }
+    expect([...o.server.nodes.keys()]).toEqual(before)
+    // The other way round is possible.
+    await move!.run(folder('/vault/a/b'), folder('/vault/c'))
+    expect((await get(o.session, '/vault/c/precious')).toString()).toBe('x')
+  })
+  it('do not replace anything when the link itself is damaged', async () => {
+    for (const how of ['move', 'copy'] as const) {
+      const o = await newVault()
+      await o.session.features.symlink!(file('/vault/link'), 'elsewhere')
+      await put(o.session, '/vault/kept', 'x')
+      const link = [...o.server.nodes].find(([p]) => p.endsWith('/symlink.c9r'))![1]
+      link.data = Buffer.from(link.data.map(b => b ^ 1))
+      await expect(o.session.features[how]!.run({ path: '/vault/link', type: 'symlink' }, { path: '/vault/kept', type: 'symlink' }, { overwrite: true })).rejects.toMatchObject({ code: 'vault-failure' })
+      expect((await get(o.session, '/vault/kept')).toString()).toBe('x')
+    }
+  })
+  it('become visible again when a file with a lost long name is uploaded', async () => {
+    const o = await newVault()
+    await put(o.session, '/vault/' + LONG, 'old')
+    o.server.nodes.delete([...o.server.nodes.keys()].find(p => p.endsWith('/name.c9s'))!)
+    const other = await secondClient(o)
+    await put(other, '/vault/' + LONG, 'new')
+    expect(await names(await secondClient(o))).toEqual([LONG])
+  })
+  it('do not report a long name as unreadable while its file is being uploaded here', async () => {
+    const server = new MemoryServer()
+    server.multipart = { minPartSize: 1, threshold: 1 }
+    const o = await newVault({ server })
+    const { multipart } = o.session.features
+    const upload = await multipart!.create(file('/vault/' + LONG), { size: 1 })
+    expect(await names(o.session)).toEqual([])
+    const part = await multipart!.uploadPart(upload, 1, bufferStream('x'), { offset: 0, size: 1 })
+    await multipart!.complete(upload, [part])
+    expect(await names(o.session)).toEqual([LONG])
+    const given = await multipart!.create(file('/vault/' + LONG + '2'), { size: 1 })
+    await multipart!.abort(given)
+    expect(await names(await secondClient(o))).toEqual([LONG])
+  })
+})
+
+it('does not collect a whole file when the server ignores the range of the header', async () => {
+  const o = await newVault({ raw: s => altered(s, f => ({ ...f, read: (ref, options) => f.read(ref, options?.length === 68 ? {} : options) })) })
+  await put(o.session, '/vault/f', pattern(100_000))
+  await expect(get(o.session, '/vault/f', { offset: 40_000, length: 5 })).rejects.toMatchObject({ code: 'interoperability' })
+})
+it('tells protocols that damaged ranges are detected here', async () => {
+  const asked: unknown[] = []
+  const o = await newVault({ raw: s => altered(s, f => ({ ...f, ranges: async () => false, read: (ref, options) => { if (options?.offset || options?.length) asked.push(options.unverified); return f.read(ref, options) } })) })
+  await put(o.session, '/vault/f', pattern(100_000))
+  await get(o.session, '/vault/f', { offset: 40_000, length: 5 }); await get(o.session, '/vault/f', { length: 5 })
+  expect(asked).toEqual([true, true, true])
+  expect([await o.session.features.ranges!(file('/vault/f')), await o.session.features.ranges!(file('/f'))]).toEqual([true, false])
+})
+
 describe('locking', () => {
-  /** Buffers with the master key that the service still holds are found through the random numbers they were made of. */
+  it('overwrites the keys', async () => {
+    const { keys } = await openMasterkey((await newVault()).server.nodes.get('/vault/masterkey.cryptomator')!.data, PASSPHRASE)
+    const vault = new Vault(folder('/vault'), 8, layout7('/vault', keys, { cipherCombo: 'SIV_GCM', shorteningThreshold: 220 }, 8))
+    const release = vault.hold()
+    vault.retire()
+    expect(keys.encryption.every(b => b === 0)).toBe(false)
+    release()
+    expect([...keys.encryption, ...keys.mac].every(b => b === 0)).toBe(true)
+    // Nothing may be encrypted with zeros.
+    expect(() => vault.hold()).toThrow('locked')
+  })
   it('lets running transfers end and then removes the keys', async () => {
     for (const format of [7, 8] as const) {
       const o = await newVault({ format })
@@ -270,6 +352,30 @@ describe('creating', () => {
     const service = createVaultService()
     await expect(service.create(raw, folder('/v'), 'x')).rejects.toMatchObject({ code: 'interoperability' })
     expect(service.find('/v/x')).toBeUndefined()
+  })
+  it('does not hide files that are in the folder already', async () => {
+    const server = new MemoryServer()
+    server.put('/v/report.txt', 'x')
+    const service = createVaultService()
+    await expect(service.create(await memorySession(server), folder('/v'), 'x')).rejects.toMatchObject({ code: 'conflict' })
+    expect([...server.nodes.keys()].sort()).toEqual(['/', '/v', '/v/report.txt'])
+  })
+  it('keeps a copy of the masterkey file on this computer', async () => {
+    const server = new MemoryServer(), values: Record<string, string> = {}
+    const service = createVaultService({ preferences: { ...layeredOptions(key => values[key]), set: async (key: string, value: string) => { values[key] = value } } })
+    await service.create(await memorySession(server), folder('/secret place'), 'x')
+    const [[key, value]] = Object.entries(values) as [[string, string]]
+    expect(key).toMatch(/^cryptomator\.vault\.masterkey\.[0-9a-f]{32}$/)
+    expect(Buffer.from(value, 'base64').equals(server.nodes.get('/secret place/masterkey.cryptomator')!.data)).toBe(true)
+  })
+  it('can be repeated after a failure', async () => {
+    const server = new MemoryServer()
+    const service = createVaultService(), raw = await memorySession(server)
+    server.before = (operation, path) => { if (operation === 'write' && path === '/v/vault.cryptomator') throw new BackendError('connection-lost') }
+    await expect(service.create(raw, folder('/v'), 'x')).rejects.toMatchObject({ code: 'connection-lost' })
+    server.before = undefined
+    await service.create(raw, folder('/v'), 'x')
+    await put(service.wrap(raw), '/v/a', 'x')
   })
 })
 

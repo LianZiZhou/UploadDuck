@@ -3,7 +3,8 @@ import { BackendError, httpStatusToCode, toBackendError } from '../../core/error
 import type { BackendErrorCode } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
-import { sleep, throwIfAborted } from '../../core/util/async.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { runOnce, sleep, throwIfAborted } from '../../core/util/async.ts'
 
 export const FILES = '/drive/v3/files'
 export const DRIVES = '/drive/v3/drives'
@@ -130,7 +131,8 @@ export class DriveApi {
     for (let attempt = 0; ; attempt++) {
       throwIfAborted(request.signal)
       try {
-        return await this.#http.request({ ...request, retries: 0 })
+        // A login in the browser may be pending, which does not end with the request.
+        return await untilAborted(this.#http.request({ ...request, retries: 0 }), request.signal)
       } catch (e) {
         const error = toBackendError(e)
         const allowed = repeat === 'always' || (repeat === 'throttled' && isThrottled(error))
@@ -142,6 +144,11 @@ export class DriveApi {
   }
 
   async json<T>(request: ApiRequest): Promise<T> { return (await this.request(request)).json<T>() }
+
+  /** For requests that must not be executed twice: when the answer gets lost, `check` finds out what `run` has done. */
+  once<T>(run: () => Promise<T>, check: () => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
+    return runOnce(run, check, { retries: this.#context.options.getNumber('connection.retry', 1), ...(signal && { signal }) })
+  }
 
   /** All pages of a list method; `fields` selects the properties of one entry. */
   async *pages<T>(key: string, fields: string, request: ApiRequest): AsyncGenerator<T[]> {
@@ -162,6 +169,7 @@ export class DriveApi {
     for (let attempt = 0; pending.length; attempt++) {
       const again: number[] = []
       let delay = 0
+      let expired = false
       for (let i = 0; i < pending.length; i += BATCH_LIMIT) {
         const group = pending.slice(i, i + BATCH_LIMIT)
         const replies = group.length === 1 ? [await this.#single<T>(calls[group[0]!]!, signal)] : await this.#send<T>(group.map(n => calls[n]!), signal)
@@ -170,8 +178,9 @@ export class DriveApi {
           // A call that was sent alone has been repeated already.
           const error = group.length > 1 ? reply.error : undefined
           if (error?.status === 401 && attempt === 0) {
-            // The token expired after the batch itself had been accepted. The next request renews it.
+            // Every call is authorized separately, so an expired token does not make the batch itself fail.
             again.push(n)
+            expired = true
           } else if (error && attempt < this.retries(error)) {
             again.push(n)
             delay = Math.max(delay, error.retryAfter ?? backoff(attempt))
@@ -179,6 +188,7 @@ export class DriveApi {
         }
       }
       pending = again
+      if (expired) await untilAborted(this.#refresh(), signal)
       if (delay) await sleep(delay, signal)
     }
     return results

@@ -311,14 +311,15 @@ describe.runIf(hasPython)('OpenID Connect', () => {
     const preferences = testPreferences()
     const log = testLogger()
     const prompts = testPrompts({ text: q => ({ value: q.secret ? '' : CLIENT, save: true }) })
-    const authState = createOAuthState({ credentials: testCredentials(), preferences, log })
+    const credentials = testCredentials()
+    const authState = createOAuthState({ credentials, preferences, log })
     const platform = { openExternal: async (url: string) => { await (await fetch(url)).text() } }
     const oauth = createOAuthService({ context: { ...createTestContext(), log }, prompts, platform, preferences, state: authState })
     const { session, context } = open(cloud, { id: 'owncloud', vendor: 'opencloud', context: { credentials: {}, oauth } })
     await session.connect()
     expect(await listAll(session, folder('/Personal'))).toBeInstanceOf(Array)
     expect(prompts.asked.map(q => q.kind)).toEqual(['text', 'text', 'oauth'])
-    expect(preferences.get('owncloud-opencloud.oauth.clientid')).toBe(CLIENT)
+    expect([...credentials.secrets.values()].join()).toContain(CLIENT)
     // An access token that the server withdrew is replaced with the refresh token, without the user.
     cloud.state.tokens.clear()
     await listAll(session, folder('/Personal'))
@@ -326,6 +327,15 @@ describe.runIf(hasPython)('OpenID Connect', () => {
     const traces = log.text() + context.lines.map(l => l.line).join('\n')
     for (const secret of [...cloud.state.tokens, 'refresh-me']) expect(traces).not.toContain(secret)
     await session.close()
+  })
+  it('takes the user name from the id token', async () => {
+    const idToken = ['{"alg":"none"}', '{"preferred_username":"alice","sub":"1"}', 'x'].map(p => Buffer.from(p).toString('base64url')).join('.')
+    for (const [token, saved] of [[idToken, [{ username: 'alice', oauth: { accessToken: 'valid-token', idToken } }]], ['broken', [{ oauth: { accessToken: 'valid-token', idToken: 'broken' } }]]] as const) {
+      const { session, context } = login({ accessToken: 'valid-token', idToken: token })
+      await session.connect()
+      expect(context.saved).toEqual(saved)
+      await session.close()
+    }
   })
   it('renews tokens before they expire and after a 401', async () => {
     const early = login({ accessToken: 'valid-token', expiresAt: Date.now() + 1000 })

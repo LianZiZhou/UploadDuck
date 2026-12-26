@@ -156,7 +156,7 @@ export async function startCloud(o: CloudOptions) {
   const body = async (req: IncomingMessage) => { const parts: Buffer[] = []; for await (const c of req) parts.push(c as Buffer); return Buffer.concat(parts) }
   /** Multistatus with only the requested properties, the others as 404. */
   const multistatus = (res: ServerResponse, request: Buffer, items: { href: string; props: Record<string, string | undefined> }[]) => {
-    const wanted = child(parseXml(request), 'prop')!.children
+    const wanted = request.length ? child(parseXml(request), 'prop')!.children : [{ ns: 'DAV:', name: 'resourcetype' }]
     const prefix = (ns: string) => ns === 'DAV:' ? 'd' : ns === 'http://owncloud.org/ns' ? 'oc' : 'nc'
     const xml = items.map(({ href, props }) => {
       const names = wanted.map(w => `${prefix(w.ns)}:${w.name}`)
@@ -321,10 +321,11 @@ export async function startCloud(o: CloudOptions) {
     const prefix = `${base}/remote.php/dav/uploads/${USER}/`
     if (req.method === 'PROPFIND') {
       const request = await body(req)
-      if (req.headers.depth !== '1') return bad('Depth')
+      if (!['0', '1'].includes(String(req.headers.depth))) return bad('Depth')
       if (!id) return multistatus(res, request, [{ href: encode(prefix), props: { 'd:resourcetype': collection } }, ...[...uploads].map(([k, u]) => ({ href: encode(prefix + k + '/'), props: { 'd:resourcetype': collection, 'd:getlastmodified': httpDate(seconds(u.modified)) } }))])
       const upload = uploads.get(id)
       if (!upload) return sabre(res, 404, 'Sabre\\DAV\\Exception\\NotFound', `File not found: ${id}`)
+      if (req.headers.depth === '0') return multistatus(res, request, [{ href: encode(`${prefix}${id}/`), props: { 'd:resourcetype': collection } }])
       const total = [...upload.parts.values()].reduce((n, p) => n + p.size, 0)
       return multistatus(res, request, [
         { href: encode(`${prefix}${id}/`), props: { 'd:resourcetype': collection } }, { href: encode(`${prefix}${id}/.file`), props: { 'd:resourcetype': '', 'd:getcontentlength': String(total) } },
@@ -475,6 +476,7 @@ export async function startCloud(o: CloudOptions) {
     }
     const entry = trash.get(key ?? '')
     if (!entry || !inside(entry)) return sabre(res, 404, 'Sabre\\DAV\\Exception\\NotFound', 'Not found')
+    if (req.method === 'PROPFIND') return multistatus(res, await body(req), [{ href: encode(`${root}/${key}`), props: { 'd:resourcetype': '' } }])
     if (req.method === 'DELETE') { trash.delete(entry.key); return send(res, 204) }
     if (req.method === 'GET' && o.kind !== 'ocis') {
       res.writeHead(200, { 'content-length': (await fs.stat(entry.file)).size })
@@ -484,6 +486,12 @@ export async function startCloud(o: CloudOptions) {
     if (req.method !== 'MOVE' || !destination) return sabre(res, 501, 'Sabre\\DAV\\Exception\\NotImplemented', 'Not implemented')
     if (nextcloud && !destination.startsWith(`${base}/remote.php/dav/trashbin/${USER}/restore/`)) return sabre(res, 403, 'Sabre\\DAV\\Exception\\Forbidden', 'Only the restore folder is allowed')
     const target = nextcloud ? join(entry.mount.dir, entry.original) : local(mountOf(destination)!, destination)
+    if (nextcloud && await statOf(target)) {
+      const free = target.replace(/(\.[^.\\/]*)?$/, ' (restored)$1')
+      await fs.rename(entry.file, free)
+      trash.delete(entry.key)
+      return send(res, 201)
+    }
     if (await statOf(target)) return sabre(res, 412, 'Sabre\\DAV\\Exception\\PreconditionFailed', 'The destination node already exists, and the overwrite header is set to false')
     await fs.rename(entry.file, target)
     relocate(entry.file, target)

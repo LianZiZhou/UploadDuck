@@ -3,8 +3,6 @@ import type { AppRegistry, DesktopEditorService } from '../core/editor/index.ts'
 import type {
   AppPaths, BookmarkImporter, CredentialStore, CustomVersioning, DiscoveryService, Host, HostCollection, Logger, PlatformServices, PreferenceStore, ProfileRegistry, RemoteItem,
 } from '../core/contracts/index.ts'
-import { BackendError } from '../core/errors.ts'
-import { basename } from '../core/util/paths.ts'
 import type { SessionServices } from '../core/session/factory.ts'
 import type { Activities } from './activities.ts'
 import type { Hub } from './hub.ts'
@@ -44,17 +42,9 @@ export function sameServer(a: Host, b: Host): boolean {
   return a.protocol === b.protocol && (a.vendor ?? '') === (b.vendor ?? '') && a.hostname.toLowerCase() === b.hostname.toLowerCase() && a.port === b.port && user(a) === user(b)
 }
 
-/** Yes/no question; false when declined. */
+/** Whether something may be replaced. */
 export async function confirm(prompts: Prompts, title: string, message: string, ok: string, signal?: AbortSignal): Promise<boolean> {
-  return (await prompts.ask({ kind: 'confirm', title, message, ok, cancel: 'Cancel' }, signal)).ok
-}
-
-/** Files of an unlocked vault leave it in clear text; that must never happen unnoticed. */
-export async function confirmDecryption(prompts: Prompts, vaults: string[], signal?: AbortSignal): Promise<void> {
-  if (!vaults.length) return
-  const names = quoted(vaults.map(path => ({ name: basename(path) })))
-  const message = `${names} is or contains an unlocked vault. Its files will be stored decrypted at the new location. To keep them encrypted, cancel and lock the vault first.`
-  if (!await confirm(prompts, 'Unlocked Vault', message, 'Store Decrypted', signal)) throw new BackendError('canceled')
+  return (await prompts.ask({ kind: 'confirm', title, message, ok, cancel: 'Cancel', cautious: true }, signal)).ok
 }
 
 export function quoted(items: Pick<RemoteItem, 'name'>[]): string {

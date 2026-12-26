@@ -12,7 +12,7 @@ it('describes the protocol', () => {
   expect(descriptors).toHaveLength(1)
   expect(descriptors[0]).toMatchObject({
     id: 'googledrive', schemes: ['googledrive'], defaultHostname: 'www.googleapis.com', defaultPort: 443, secure: true,
-    hostnameConfigurable: false, portConfigurable: false, usernameConfigurable: false, passwordConfigurable: false,
+    hostnameConfigurable: false, portConfigurable: false, passwordConfigurable: false,
     oauth: { scopes: ['https://www.googleapis.com/auth/drive'], pkce: true },
   })
 })
@@ -64,7 +64,9 @@ describe('paths', () => {
     expect(await text(s, file('/My Drive/a/b/x.txt'))).toBe('deep')
     f.since()
     await s.features.write!(file('/My Drive/a/b/y.txt'), bufferStream('new'), { size: 3 })
-    // One request to look for an existing file and one for the upload.
+    // One request to look for an existing file and one for the upload. Ids are reserved in advance.
+    expect(f.since().map(r => r.name)).toEqual(['files.list', 'files.generateIds', 'files.create'])
+    await s.features.write!(file('/My Drive/a/b/z.txt'), bufferStream('new'), { size: 3 })
     expect(f.since().map(r => r.name)).toEqual(['files.list', 'files.create'])
   })
   it('distinguishes equal names by id', async () => {

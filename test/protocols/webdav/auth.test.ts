@@ -108,6 +108,42 @@ describe('digest server variants', () => {
     expect(denied).toBe(1)
     await session.close(); await server.stop()
   })
+  it('keeps the session key of the first nonce', async () => {
+    // RFC 7616, section 3.4.2: `nextnonce` does not begin a new authentication session.
+    let nonce = 0, denied = 0
+    const server = await startMock((req, res) => {
+      const [{ params: p } = { params: {} as Record<string, string> }] = parseChallenges([req.headers.authorization ?? ''])
+      const response = md5(`${md5(`${md5('user:realm:secret')}:n0:${p.cnonce}`)}:n${nonce}:${p.nc}:${p.cnonce}:auth:${md5(`${req.method}:${req.url}`)}`)
+      if (p.response !== response) { denied++; nonce = 0; return void res.writeHead(401, { 'www-authenticate': 'Digest realm="realm", nonce="n0", algorithm=MD5-sess, qop="auth"' }) }
+      multistatus(res, [{ href: '/', folder: true }], { 'authentication-info': `nextnonce="n${++nonce}"` })
+    })
+    const { session } = await openSession(server.port, { credentials: { username: 'user', password: 'secret' } })
+    for (let i = 0; i < 3; i++) await listAll(session, folder('/'))
+    expect(denied).toBe(1)
+    await session.close(); await server.stop()
+  })
+  it('never uses a count twice when a folder is refused with the same nonce', async () => {
+    const counts: string[] = []
+    const server = await startMock((req, res) => {
+      const [{ params: p } = { params: {} as Record<string, string> }] = parseChallenges([req.headers.authorization ?? ''])
+      if (p.nc) counts.push(p.nc)
+      if (!valid(req, { qop: 'auth', nonce: 'n' }) || req.url === '/private/') return void res.writeHead(401, { 'www-authenticate': 'Digest realm="realm", nonce="n", qop="auth"' })
+      multistatus(res, [{ href: '/', folder: true }])
+    })
+    const { session } = await openSession(server.port, { credentials: { username: 'user', password: 'secret' } })
+    await expect(listAll(session, folder('/private'))).rejects.toMatchObject({ code: 'access-denied' })
+    await listAll(session, folder('/'))
+    expect(counts.length).toBeGreaterThan(3)
+    expect(new Set(counts).size).toBe(counts.length)
+    await session.close(); await server.stop()
+  })
+  it('asks before it sends a password in the clear, also without waiting for the server', async () => {
+    const server = await startMock((_, res) => multistatus(res, [{ href: '/', folder: true }]))
+    const options = { credentials: { username: 'u', password: 'p' }, options: { 'webdav.basic.preemptive': 'true' } }
+    await expect(openSession(server.port, { ...options, confirm: false })).rejects.toMatchObject({ code: 'login-canceled' })
+    expect(server.requests.some(r => r.headers.authorization)).toBe(false)
+    await server.stop()
+  })
   it('never offers a password in the clear to a Digest server', async () => {
     const server = await startMock((req, res) => valid(req, { qop: 'auth', nonce: 'n' }) ? multistatus(res, [{ href: '/', folder: true }]) : void res.writeHead(401, { 'www-authenticate': ['Basic realm="realm"', 'Digest realm="realm", nonce="n", qop="auth"'] }))
     const { session, context } = await openSession(server.port, { credentials: { username: 'user', password: 'secret' } })
@@ -158,6 +194,11 @@ describe('NTLM vectors', () => {
       expect(verifyNtlm({ tester: 'other' }, negotiate, challenge, answer)).toBe('wrong password')
     }
     expect(ntlmAuthenticate(login, ntlmNegotiate(), Buffer.from('garbage'))).toBeUndefined()
+    // Target information: flags with one byte instead of four, and a timestamp.
+    const info = Buffer.from('0600010001' + '07000800' + '00'.repeat(8) + '00000000', 'hex')
+    const broken = Buffer.concat([ntlmChallenge().subarray(0, 56), info])
+    broken.writeUInt16LE(info.length, 40); broken.writeUInt32LE(56, 44)
+    expect(ntlmAuthenticate(login, ntlmNegotiate(), broken)).toBeUndefined()
   })
   it.skipIf(!hasPython || process.platform !== 'win32')('the verifier accepts the NTLM client of Windows', async () => {
     const child = execFile(python, [fileURLToPath(new URL('sspi_client.py', import.meta.url)), 'tester', 'CORP', 'Secret-1'])
@@ -200,6 +241,31 @@ describe.skipIf(!hasPython)('NTLM connections', () => {
       expect(proxy.handshakes - before).toBeLessThanOrEqual(8)
       expect(proxy.users).toContain('DEFAULT\\tester')
       await s.close()
+    })
+    it('takes domain and workstation from the environment when told to', async () => {
+      const before = process.env.USERDOMAIN
+      process.env.USERDOMAIN = 'FROM-ENV'
+      try {
+        const { session } = await openSession(proxy.port, { credentials: { username: 'tester', password: 'Secret-1' }, options: { 'webdav.ntlm.environment': 'true' } })
+        await session.close()
+      } finally { if (before === undefined) delete process.env.USERDOMAIN; else process.env.USERDOMAIN = before }
+      expect(proxy.users).toContain('FROM-ENV\\tester')
+    })
+    it('cancels a login on a new connection', async () => {
+      const server = await startMock((req, res) => {
+        const token = Buffer.from((req.headers.authorization ?? '').split(' ')[1] ?? '', 'base64')
+        // Only answers the first message until the session is open, then stalls.
+        if (stall) return new Promise(() => {})
+        if (token[8] === 1) return void res.writeHead(401, { 'www-authenticate': `NTLM ${ntlmChallenge().toString('base64')}` })
+        token[8] === 3 ? multistatus(res, [{ href: '/', folder: true }]) : void res.writeHead(401, { 'www-authenticate': 'NTLM' })
+      })
+      let stall = false
+      const { session } = await openSession(server.port, { credentials })
+      stall = true
+      const start = Date.now()
+      await expect(session.features.write!(file('/x'), bufferStream(Buffer.alloc(200_000)), { size: 200_000, signal: AbortSignal.timeout(200) })).rejects.toMatchObject({ code: 'canceled' })
+      expect(Date.now() - start).toBeLessThan(1000)
+      await session.close(); await server.stop()
     })
     it('asks again after a wrong password', async () => {
       const { session, context } = await openSession(proxy.port, { credentials: { ...credentials, password: 'wrong' }, answers: [credentials] })

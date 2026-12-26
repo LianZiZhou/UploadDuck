@@ -3,7 +3,7 @@ import { BackendError, toBackendError } from '../../core/errors.ts'
 import { sleep, throwIfAborted } from '../../core/util/async.ts'
 import { backoff, bucketUrl, isBucket, locate, locateObject, objectUrl, withSignal } from './api.ts'
 import type { Location, StorageApi } from './api.ts'
-import { folderKeys } from './copy.ts'
+import { folderObjects } from './copy.ts'
 import { needsUserProject, storageError } from './errors.ts'
 
 /** Documented maximum of calls in one batch request. */
@@ -30,7 +30,7 @@ async function sendBatch(api: StorageApi, deletions: Deletion[], signal?: AbortS
     ].join('\r\n')
   })
   const response = await api.request({
-    method: 'POST', url: '/batch/storage/v1', headers: { 'content-type': `multipart/mixed; boundary=${boundary}` },
+    method: 'POST', url: '/batch/storage/v1', headers: { 'content-type': `multipart/mixed; boundary=${boundary}` }, retries: 0,
     body: `${parts.join('')}--${boundary}--\r\n`, ...withSignal(signal),
   })
   const separator = /boundary="?([^";]+)"?/i.exec(response.header('content-type') ?? '')?.[1]
@@ -53,7 +53,7 @@ async function attempt(api: StorageApi, deletions: Deletion[], signal?: AbortSig
   if (deletions.length === 1) {
     const [d] = deletions as [Deletion]
     try {
-      await api.send({ method: 'DELETE', url: objectUrl(d), query: { generation: d.generation }, buckets: [d.bucket], ...withSignal(signal) })
+      await api.remove({ url: objectUrl(d), query: { generation: d.generation }, buckets: [d.bucket], ...withSignal(signal) })
       return [undefined]
     } catch (e) {
       const error = toBackendError(e)
@@ -61,13 +61,21 @@ async function attempt(api: StorageApi, deletions: Deletion[], signal?: AbortSig
       return [error]
     }
   }
-  return (await sendBatch(api, deletions, signal)).map(r => r.status < 300 ? undefined : storageError(r.status, r.body, r.retryAfter))
+  try {
+    return (await sendBatch(api, deletions, signal)).map(r => r.status < 300 ? undefined : storageError(r.status, r.body, r.retryAfter))
+  } catch (e) {
+    const error = toBackendError(e)
+    if (!error.retriable) throw error
+    return deletions.map(() => error)
+  }
 }
 
 async function deleteObjects(api: StorageApi, all: Deletion[], options: OpOptions & { onDeleted?: (item: PathRef) => void }): Promise<void> {
   let failure: BackendError | undefined
   for (let start = 0; start < all.length && !failure; start += BATCH_SIZE) {
     let pending = all.slice(start, start + BATCH_SIZE)
+    /** Failed in a way that leaves open whether the server has deleted them. */
+    const uncertain = new Set<Deletion>()
     for (let retries = 0; pending.length; retries++) {
       throwIfAborted(options.signal)
       const billed = pending.map(d => api.billedProject([d.bucket]))
@@ -77,12 +85,15 @@ async function deleteObjects(api: StorageApi, all: Deletion[], options: OpOption
       for (const [i, d] of pending.entries()) {
         const error = outcome[i]
         // Contents of a folder may be gone already, which is what was asked for.
-        if (!error || (error.code === 'not-found' && !d.item)) { if (d.item) options.onDeleted?.(d.item); continue }
-        const repeat = retries < RETRIES && pending.length > 1
+        if (!error || (error.code === 'not-found' && (!d.item || uncertain.has(d)))) { if (d.item) options.onDeleted?.(d.item); continue }
+        // The number of repetitions after a broken connection is up to the user.
+        const broken = ['connection-lost', 'connection-timeout', 'connection-refused'].includes(error.code)
+        const repeat = retries < (broken ? api.retries : RETRIES) && pending.length > 1
+        if (error.retriable) uncertain.add(d)
         if (repeat && needsUserProject(error) && api.project && !billed[i]) {
           api.chargesCaller(d.bucket)
           again.push(d)
-        } else if (repeat && (error.code === 'retriable' || error.status === 401)) {
+        } else if (repeat && (error.retriable || error.status === 401)) {
           again.push(d)
           delay = Math.max(delay, error.retryAfter ?? (error.status === 401 ? 0 : backoff(retries)))
         } else failure ??= new BackendError(error.code, error.message, { path: `/${d.bucket}/${d.key}`, cause: error, ...(error.status !== undefined && { status: error.status }) })
@@ -109,7 +120,7 @@ export function deleteFeature(api: StorageApi): DeleteFeature {
         // The order is kept, so that a folder is empty already when the caller passes its contents first.
         await flush()
         const folder = locate({ ...item, type: 'directory' })
-        for await (const keys of folderKeys(api, folder, options.signal)) await deleteObjects(api, keys.map(key => ({ bucket: folder.bucket, key })), withSignal(options.signal))
+        for await (const objects of folderObjects(api, folder, options.signal)) await deleteObjects(api, objects.map(o => ({ bucket: folder.bucket, key: o.name })), withSignal(options.signal))
         if (!folder.key) await deleteBucket(api, folder.bucket, options.signal)
         options.onDeleted?.(item)
       }
@@ -120,7 +131,7 @@ export function deleteFeature(api: StorageApi): DeleteFeature {
 
 async function deleteBucket(api: StorageApi, bucket: string, signal?: AbortSignal): Promise<void> {
   try {
-    await api.send({ method: 'DELETE', url: bucketUrl(bucket), buckets: [bucket], ...withSignal(signal) })
+    await api.remove({ url: bucketUrl(bucket), buckets: [bucket], ...withSignal(signal) })
   } catch (e) {
     const error = toBackendError(e)
     if (error.code !== 'conflict') throw error

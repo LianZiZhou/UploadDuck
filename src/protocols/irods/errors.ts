@@ -3,6 +3,8 @@ import { BackendError } from '../../core/errors.ts'
 
 /** Codes are `-mmmmnnn`, where `nnn` is the errno of the failed system call on the server. */
 export const NO_ROWS_FOUND = -808000
+/** No replica can be opened, for example because all of them are locked. */
+export const HIERARCHY_ERROR = -1803000
 
 type Entry = readonly [code: number, name: string, message?: string]
 const TABLE: Partial<Record<BackendErrorCode, readonly Entry[]>> = {
@@ -51,7 +53,7 @@ const TABLE: Partial<Record<BackendErrorCode, readonly Entry[]>> = {
   ],
   'quota-exceeded': [
     [-110000, 'SYS_RESC_QUOTA_EXCEEDED', 'The quota of the storage resource is exceeded.'],
-    [-186000, 'LOGICAL_QUOTA_EXCEEDED', 'The quota of the folder is exceeded.'], [-400000, 'USER_INSUFFICIENT_FREE_INODES'],
+    [-400000, 'USER_INSUFFICIENT_FREE_INODES'],
   ],
   'checksum-mismatch': [
     [-314000, 'USER_CHKSUM_MISMATCH', 'The checksum of the stored file does not match.'],
@@ -76,7 +78,7 @@ const TABLE: Partial<Record<BackendErrorCode, readonly Entry[]>> = {
     [-380000, 'USER_HASH_TYPE_MISMATCH', 'The server does not accept checksums of this type.'],
   ],
   'unknown': [
-    [-1803000, 'HIERARCHY_ERROR', 'No storage resource can serve this file at the moment.'],
+    [HIERARCHY_ERROR, 'HIERARCHY_ERROR', 'No storage resource can serve this file at the moment.'],
   ],
   'ssl-failure': [
     [-1824000, 'CLIENT_NEGOTIATION_ERROR'], [-1825000, 'SERVER_NEGOTIATION_ERROR'], [-2102000, 'SSL_INIT_ERROR'], [-2103000, 'SSL_HANDSHAKE_ERROR'], [-2105000, 'SSL_CERT_ERROR'],

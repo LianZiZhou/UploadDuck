@@ -5,9 +5,9 @@ export interface Searchable { name: string; text: string; mimeType: string; tras
 export interface Query { test(file: Searchable): boolean; parents: string[]; fullText: boolean }
 
 const OPERATORS: Record<string, string[]> = { name: ['contains', '=', '!='], fullText: ['contains'], mimeType: ['contains', '=', '!='], trashed: ['=', '!='], sharedWithMe: ['=', '!='] }
-/** `contains` finds the beginnings of words in names. */
+/** `contains` finds the beginnings of words in names. An underscore does not separate words. */
 const startsWord = (text: string, needle: string): boolean => {
-  for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) if (i === 0 || !/[\p{L}\p{N}]/u.test(text[i - 1]!) || !/^[\p{L}\p{N}]/u.test(needle)) return true
+  for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + 1)) if (i === 0 || !/[\p{L}\p{N}_]/u.test(text[i - 1]!) || !/^[\p{L}\p{N}_]/u.test(needle)) return true
   return false
 }
 const words = (text: string): string[] => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean)

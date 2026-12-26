@@ -119,6 +119,8 @@ export interface ProtocolDescriptor {
   context?: string
   region?: string
   regions?: string[]
+  /** Source text of the field label when the user types `region` freely, e.g. `Zone`. */
+  regionLabel?: string
   /** Signature version or auth kind override, e.g. `AWS2`. */
   authorization?: string
   hostnameConfigurable: boolean

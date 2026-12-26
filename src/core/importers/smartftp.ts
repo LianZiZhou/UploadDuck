@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
+import { basename } from 'node:path'
 import { textOf, type XmlNode } from '../net/xml.ts'
 import { below, filesBelow, firstExisting, parseXmlFile, readEach, readText, type ImporterDefinition } from './definition.ts'
-import { createSite, protocolByName, protocolByPort, toPort, type ImportedSite, type ImportProtocol } from './site.ts'
+import { createSite, NO_SERVER, protocolByName, protocolByPort, toPort, type ImportedSite, type ImportProtocol } from './site.ts'
 import { hexBytes, plausible } from './text.ts'
 
 /** Not taken from the platform because Electron's crypto library may lack it. */
@@ -52,9 +53,9 @@ export const smartftp: ImporterDefinition = {
   id: 'smartftp',
   name: 'SmartFTP',
   locate: env => firstExisting(below(env.appData, 'SmartFTP', 'Client 2.0', 'Favorites'), below(env.appData, 'SmartFTP', 'Client', 'Favorites')),
-  async read(path) {
-    const files = (await filesBelow(path, /\.xml$/i)).filter(file => file.folders[0] !== 'Predefined Favorites')
-    return await readEach(files, async file => {
+  async read(path, _env, skip) {
+    const files = (await filesBelow(path, /\.xml$/i, skip)).filter(file => file.folders[0] !== 'Predefined Favorites')
+    return await readEach(files, skip, async file => {
       const sites: ImportedSite[] = []
       const visit = (node: XmlNode): void => {
         const site = read(node, file.folders)
@@ -62,6 +63,7 @@ export const smartftp: ImporterDefinition = {
         else node.children.forEach(visit)
       }
       visit(parseXmlFile(await readText(file.path)))
+      if (sites.length === 0) skip([...file.folders, basename(file.path)].join('/'), NO_SERVER)
       return sites
     })
   },

@@ -1,5 +1,6 @@
 import { BackendError } from '../../../core/errors.ts'
-import { isWrongMfaCode } from './sts.ts'
+import { awsCodeOf } from './client.ts'
+import { isMfaRejected } from './sts.ts'
 import type { Mfa } from './sts.ts'
 import type { AuthEnv } from './types.ts'
 import { remember } from './settings.ts'
@@ -31,12 +32,14 @@ export async function withMfa<T>(env: AuthEnv, known: { serial?: string; suggest
     device = serial ?? answer.username?.trim()
     const code = answer.password?.replace(/\s+/g, '') ?? ''
     if (!device || !code) { message = 'Enter the MFA device identifier and its current code.'; continue }
+    if (!/^\d{6}$/.test(code)) { message = 'The code of an MFA device has six digits.'; continue }
     try {
       const result = await attempt({ serial: device, code })
       if (!serial) remember(env, { mfa_serial: device })
       return result
     } catch (e) {
-      if (!isWrongMfaCode(e)) throw e
+      // An identifier entered here may be malformed.
+      if (!isMfaRejected(e) && (serial || awsCodeOf(e) !== 'ValidationError')) throw e
       message = (e as BackendError).message
     }
   }

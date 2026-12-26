@@ -50,6 +50,7 @@ export class SftpReadStream extends Readable {
     this.#end = options.offset + (options.length ?? Infinity)
     this.#blockLength = client.readLength
     options.signal?.addEventListener('abort', this.#onAbort, { once: true })
+    if (options.signal?.aborted) this.#onAbort()
   }
 
   override _read(): void {
@@ -75,7 +76,7 @@ export class SftpReadStream extends Readable {
         this.#wanted = false
         if (data?.length) this.#wanted = this.push(data) || this.#wanted
         if (end) { this.push(null); return }
-        this.#limit = Math.min(this.#limit * 2, this.#o.pending, Math.ceil(MAX_BYTES / this.#blockLength))
+        this.#limit = Math.max(1, Math.min(this.#limit * 2, this.#o.pending, Math.ceil(MAX_BYTES / this.#blockLength)))
       }
     } catch (e) {
       this.destroy(toBackendError(e))
@@ -110,11 +111,16 @@ export class SftpReadStream extends Readable {
   }
 }
 
-/** Writes a stream to an open file and resolves with the number of bytes when the server has confirmed all of them. */
+/**
+ * Writes a stream to an open file and resolves with the number of bytes when the server has confirmed all of them. After a
+ * failure the file is cut before the first byte that is not confirmed: it may be continued later, and must not contain gaps.
+ */
 export async function writeAll(client: SftpClient, handle: Buffer, source: Readable, options: PipelineOptions): Promise<number> {
   const { path, signal } = options
   const limit = Math.max(1, Math.min(options.pending, Math.ceil(MAX_BYTES / client.writeLength)))
   let position = options.offset
+  /** Offsets of requests that are not confirmed, in file order. Those that failed stay. */
+  const unconfirmed = new Set<number>()
   let pending = 0
   let failure: unknown
   let wake: (() => void) | undefined
@@ -129,11 +135,18 @@ export async function writeAll(client: SftpClient, handle: Buffer, source: Reada
   try {
     for await (const chunk of chunked(source, client.writeLength)) {
       await until(limit - 1)
+      const offset = position
       pending++
-      client.write(handle, position, chunk, { path, ...(signal && { signal }) }).catch(e => { failure ??= e }).finally(() => { pending--; wake?.() })
+      unconfirmed.add(offset)
+      client.write(handle, offset, chunk, { path, ...(signal && { signal }) }).then(() => { unconfirmed.delete(offset) }, e => { failure ??= e }).finally(() => { pending--; wake?.() })
       position += chunk.length
     }
     await until(0)
+  } catch (e) {
+    // The server processes this after the writes that are still on the way.
+    const [end = position] = unconfirmed
+    client.fsetstat(handle, { size: end }).catch(() => {})
+    throw e
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }

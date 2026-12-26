@@ -43,6 +43,8 @@ export interface Unit {
   real?: string
   /** Folders in which links were followed to get here; protects against loops. */
   trail?: string[]
+  /** The server can only check the complete contents of the file (`SessionFeatures.ranges`): no segments, no resuming. */
+  whole?: boolean
   /** Set once it is known what to do with an existing target. */
   decision?: 'replace' | 'append'
 }

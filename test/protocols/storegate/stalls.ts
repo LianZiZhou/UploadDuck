@@ -16,12 +16,14 @@ export function stalledSource(data: Buffer): { source: Readable; waiting: Promis
   return { source, waiting }
 }
 
-/** Server that announces 1 MB of content, sends 1000 bytes of it and stops. */
+/** Size of the file that `StalledServer` pretends to have. */
+export const STALLED_SIZE = 1_000_000
+/** Server that announces the content, sends 1000 bytes of it and stops. */
 export class StalledServer {
   readonly #server = http.createServer((request, response) => {
     request.resume()
-    const range = /^bytes=(\d+)-/.exec(request.headers.range ?? '')
-    response.writeHead(range ? 206 : 200, { 'content-length': 1_000_000, ...(range && { 'content-range': `bytes ${range[1]}-${Number(range[1]) + 999_999}/2000000` }) }).write(Buffer.alloc(1000))
+    const start = Number(/^bytes=(\d+)-/.exec(request.headers.range ?? '')?.[1] ?? 0)
+    response.writeHead(start ? 206 : 200, { 'content-length': STALLED_SIZE - start, ...(start && { 'content-range': `bytes ${start}-${STALLED_SIZE - 1}/${STALLED_SIZE}` }) }).write(Buffer.alloc(1000))
   })
   readonly sockets = new Set<Socket>()
   constructor() { this.#server.on('connection', s => { this.sockets.add(s); s.on('close', () => this.sockets.delete(s)).on('error', () => undefined) }) }

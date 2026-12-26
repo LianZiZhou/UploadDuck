@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { PromptAnswers, PromptRequest } from '../../../shared/api.ts'
 import { t } from '../../../shared/i18n.ts'
-import { Button, CheckBox, ProgressBar } from '../../kit/index.ts'
+import { Button, CheckBox, ProgressBar, visibleText } from '../../kit/index.ts'
 import { errorText, showError } from './errors.ts'
 import { cancelButton, PromptFrame } from './PromptFrame.tsx'
 
@@ -10,10 +10,15 @@ type Props<K extends keyof PromptAnswers> = { request: Extract<PromptRequest, { 
 export function ConfirmPrompt({ request, onClose }: Props<'confirm'>) {
   const [suppress, setSuppress] = useState(false)
   const close = (ok: boolean) => onClose({ ok, ...(request.suppressKey && { suppress }) })
+  const { other, cautious = false } = request
   return (
     <PromptFrame caption="UploadDuck" icon="warning" heading={t(request.title)} message={t(request.message)} onClose={() => close(false)}
       aside={request.suppressKey && <CheckBox label={t('&Do not show again')} checked={suppress} onChange={setSuppress} />}
-      buttons={[{ label: t(request.ok), default: true, onClick: () => close(true) }, { label: t(request.cancel), onClick: () => close(false) }]} />
+      buttons={[
+        { label: t(request.ok), default: !cautious, onClick: () => close(true) },
+        ...(other ? [{ label: t(other), onClick: () => onClose({ ok: false, other: true }) }] : []),
+        { label: t(request.cancel), default: cautious, onClick: () => close(false) },
+      ]} />
   )
 }
 
@@ -51,7 +56,7 @@ export function TransferErrorPrompt({ request, onClose }: Props<'transfer-error'
         { label: t('&Continue'), default: true, onClick: () => onClose('continue') },
         cancelButton(() => onClose('cancel')),
       ]}>
-      <dl className="ud-properties"><dt>{t('File:')}</dt><dd>{request.file}</dd></dl>
+      <dl className="ud-properties"><dt>{t('File:')}</dt><dd>{visibleText(request.file)}</dd></dl>
       <div className="ud-text">{t('Continue skips this file and transfers the remaining files.')}</div>
     </PromptFrame>
   )

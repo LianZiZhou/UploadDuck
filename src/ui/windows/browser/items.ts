@@ -1,12 +1,13 @@
 import type { PathRef, ProtocolDescriptor, RemoteItem } from '../../../core/contracts/index.ts'
 import { dirname, isFolder } from '../../../core/util/paths.ts'
+import { visibleText } from '../../kit/text.ts'
 import { itemIcon } from '../shared/format.ts'
 
 /** Double-click opens it: a folder, a volume, or a link to a folder. */
 export function isNavigable(item: PathRef & { linkTargetType?: 'file' | 'directory' }): boolean {
   return isFolder(item) || (item.type === 'symlink' && item.linkTargetType === 'directory')
 }
-export function displayName(item: RemoteItem): string { return item.attributes.displayName ?? item.name }
+export function displayName(item: RemoteItem): string { return visibleText(item.attributes.displayName ?? item.name) }
 
 /** Reference for listing: a link to a folder is addressed as a folder. */
 export function directoryRef(item: PathRef): PathRef {

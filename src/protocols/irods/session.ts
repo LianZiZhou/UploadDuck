@@ -2,23 +2,24 @@ import type { Readable } from 'node:stream'
 import type { Credentials, PathRef, RemoteItem, SessionFeatures, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
-import { isDescendant, isFolder, refOf, volumeOf } from '../../core/util/paths.ts'
+import { isDescendant, refOf, volumeOf } from '../../core/util/paths.ts'
 import { DETAILED_LEVELS, INHERIT, LEVELS, readAcl, writeAcl } from './access.ts'
-import { Catalog, GOOD } from './catalog.ts'
+import { Catalog, GOOD, isCollection } from './catalog.ts'
 import { formatChecksum, parseChecksum } from './checksum.ts'
 import type { Config, Scheme } from './config.ts'
 import { parseAccount, readConfig } from './config.ts'
 import type { IrodsConnection } from './connection.ts'
-import { hasStatus } from './errors.ts'
+import { hasStatus, HIERARCHY_ERROR } from './errors.ts'
+import type { Interrupted } from './interrupted.ts'
+import { interruptedUploads } from './interrupted.ts'
 import type { Admission } from './login.ts'
 import { discoverZone, enter } from './login.ts'
 import { readMetadata, writeMetadata } from './metadata.ts'
-import { checksumObject, copyObject, createCollection, remove, rename, touch } from './objects.ts'
+import { moveItem } from './move.ts'
+import { checksumObject, copyObject, createCollection, remove, touch } from './objects.ts'
 import { readObject, writeObject } from './transfer.ts'
 
 const ANONYMOUS = 'anonymous'
-/** Codes for an existing rename target. */
-const EXISTS = [-809000, -833000, -834000]
 
 interface Options { signal?: AbortSignal | undefined }
 
@@ -30,11 +31,14 @@ export class IrodsSession extends BaseSession {
   #zone = ''
   /** As shown in access rights: `user`, or `user#zone` for users of another zone. */
   #user = ''
+  readonly #interrupted: Map<string, Interrupted> = interruptedUploads(this.host.hostname, this.host.port)
 
   get features(): SessionFeatures {
     if (!this.#features) throw new BackendError('connection-lost', 'Not connected')
     return this.#features
   }
+
+  get encrypted(): boolean { return this.#admission?.connection.secure ?? false }
 
   get #connection(): IrodsConnection {
     if (!this.#admission) throw new BackendError('connection-lost', 'Not connected')
@@ -85,7 +89,7 @@ export class IrodsSession extends BaseSession {
       },
     })
     this.#admission.connection.onLost = () => this.markDisconnected()
-    this.#catalog = new Catalog(this.#admission.connection, this.#zone)
+    this.#catalog = new Catalog(this.#admission.connection, this.#zone, this.#interrupted)
   }
 
   async #home({ signal }: Options): Promise<PathRef> {
@@ -100,12 +104,17 @@ export class IrodsSession extends BaseSession {
     const catalog = this.#catalog!
     const config = this.#config!
     const zone = this.#zone
+    // Moving something out of the trash into the trash is pointless.
     const permanently = (path: string) => config.deletePermanently || isDescendant(path, `/${zone}/trash`)
     const sameZone = (a: PathRef, b: PathRef) => volumeOf(a.path) === volumeOf(b.path)
 
-    const removeAll = async (items: PathRef[], force: (path: string) => boolean, { signal, onDeleted }: Options & { onDeleted?: (item: PathRef) => void }) => {
+    const removeAll = async (items: PathRef[], { signal, onDeleted }: Options & { onDeleted?: (item: PathRef) => void } = {}) => {
       for (const item of items) {
-        await remove(connection, item.path, item.type, force(item.path), { signal })
+        const found = isCollection(item) ? await catalog.find(item, signal) : undefined
+        if (found && catalog.leadsElsewhere(found)) {
+          throw new BackendError('unsupported', 'This folder is a link or a mount point. The server would delete the contents of the original. Remove it with “imcoll -U” instead.', { path: item.path })
+        }
+        await remove(connection, item.path, item.type, permanently(item.path), { signal })
         onDeleted?.(item)
       }
     }
@@ -114,8 +123,8 @@ export class IrodsSession extends BaseSession {
       home: (options = {}) => this.#home(options),
       list: (directory, options = {}) => catalog.list(directory.path, options.signal),
       stat: (item, options = {}) => catalog.stat(item, options.signal),
-      read: (file, options = {}) => readObject(connection, file.path, options, config.bufferSize),
-      write: (file, source, options) => this.#write(file, source, options),
+      read: (file, options = {}) => readObject(connection, file.path, options, config.bufferSize).catch(e => this.#explain(e, file.path, options)),
+      write: (file, source, options) => this.#write(file, source, options).catch(e => this.#explain(e, file.path, options)),
       // Verified by the server when the file is closed; SHA-256 is the default of all supported versions.
       checksumAlgorithm: 'sha256',
       mkdir: async (directory, options = {}) => {
@@ -126,17 +135,9 @@ export class IrodsSession extends BaseSession {
         supported: sameZone,
         recursive: true,
         run: async (source, target, { signal, overwrite = false } = {}) => {
-          const run = () => rename(connection, source.path, target.path, source.type, overwrite, { signal })
-          try {
-            await run()
-          } catch (e) {
-            // Folders, and all targets on older servers, are not replaced by the server.
-            const replaceable = overwrite && EXISTS.some(code => hasStatus(e, code)) && source.path !== target.path && !isDescendant(source.path, target.path)
-            if (!replaceable) throw e
-            const existing = await catalog.stat({ path: target.path, type: source.type }, signal)
-            await remove(connection, existing.path, existing.type, permanently(existing.path), { signal })
-            await run()
-          }
+          await moveItem(connection, catalog, source, target, {
+            overwrite, signal, discard: item => remove(connection, item.path, item.type, permanently(target.path), {}),
+          })
           return catalog.stat({ path: target.path, type: source.type }, signal)
         },
       },
@@ -144,15 +145,16 @@ export class IrodsSession extends BaseSession {
         supported: (source, target) => source.type === 'file' && sameZone(source, target),
         recursive: false,
         run: async (source, target, { signal, overwrite = false } = {}) => {
-          await copyObject(connection, source.path, target.path, overwrite, config.resource, { signal })
+          // An existing file stays on its resource.
+          const resource = overwrite && config.resource && (await catalog.replicas(target.path, signal)).length ? undefined : config.resource
+          await copyObject(connection, source.path, target.path, overwrite, resource, { signal })
           return catalog.stat({ path: target.path, type: 'file' }, signal)
         },
       },
       delete: {
         recursive: true,
-        run: (items, options = {}) => removeAll(items, permanently, options),
-        // Moving something out of the trash into the trash is pointless.
-        trash: (items, options = {}) => removeAll(items, path => isDescendant(path, `/${zone}/trash`), options),
+        run: removeAll,
+        ...(!config.deletePermanently && { trash: removeAll }),
       },
       checksum: async (file, algorithm, options = {}) => {
         const checksum = parseChecksum(await checksumObject(connection, file.path, options))
@@ -161,12 +163,12 @@ export class IrodsSession extends BaseSession {
       acl: {
         get: (item, options = {}) => readAcl(connection, item, zone, options),
         set: (item, acl, options = {}) => writeAcl(connection, item, acl, zone, this.#user, options),
-        roles: item => [...(connection.atLeast(4, 3, 0) ? DETAILED_LEVELS : LEVELS), ...(isFolder(item) ? [INHERIT] : [])],
+        roles: item => [...(connection.atLeast(4, 3, 0) ? DETAILED_LEVELS : LEVELS), ...(isCollection(item) ? [INHERIT] : [])],
         grantees: item => [
           { kind: 'user', label: 'User', placeholder: 'user or user#zone' },
           { kind: 'group', label: 'Group', placeholder: 'Group name' },
           { kind: 'group', label: 'All users', identifier: 'public' },
-          ...(isFolder(item) ? [{ kind: 'other' as const, label: 'Inheritance', identifier: INHERIT }] : []),
+          ...(isCollection(item) ? [{ kind: 'other' as const, label: 'Inheritance', identifier: INHERIT }] : []),
         ],
       },
       metadata: {
@@ -177,6 +179,14 @@ export class IrodsSession extends BaseSession {
     }
   }
 
+  /** Locked replicas do not take part when the server looks for one to open, which it reports as a problem of the resources. */
+  async #explain(e: unknown, path: string, { signal }: Options): Promise<never> {
+    if (hasStatus(e, HIERARCHY_ERROR) && (await this.#catalog!.replicas(path, signal)).some(r => Number(r.DATA_REPL_STATUS) > Number(GOOD))) {
+      throw new BackendError('locked', 'The file is being modified by another connection.', { path, status: HIERARCHY_ERROR, cause: e })
+    }
+    throw e
+  }
+
   /** The interface to set modification dates exists since 4.2.9. */
   get #touchable(): boolean { return this.#connection.atLeast(4, 2, 9) }
 
@@ -184,7 +194,7 @@ export class IrodsSession extends BaseSession {
   async #setModified(item: PathRef, modified: number | undefined, { signal }: Options): Promise<void> {
     if (modified === undefined) return
     const seconds = Math.max(0, Math.floor(modified / 1000))
-    if (isFolder(item)) return touch(this.#connection, item.path, seconds, undefined, { signal })
+    if (isCollection(item)) return touch(this.#connection, item.path, seconds, undefined, { signal })
     const replicas = await this.#catalog!.replicas(item.path, signal)
     if (!replicas.length) throw new BackendError('not-found', undefined, { path: item.path })
     for (const replica of replicas.filter(r => r.DATA_REPL_STATUS === GOOD)) await touch(this.#connection, item.path, seconds, Number(replica.DATA_REPL_NUM), { signal })
@@ -198,7 +208,7 @@ export class IrodsSession extends BaseSession {
     const size = options.size === undefined ? undefined : options.size + (append ?? 0)
     const large = append === undefined && options.size !== undefined && options.size > parallel.threshold && connection.atLeast(4, 2, 9)
     const written = await writeObject(connection, file.path, source, {
-      size, append, exists: options.exists, resource, signal, blockSize: bufferSize,
+      size, append, exists: options.exists, resource, signal, blockSize: bufferSize, interrupted: this.#interrupted,
       checksum: options.checksum && formatChecksum(options.checksum),
       parallel: large ? { connections: parallel.connections, open: () => this.#admission!.another(signal) } : undefined,
     })
@@ -208,8 +218,13 @@ export class IrodsSession extends BaseSession {
     if (options.acl?.entries.length) await writeAcl(connection, ref, options.acl, this.#zone, this.#user, { signal })
     if (options.modified !== undefined && this.#touchable) await this.#setModified(ref, options.modified, { signal })
     const item: RemoteItem = await this.#catalog!.stat(ref, signal)
-    if (item.attributes.size !== written) {
-      throw new BackendError('checksum-mismatch', `The server stored ${item.attributes.size} of ${written} bytes`, { path: file.path })
+    const { size: stored, checksum } = item.attributes
+    if (stored !== written) {
+      throw new BackendError('checksum-mismatch', stored === undefined ? 'The server marked the stored file as incomplete' : `The server stored ${stored} of ${written} bytes`, { path: file.path })
+    }
+    // Versions before 4.2.9 do not compare it when a file with a checksum is replaced.
+    if (options.checksum && checksum?.algorithm === options.checksum.algorithm && checksum.hash !== options.checksum.hash.toLowerCase()) {
+      throw new BackendError('checksum-mismatch', 'The checksum of the stored file does not match.', { path: file.path })
     }
     return { ref: refOf(item), attributes: item.attributes }
   }

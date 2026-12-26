@@ -41,6 +41,9 @@ export function modifiedOf(resource: DavResource, microsoft: boolean): number | 
 const sameTime = (a: number | undefined, b: number): boolean => a !== undefined && Math.abs(a - b) < 1000
 const httpDate = (ms: number): string => new Date(ms).toUTCString()
 
+/** Nextcloud answers uploads that announce a date before 2 January 1970 with an error. */
+export const isStorableTime = (ms: number): boolean => ms > 86_400_000 + 999
+
 type Times = { modified?: number; created?: number }
 type Strategy = (times: Times, server: number | undefined) => PropertyValue[]
 const strategies: Record<'live' | 'both' | 'custom' | 'win32', Strategy> = {
@@ -64,10 +67,16 @@ const refused = (failed: (PropertyName & { status: number })[], path: string): B
  */
 export function timestampFeature(access: PropertyAccess, microsoft: () => boolean): TimestampFeature {
   let chosen: Strategy | 'none' | undefined
-  const apply = async (strategy: Strategy, ref: PathRef, times: Times, signal?: AbortSignal) => {
+  /** Files whose attributes could not be changed at all, which says little about other files. */
+  let denials = 0
+  /** Resolves with the properties the server refused. */
+  const send = async (strategy: Strategy, ref: PathRef, times: Times, signal?: AbortSignal) => {
     const server = strategy === strategies.live || strategy === strategies.win32 ? undefined : propertyDate(await access.lookup(ref, [SERVER_MODIFIED], signal), SERVER_MODIFIED)
-    const failed = await access.patch(ref, strategy(times, server), [], signal)
-    if (failed.length) throw refused(failed, ref.path)
+    return access.patch(ref, strategy(times, server), [], signal)
+  }
+  const apply = async (...request: Parameters<typeof send>) => {
+    const failed = await send(...request)
+    if (failed.length) throw refused(failed, request[1].path)
   }
   return {
     async set(ref, times, { signal } = {}) {
@@ -79,15 +88,18 @@ export function timestampFeature(access: PropertyAccess, microsoft: () => boolea
       }
       if (chosen) return apply(chosen, ref, times, signal)
       const { live, both, custom, win32 } = strategies
+      let denied: BackendError | undefined
       for (const strategy of microsoft() ? [win32, live, both, custom] : [live, both, custom, win32]) {
         try {
-          await apply(strategy, ref, times, signal)
+          if ((await send(strategy, ref, times, signal)).length) continue
         } catch (e) {
-          if (e instanceof BackendError && !e.retriable && ['access-denied', 'conflict', 'unsupported', 'invalid-argument', 'interoperability'].includes(e.code)) continue
-          throw e
+          if (!(e instanceof BackendError) || e.retriable || !['access-denied', 'conflict', 'unsupported', 'invalid-argument', 'interoperability'].includes(e.code)) throw e
+          if (e.code === 'access-denied') denied = e
+          continue
         }
         if (sameTime(modifiedOf(await access.lookup(ref, TIMESTAMP_PROPERTIES, signal), microsoft()), modified)) { chosen = strategy; return }
       }
+      if (denied && ++denials < 3) throw denied
       chosen = 'none'
       throw unsupported(ref)
     },

@@ -16,7 +16,7 @@ export interface Node {
   created: Stamp; modified: Stamp; deleted?: Stamp | null; size?: number; hidden?: boolean; ownerUser?: { displayName?: string }
 }
 export interface Pagination { offset?: number; limit?: number }
-export interface NodeContent { nodes: Node[]; pagination: Pagination; path: { segments: { nodeId: string }[] } }
+export interface NodeContent { nodes: Node[]; pagination: Pagination; path: { segments: { nodeId: string; displayName: string }[] } }
 export interface FolderAdded { node: Node }
 export interface LogEntry { level: string; messageId: string; context?: string | null; info?: string | null }
 export interface Download { downloadId: string; status: 'queued' | 'in-progress' | 'ready' | 'ready-with-issues' | 'failed'; downloadUrl?: string | null; logEntries: LogEntry[] }

@@ -632,6 +632,25 @@
   },
   {
     "protocol": "s3",
+    "vendor": "neon",
+    "description": "Neon Object Storage",
+    "defaultHostname": "",
+    "hostnamePlaceholder": "br-<branch>.storage.c-<n>.<region>.aws.neon.tech",
+    "regions": [
+      "us-east-1",
+      "us-east-2",
+      "eu-central-1",
+      "ap-southeast-1"
+    ],
+    "usernamePlaceholder": "Token ID",
+    "passwordPlaceholder": "Secret Access Key",
+    "properties": {
+      "s3.bucket.virtualhost.disable": "true"
+    },
+    "help": "https://neon.com/docs/storage/get-started"
+  },
+  {
+    "protocol": "s3",
     "vendor": "netapp-storagegrid",
     "description": "NetApp StorageGRID",
     "defaultPort": 10433,
@@ -744,6 +763,14 @@
   },
   {
     "protocol": "s3",
+    "vendor": "pilvio",
+    "description": "Pilvio StorageVault",
+    "defaultHostname": "s3.pilw.io",
+    "region": "us-east-1",
+    "help": "https://pilvio.com/en/s3-objektisalvestus-eestis/"
+  },
+  {
+    "protocol": "s3",
     "vendor": "scaleway",
     "description": "Scaleway Object Storage",
     "defaultHostname": "s3.fr-par.scw.cloud",
@@ -798,6 +825,17 @@
       "uz-2"
     ],
     "help": "https://docs.selectel.ru/s3/manage/domains/"
+  },
+  {
+    "protocol": "s3",
+    "vendor": "storadera",
+    "description": "Storadera",
+    "defaultHostname": "eu-east-1.s3.storadera.com",
+    "region": "eu-east-1",
+    "regions": [
+      "eu-east-1"
+    ],
+    "help": "https://storadera.com/integrations/aws-cli"
   },
   {
     "protocol": "s3",
@@ -984,6 +1022,14 @@
     "regions": [
       "kz1"
     ],
-    "help": "https://github.com/yandex-cloud/docs/blob/master/en/overview/concepts/region.md"
+    "help": "https://yandex.cloud/en/docs/storage/s3/"
+  },
+  {
+    "protocol": "s3",
+    "vendor": "z1",
+    "description": "Z1 Storage",
+    "defaultHostname": "s3.z1storage.com",
+    "region": "us-east-1",
+    "help": "https://z1storage.com/blog/2026/04/aws-cli-with-z1-storage"
   }
 ]

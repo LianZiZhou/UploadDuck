@@ -1,7 +1,8 @@
 import type { Prompts } from '../core/auth/prompts.ts'
-import type { CredentialStore, Logger, OptionReader, PathRef, RemoteItem, VaultInfo, VaultService } from '../core/contracts/index.ts'
+import type { CredentialStore, Logger, OptionReader, PathRef, RemoteItem, Session, VaultInfo, VaultService } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import { basename, isDescendant } from '../core/util/paths.ts'
+import { quoted } from './context.ts'
 import type { Remote } from './tree.ts'
 
 const SERVICE = 'Cryptomator'
@@ -13,8 +14,8 @@ export interface VaultAccessOptions {
   log: Logger
   /** Names the vault in the credential store. */
   account: (path: string) => string
-  /** Transfers are reading the encrypted files of this vault. */
-  held: (path: string) => boolean
+  /** Transfers rely on this vault to stay locked. */
+  held?: (path: string) => boolean
 }
 
 /** Cryptomator vaults of one connection: detection, passphrases and what the user has decided about them. */
@@ -25,37 +26,39 @@ export class VaultAccess {
   /** The user wants to see the encrypted files of these vaults. */
   readonly #declined = new Set<string>()
   readonly #unlocking = new Map<string, Promise<boolean>>()
-  /** Folders that are being moved or copied. */
-  readonly #busy = new Set<{ paths: string[] }>()
 
   constructor(o: VaultAccessOptions) { this.#o = o; this.service = o.service }
 
   /** Whether a listing shows a locked vault that should be opened without being asked to. */
   detected(directory: PathRef, items: RemoteItem[]): boolean {
-    const { options } = this.#o
+    const { options, held } = this.#o
     if (!options.getBoolean('cryptomator.enable', true) || this.service.find(directory.path) || !this.service.detect(directory, items)) return false
     if (!this.#known.has(directory.path)) this.#known.set(directory.path, 'locked')
-    if (this.#isHeld(directory.path)) return false
+    if (held?.(directory.path)) return false
     return options.getBoolean('cryptomator.vault.autodetect', true) && !this.#declined.has(directory.path)
   }
 
-  /** An unlocked vault that is `path` or lies below it: whoever copies the folder file by file gets decrypted files. */
-  openWithin(path: string): boolean {
-    return this.service.list().some(v => v.unlocked && (v.directory.path === path || isDescendant(v.directory.path, path)))
+  /** Unlocked vaults that are one of `paths` or lie below them. */
+  within(paths: string[]): string[] {
+    return this.service.list().filter(v => v.unlocked && paths.some(p => v.directory.path === p || isDescendant(v.directory.path, p))).map(v => v.directory.path)
+  }
+  /** The unlocked vault around `path`, which is not the vault itself. */
+  around(path: string): string | undefined {
+    const vault = this.service.find(path)?.directory.path
+    return vault === path ? undefined : vault
+  }
+  /** Unlocked vaults that hold one of `paths` or start there. */
+  containing(paths: string[]): string[] {
+    return [...new Set(paths.flatMap(p => { const vault = this.service.find(p); return vault ? [vault.directory.path] : [] }))]
+  }
+  /** Whether `path` is in a vault that was locked. Nothing readable may be stored there. */
+  isLocked(path: string): boolean {
+    return this.service.list().some(v => !v.unlocked && isDescendant(path, v.directory.path))
   }
 
-  /** Keeps vaults in these folders locked until the returned function is called. */
-  hold(paths: string[]): () => void {
-    const entry = { paths }
-    this.#busy.add(entry)
-    return () => { this.#busy.delete(entry) }
-  }
-  /** Unlocked now, the rest of a running copy would be stored decrypted. */
-  #isHeld(vault: string): boolean {
-    return this.#o.held(vault) || [...this.#busy].some(b => b.paths.some(p => vault === p || isDescendant(vault, p)))
-  }
+  /** Unlocked now, the files of a running transfer would change under its hands. */
   #requireFree(vault: string): void {
-    if (this.#isHeld(vault)) throw new BackendError('locked', 'The vault is being moved or copied. Unlock it when that has finished', { path: vault })
+    if (this.#o.held?.(vault)) throw new BackendError('locked', 'The encrypted files of the vault are being transferred. Unlock it when that has finished', { path: vault })
   }
 
   /** Unlocks with the saved passphrase or asks for it. False when the user does not want to. */
@@ -101,7 +104,7 @@ export class VaultAccess {
     }
   }
 
-  async #save(path: string, passphrase: string): Promise<void> {
+  async #save(path: string, passphrase: string | undefined): Promise<void> {
     const { secrets, account, log } = this.#o
     await secrets.setSecret(SERVICE, account(path), passphrase).catch((e: unknown) => log.warn('Cannot save the vault passphrase', { reason: toBackendError(e).message }))
   }
@@ -125,13 +128,23 @@ export class VaultAccess {
     this.#declined.add(directory.path)
   }
 
-  /** A deleted or moved folder takes its vaults along. */
-  forget(path: string): void {
-    for (const vault of [...this.#known.keys()]) {
-      if (vault !== path && !isDescendant(vault, path)) continue
-      if (this.#known.get(vault) === 'unlocked') this.service.lock({ path: vault, type: 'directory' })
-      this.#known.delete(vault)
-      this.#declined.delete(vault)
+  /** A deleted or moved folder takes its vaults along. Returns those that were known. */
+  forget(path: string): string[] {
+    this.service.forget(path)
+    const gone = [...this.#known.keys()].filter(vault => vault === path || isDescendant(vault, path))
+    for (const vault of gone) { this.#known.delete(vault); this.#declined.delete(vault) }
+    return gone
+  }
+  /** The vaults in a folder that was moved are locked at their new place, where a saved passphrase still opens them. */
+  async moved(from: string, to: string): Promise<void> {
+    const { secrets, account } = this.#o
+    for (const vault of this.forget(from)) {
+      const now = to + vault.slice(from.length)
+      this.#known.set(now, 'locked')
+      const saved = await secrets.getSecret(SERVICE, account(vault)).catch(() => undefined)
+      if (saved === undefined) continue
+      await this.#save(now, saved)
+      await this.#save(vault, undefined)
     }
   }
 
@@ -143,9 +156,42 @@ export class VaultAccess {
       return vault ? { ...item, attributes: { ...item.attributes, custom: { ...item.attributes.custom, vault } } } : item
     })
   }
+}
 
-  /** Unlocked vaults that hold one of `paths`. */
-  containing(paths: string[]): string[] {
-    return [...new Set(paths.flatMap(p => { const vault = this.service.find(p); return vault ? [vault.directory.path] : [] }))]
+/** Turns the `use` of a pool or task into one whose sessions show all vaults as they are stored, even unlocked ones. */
+export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T>): <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T> {
+  return (fn, options) => use(session => fn(service.unwrap(session)), options)
+}
+
+export interface Crossing { source: PathRef; target: PathRef }
+export interface CrossingOptions<T> {
+  prompts: Prompts
+  signal?: AbortSignal
+  /** Stays encrypted without a question. */
+  settled?: (item: T) => boolean | Promise<boolean>
+}
+/**
+ * Decides about items that are moved or copied to a place outside of an unlocked vault. Returns those that have to be handled
+ * with sessions that show vaults `asStored`: whole vaults, folders that hold one, and everything that has to do with none. The
+ * others are decrypted, but never without the consent of the user. Asks at most once, and rejects with `canceled` when declined.
+ */
+export async function crossVaults<T extends Crossing>(items: T[], from: VaultAccess, to: VaultAccess | undefined, { prompts, signal, settled }: CrossingOptions<T>): Promise<Set<T>> {
+  const outside = items.filter(i => !to?.service.find(i.target.path))
+  for (const { target: { path } } of outside) if (to?.isLocked(path)) throw new BackendError('vault-failure', 'The vault is locked. Unlock it before you add files', { path })
+  const names = (list: T[]) => quoted(list.map(i => ({ name: basename(i.source.path) })))
+  const ask = async (message: string, more: { ok: string; other?: string; cautious?: boolean }) => {
+    const answer = await prompts.ask({ kind: 'confirm', title: 'Unlocked Vault', message, cancel: 'Cancel', ...more }, signal)
+    if (!answer.ok && !answer.other) throw new BackendError('canceled')
+    return answer
   }
+  const leaving = outside.filter(i => from.around(i.source.path) !== undefined)
+  const stored = new Set(outside.filter(i => !leaving.includes(i)))
+  if (leaving.length) {
+    await ask(`Files that leave a vault are stored decrypted at the new location: ${names(leaving)}. Do you want to continue?`, { ok: 'Store Decrypted', cautious: true })
+    return stored
+  }
+  const open: T[] = []
+  for (const item of stored) if (from.within([item.source.path]).length && !await settled?.(item)) open.push(item)
+  if (open.length && (await ask(`An unlocked vault is about to be copied: ${names(open)}. Its files can stay encrypted, or be stored decrypted at the new location.`, { ok: 'Keep Encrypted', other: 'Store Decrypted' })).other) for (const item of open) stored.delete(item)
+  return stored
 }

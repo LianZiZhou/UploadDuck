@@ -1,4 +1,12 @@
-import type { CdnFeature, CdnMethod, PathRef, UrlEntry } from '../../core/contracts/index.ts'
+import type { CdnDistribution, CdnFeature, CdnMethod, PathRef, UrlEntry } from '../../core/contracts/index.ts'
+
+/** What links and invalidations need to know in addition; it does not leave this folder. */
+export interface Distribution extends CdnDistribution {
+  /** Folder of the bucket that the distribution shows as its root, percent-encoded. */
+  originPath?: string
+  /** The certificate does not cover the CNAMEs. */
+  insecureNames?: boolean
+}
 
 export interface CdnProvider extends CdnFeature {
   /** Links of a file through distributions that were read before. Synchronous, never touches the network. */

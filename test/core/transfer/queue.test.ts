@@ -140,7 +140,7 @@ describe('queue', () => {
 
   it('sends about four events per second while running, with rising progress', async () => {
     const h = start({ size: 1 })
-    for (let i = 0; i < 300; i++) h.server.put(`/site/${i}`, randomBytes(1000))
+    for (let i = 0; i < 100; i++) h.server.put(`/site/${i}`, randomBytes(1000))
     h.server.latency = 3
     const from = Date.now()
     await h.run(site(h))

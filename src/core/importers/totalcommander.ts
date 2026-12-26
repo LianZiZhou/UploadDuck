@@ -1,7 +1,7 @@
 import { win32 } from 'node:path'
 import type { ImportEnvironment } from './environment.ts'
 import { below, firstExisting, readText, type ImporterDefinition } from './definition.ts'
-import { createSite, parseServer, protocolByName, protocolByPort, type ImportedSite } from './site.ts'
+import { createSite, parseServer, protocolByName, protocolByPort, type ImportedSite, type Skip } from './site.ts'
 import { decodeText, hexBytes, parseIni, plausible, type IniSection } from './text.ts'
 
 /** Linear congruential generator of Delphi's `Random`. */
@@ -35,9 +35,8 @@ export function revealBytes(value: string): Uint8Array | undefined {
   return out
 }
 
-function read(section: IniSection): ImportedSite | undefined {
+function read(section: IniSection, skip: Skip): ImportedSite | undefined {
   const server = parseServer(section.get('host') ?? '')
-  if (!server) return undefined
   // Connections in sub folders of the dialog carry the folder in their name.
   const labels = section.name.split('\\')
   const nickname = labels.pop()
@@ -45,13 +44,13 @@ function read(section: IniSection): ImportedSite | undefined {
   // `!` stands for a password that is protected with the master password.
   const secret = revealBytes(section.get('password') ?? '')
   return createSite({
-    protocol: protocolByName(server.scheme) ?? protocolByPort(server.port),
+    protocol: protocolByName(server?.scheme) ?? protocolByPort(server?.port),
     hostname: section.get('host'), nickname, labels,
     username: section.get('username'), password: secret && plausible(decodeText(secret)),
     anonymous: section.get('anonymous') === '1',
     defaultPath: section.get('directory'), downloadFolder: section.get('localdir'),
     ftpConnectMode: mode === '1' ? 'passive' : mode === '0' ? 'active' : undefined,
-  })
+  }, skip)
 }
 
 /** The location can be changed in the registry and may contain environment variables. */
@@ -76,7 +75,11 @@ export const totalCommander: ImporterDefinition = {
   id: 'totalcommander',
   name: 'Total Commander',
   locate: async env => await firstExisting(await configured(env), below(env.appData, 'GHISLER', 'wcx_ftp.ini'), below(env.windows, 'wcx_ftp.ini')),
-  async read(path) {
-    return parseIni(await readText(path)).filter(section => !OTHER_SECTIONS.test(section.name)).map(read).filter(site => site !== undefined)
+  async read(path, _env, skip) {
+    const sections = parseIni(await readText(path))
+    // Sections that are not in this list are settings.
+    const connections = new Set(sections.find(section => /^connections$/i.test(section.name))?.values.values())
+    return sections.filter(section => !OTHER_SECTIONS.test(section.name))
+      .map(section => read(section, (name, reason) => { if (connections.has(section.name)) skip(name, reason) })).filter(site => site !== undefined)
   },
 }

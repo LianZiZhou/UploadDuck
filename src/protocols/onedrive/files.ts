@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { CopyFeature, DeleteFeature, MoveFeature, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
-import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
+import { BackendError, isCanceled } from '../../core/errors.ts'
+import { mapLimit, runOnce, throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, isDescendant, joinPath, makeItem } from '../../core/util/paths.ts'
 import type { Env } from './content.ts'
 import { isNotFound } from './errors.ts'
@@ -82,11 +82,21 @@ async function ownEntry({ tree }: Env, ref: PathRef, signal?: AbortSignal): Prom
   return resolved
 }
 
+/** Renames or moves an item within its drive. `parent` is the id of the new folder. */
+function rename({ graph }: Env, item: DriveRef, name: string, parent?: string, options: { signal?: AbortSignal; pauseSignal?: AbortSignal } = {}): Promise<DriveItem> {
+  return runOnce(() => graph.json<DriveItem>({ method: 'PATCH', url: itemUrl(item), json: { name, ...(parent !== undefined && { parentReference: { id: parent } }) }, ...options }), async () => {
+    const json = await graph.json<DriveItem>({ url: itemUrl(item), query: { $select: SELECT }, ...options })
+    return json.name === name && (parent === undefined || json.parentReference?.id === parent) ? json : undefined
+    // Repetitions are up to the caller: the item is addressed by its id, so that they do no harm.
+  }, { retries: 0, ...withSignal(options.signal) })
+}
+
 /**
  * Runs `attempt`. When something is in its way that may be replaced, that steps aside for a second attempt and is moved
  * to the recycle bin only after this one has succeeded. The recycle bin of work accounts cannot be restored from here.
  */
-async function overwriting<T>({ graph, tree }: Env, source: string, entry: DriveRef, target: string, overwrite: boolean, attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function overwriting<T>(env: Env, source: string, entry: DriveRef, target: string, overwrite: boolean, attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const { graph, tree } = env
   try {
     return await attempt()
   } catch (e) {
@@ -98,16 +108,18 @@ async function overwriting<T>({ graph, tree }: Env, source: string, entry: Drive
     const name = sameItem(own, content) && json.name ? json.name : mapName(basename(target))
     // Names have at most 255 characters.
     const aside = `${name.slice(0, 240).toWellFormed()}.${randomBytes(4).toString('hex')}`
-    // Without the signal: a cancelled request may take effect nevertheless, and nobody would give the item its name back.
-    const rename = (to: string) => graph.send({ method: 'PATCH', url: itemUrl(own), json: { name: to } })
     let result: T
+    let moved = false
     try {
-      await rename(aside)
+      // A cancelled request may take effect nevertheless, and nobody would give the item its name back.
+      await rename(env, own, aside, undefined, signal && { pauseSignal: signal })
+      moved = true
       tree.forget(target)
       throwIfAborted(signal)
       result = await attempt()
     } catch (failure) {
-      await rename(name).catch(() => {
+      if (!moved && isCanceled(failure)) throw failure
+      await rename(env, own, name).catch(() => {
         throw new BackendError('conflict', `The operation failed, and ${target} could not be put back. Its previous contents are in “${aside}”`, { path: target, cause: failure })
       })
       throw failure
@@ -134,9 +146,8 @@ export function move(env: Env): MoveFeature {
       const moved = await tree.inFolder(target.path, async folder => {
         // A shortcut on the way leads to another drive.
         if (folder.drive !== entry.own.drive) return undefined
-        const parent = dirname(source.path) === dirname(target.path) ? {} : { parentReference: { id: await tree.realId(folder, signal) } }
-        const json = await overwriting(env, source.path, entry.own, target.path, overwrite,
-          () => graph.json<DriveItem>({ method: 'PATCH', url: itemUrl(entry.own), json: { name, ...parent }, ...withSignal(signal) }), signal)
+        const parent = dirname(source.path) === dirname(target.path) ? undefined : await tree.realId(folder, signal)
+        const json = await overwriting(env, source.path, entry.own, target.path, overwrite, () => rename(env, entry.own, name, parent, withSignal(signal)), signal)
         const resolved = encodeId(entry).includes('>') ? entry : resolvedOf(json, folder.drive)
         return toItem(json, joinPath(dirname(target.path), json.name ?? name), resolved)
       }, signal)
@@ -206,10 +217,24 @@ async function remove(env: Env, items: PathRef[], permanent: boolean, { signal, 
     const request = (entry: (typeof entries)[number], purge: boolean) => purge && !encodeId(entry).includes('>')
       ? { method: 'POST', url: `${itemUrl(entry.own)}/permanentDelete` }
       : { method: 'DELETE', url: itemUrl(entry.own) }
-    const run = async (indexes: number[], purge: boolean): Promise<(BackendError | undefined)[]> => {
+    const send = async (indexes: number[], purge: boolean): Promise<(BackendError | undefined)[]> => {
       const requests = indexes.map(i => request(entries[i]!, purge))
       if (requests.length > 1) return (await graph.batch(requests, signal)).map(r => r.error)
       return Promise.all(requests.map(r => graph.send({ ...r, ...withSignal(signal) }).then(() => undefined, e => { if (e instanceof BackendError && e.code !== 'canceled') return e; throw e })))
+    }
+    const run = async (indexes: number[], purge: boolean, retries = env.options.getNumber('connection.retry', 1)): Promise<(BackendError | undefined)[]> => {
+      const errors = await send(indexes, purge).catch((e: unknown) => {
+        if (!(e instanceof BackendError) || !e.retriable) throw e
+        return indexes.map(() => e)
+      })
+      // Long pauses are left to the caller.
+      const open = indexes.filter((_, n) => errors[n]?.retriable && errors[n].retryAfter === undefined)
+      if (!open.length || retries <= 0) return errors
+      await graph.sleep(1000, signal)
+      const second = await run(open, purge, retries - 1)
+      // Whatever cannot be found any more was deleted by the first request, whose reply was lost.
+      open.forEach((i, n) => { errors[indexes.indexOf(i)] = isNotFound(second[n]) ? undefined : second[n] })
+      return errors
     }
     const all = chunk.map((_, i) => i)
     const errors = await run(all, permanent)

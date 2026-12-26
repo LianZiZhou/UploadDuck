@@ -2,13 +2,15 @@ import type { ListOptions, PathRef, RemoteItem } from '../../core/contracts/inde
 import { BackendError } from '../../core/errors.ts'
 import { childrenOf, textOf } from '../../core/net/xml.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
+import { mapLimit } from '../../core/util/async.ts'
 import { globToRegExp } from '../../core/util/glob.ts'
 import { basename, isRoot, keyOf, makeItem } from '../../core/util/paths.ts'
 import { hasCode } from './errors.ts'
-import { bucketOf, itemFrom } from './objects.ts'
+import { head } from './files.ts'
+import { attributesFrom, bucketOf, itemFrom, objectOf } from './objects.ts'
 import type { S3Session } from './session.ts'
 
-export interface ListQuery { bucket: string; prefix: string; delimiter?: string; limit?: number; signal?: AbortSignal }
+export interface ListQuery { bucket: string; prefix: string; delimiter?: string; /** Entries per page. */ pageSize?: number; signal?: AbortSignal }
 export interface ListPage { root: XmlNode; objects: { key: string; node: XmlNode }[]; prefixes: string[] }
 
 /** Keys are URL-encoded on request, with `+` for spaces. */
@@ -23,7 +25,7 @@ const isTruncated = (root: XmlNode) => textOf(root, 'IsTruncated')?.trim().toLow
 
 /** Pages of ListObjectsV2, or of ListObjects for servers that do not know version 2. */
 export async function* listPages(s: S3Session, q: ListQuery): AsyncGenerator<ListPage> {
-  const size = q.limit ?? s.options.getNumber('s3.listing.chunksize', 1000)
+  const size = q.pageSize ?? s.options.getNumber('s3.listing.chunksize', 1000)
   let version = s.listVersion
   let token: string | undefined
   let marker: string | undefined
@@ -50,8 +52,10 @@ export async function* listPages(s: S3Session, q: ListQuery): AsyncGenerator<Lis
     const fresh = prefixes.filter(p => !seen.has(p))
     for (const p of fresh) seen.add(p)
     yield { root, objects, prefixes: fresh }
-    if (!isTruncated(root) || q.limit !== undefined) return
+    if (!isTruncated(root)) return
+    const previous = token
     token = textOf(root, 'NextContinuationToken') || undefined
+    if (token && token === previous) throw new BackendError('interoperability', 'Server returned a listing without end')
     if (token) continue
     // A server without version 2 ignored `list-type` and expects a marker.
     version = 1
@@ -64,17 +68,20 @@ export async function* listPages(s: S3Session, q: ListQuery): AsyncGenerator<Lis
 
 /** Whether any key starts with `prefix`. */
 export async function prefixExists(s: S3Session, bucket: string, prefix: string, signal?: AbortSignal): Promise<boolean> {
-  for await (const page of listPages(s, { bucket, prefix, limit: 1, ...(signal && { signal }) })) return page.objects.length > 0 || page.prefixes.length > 0
+  // A page can be empty although more follow, for example where many files were deleted.
+  for await (const page of listPages(s, { bucket, prefix, pageSize: 1, ...(signal && { signal }) })) if (page.objects.length || page.prefixes.length) return true
   return false
 }
 
 /** Folder prefix of a ref: empty for a bucket. */
 export function prefixOf(directory: PathRef): string { const key = keyOf(directory.path); return key ? key + '/' : '' }
 
-/** Direct children only; empty names and names with further slashes cannot be shown as path. */
+/** Names that a path cannot have. It would lead to another item, or to the bucket itself. */
+const isName = (name: string) => name !== '' && name !== '.' && name !== '..'
+/** Direct children that can be shown as path. */
 function isChild(key: string, prefix: string): boolean {
   const name = key.slice(prefix.length).replace(/\/$/, '')
-  return key.startsWith(prefix) && name !== '' && !name.includes('/')
+  return key.startsWith(prefix) && isName(name) && !name.includes('/')
 }
 const folderItem = (bucket: string, prefix: string) => makeItem(`/${bucket}/${prefix.slice(0, -1)}`, 'directory')
 
@@ -94,17 +101,31 @@ export async function* list(s: S3Session, directory: PathRef, options: ListOptio
   const bucket = bucketOf(directory)
   const prefix = prefixOf(directory)
   let found = prefix === ''
-  const md5 = s.etagsAreMd5(bucket, options.signal)
+  let hidden = 0
   for await (const page of listPages(s, { bucket, prefix, delimiter: '/', ...(options.signal && { signal: options.signal }) })) {
     found ||= page.objects.length > 0 || page.prefixes.length > 0
-    const checksums = await md5
-    const items = [
-      ...page.prefixes.filter(p => isChild(p, prefix)).map(p => folderItem(bucket, p)),
-      ...page.objects.filter(o => isChild(o.key, prefix)).map(o => itemFrom(o.node, bucket, o.key, checksums)),
-    ]
-    if (items.length) yield items
+    const prefixes = page.prefixes.filter(p => isChild(p, prefix)), objects = page.objects.filter(o => isChild(o.key, prefix))
+    hidden += page.prefixes.length - prefixes.length + page.objects.filter(o => o.key !== prefix).length - objects.length
+    const items = [...prefixes.map(p => folderItem(bucket, p)), ...objects.map(o => itemFrom(o.node, bucket, o.key))]
+    if (items.length) yield await described(s, items, options.signal)
   }
+  if (hidden) s.context.log.warn('Files with an empty name, “.” or “..” in their key cannot be shown', { path: directory.path, count: hidden })
   if (!found) throw new BackendError('not-found', undefined, { path: directory.path })
+}
+
+/** Completes files with the dates and everything else that only their metadata tells. Costs one request per file, so it is an option. */
+async function described(s: S3Session, items: RemoteItem[], signal?: AbortSignal): Promise<RemoteItem[]> {
+  if (!s.options.getBoolean('s3.listing.metadata.enable', false)) return items
+  return mapLimit(items, 16, async item => {
+    if (item.type !== 'file' || item.attributes.deleteMarker) return item
+    try {
+      const { custom, ...attributes } = attributesFrom(s, await head(s, objectOf(item), { version: item, checksums: true, ...(signal && { signal }) }))
+      return { ...item, attributes: { ...item.attributes, ...attributes, ...((custom || item.attributes.custom) && { custom: { ...item.attributes.custom, ...custom } }) } }
+    } catch (e) {
+      if (signal?.aborted) throw e
+      return item
+    }
+  })
 }
 
 async function listVolumes(s: S3Session, signal?: AbortSignal): Promise<RemoteItem[]> {
@@ -114,27 +135,25 @@ async function listVolumes(s: S3Session, signal?: AbortSignal): Promise<RemoteIt
 }
 
 /** Items for all versions and delete markers of a page. */
-async function* versionPages(s: S3Session, q: ListQuery): AsyncGenerator<{ items: { key: string; item: RemoteItem; latest: boolean }[]; prefixes: string[] }> {
+export async function* versionPages(s: S3Session, q: ListQuery): AsyncGenerator<{ items: { key: string; versionId: string; item: RemoteItem; latest: boolean }[]; prefixes: string[] }> {
   let markers: Record<string, string | undefined> = {}
-  const md5 = s.etagsAreMd5(q.bucket, q.signal)
   for (;;) {
     const root = await s.xml({
       bucket: q.bucket, ...(q.signal && { signal: q.signal }),
-      query: { versions: '', ...(s.listEncoding && { 'encoding-type': 'url' }), delimiter: q.delimiter, 'max-keys': s.options.getNumber('s3.listing.chunksize', 1000), prefix: q.prefix || undefined, ...markers },
+      query: { versions: '', ...(s.listEncoding && { 'encoding-type': 'url' }), delimiter: q.delimiter, 'max-keys': q.pageSize ?? s.options.getNumber('s3.listing.chunksize', 1000), prefix: q.prefix || undefined, ...markers },
     })
     const decode = decoder(root)
-    const checksums = await md5
     const items = root.children.filter(c => c.name === 'Version' || c.name === 'DeleteMarker').map(node => {
       const key = decode(textOf(node, 'Key'))
       const latest = textOf(node, 'IsLatest') === 'true'
       const deleteMarker = node.name === 'DeleteMarker'
-      const versionId = textOf(node, 'VersionId')
-      const item = itemFrom(node, q.bucket, key, checksums)
+      const versionId = textOf(node, 'VersionId') || 'null'
+      const item = itemFrom(node, q.bucket, key)
       // Only refs of old versions carry the version id: deleting a ref with one is permanent.
       const old = !latest || deleteMarker
-      return { key, latest, item: {
-        ...item, ...(old && { versionId: versionId || 'null' }),
-        attributes: { ...item.attributes, ...(old && { previousVersion: true }), ...(deleteMarker && { deleteMarker }), ...(!old && versionId && versionId !== 'null' && { custom: { 's3.version': versionId } }) },
+      return { key, versionId, latest, item: {
+        ...item, ...(old && { versionId }),
+        attributes: { ...item.attributes, ...(old && { previousVersion: true }), ...(deleteMarker && { deleteMarker }), ...(!old && versionId !== 'null' && { custom: { 's3.version': versionId } }) },
       } }
     })
     yield { items, prefixes: prefixesOf(root, decode) }
@@ -165,7 +184,7 @@ async function* listVersioned(s: S3Session, directory: PathRef, signal?: AbortSi
       ...prefixes.map(p => { const f = folderItem(bucket, p); return existing!.has(p) ? f : { ...f, attributes: { previousVersion: true } } }),
       ...page.items.filter(i => isChild(i.key, prefix)).map(i => i.item),
     ]
-    if (items.length) yield items
+    if (items.length) yield await described(s, items, signal)
   }
   const uploads = await pendingItems(s, query)
   if (!found && !uploads.length) throw new BackendError('not-found', undefined, { path: directory.path })
@@ -185,9 +204,10 @@ export async function pendingUploads(s: S3Session, q: ListQuery): Promise<Pendin
       const storageClass = textOf(node, 'StorageClass'), algorithm = textOf(node, 'ChecksumAlgorithm'), type = textOf(node, 'ChecksumType')
       uploads.push({ key: decode(textOf(node, 'Key')), id: textOf(node, 'UploadId') ?? '', ...(Number.isFinite(initiated) && { initiated }), ...(storageClass && { storageClass }), ...(algorithm && { algorithm }), ...(type && { type }) })
     }
-    const next = decode(textOf(root, 'NextKeyMarker'))
-    if (!isTruncated(root) || !next) return uploads
-    markers = { 'key-marker': next, 'upload-id-marker': textOf(root, 'NextUploadIdMarker') || undefined }
+    const next = { 'key-marker': decode(textOf(root, 'NextKeyMarker')), 'upload-id-marker': textOf(root, 'NextUploadIdMarker') || undefined }
+    if (!isTruncated(root) || !next['key-marker']) return uploads
+    if (next['key-marker'] === markers['key-marker'] && next['upload-id-marker'] === markers['upload-id-marker']) throw new BackendError('interoperability', 'Server returned a list of uploads without end')
+    markers = next
   }
 }
 
@@ -231,19 +251,18 @@ export async function* search(s: S3Session, directory: PathRef, text: string, op
   const bucket = bucketOf(directory)
   const prefix = prefixOf(directory)
   const folders = new Set<string>()
-  const md5 = s.etagsAreMd5(bucket, signal)
   for await (const page of listPages(s, { bucket, prefix, ...(signal && { signal }) })) {
     const items: RemoteItem[] = []
-    const checksums = await md5
     for (const { key, node } of page.objects) {
+      if (!key.replace(/\/$/, '').split('/').every(isName)) continue
       // Folders exist only as part of keys.
       for (let i = key.indexOf('/', prefix.length); i >= 0; i = key.indexOf('/', i + 1)) {
         const folder = key.slice(0, i + 1)
-        if (folder.endsWith('//') || folders.has(folder)) continue
+        if (folders.has(folder)) continue
         folders.add(folder)
         if (pattern.test(basename('/' + folder.slice(0, -1)))) items.push(folderItem(bucket, folder))
       }
-      if (!key.endsWith('/') && !key.includes('//') && pattern.test(basename('/' + key))) items.push(itemFrom(node, bucket, key, checksums))
+      if (!key.endsWith('/') && pattern.test(basename('/' + key))) items.push(itemFrom(node, bucket, key))
     }
     if (items.length) yield items
   }

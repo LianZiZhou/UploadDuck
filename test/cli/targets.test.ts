@@ -43,12 +43,23 @@ describe('parseTarget', () => {
     ['onedrive://Some/Folder/', { protocol: 'onedrive' }, '~/Some/Folder', true],
     ['dropbox:Some/File', { protocol: 'dropbox' }, '~/Some/File', false],
     ['azure:/container/', { protocol: 'azure' }, '/container', true],
+    ['azure://kahy9boj3eix.blob.core.windows.net/container/', { protocol: 'azure', hostname: 'kahy9boj3eix.blob.core.windows.net' }, '/container', true],
+    ['rackspace://container/', { protocol: 'swift' }, '~/container', true],
+    ['swift://auth.example.net/container/key', { protocol: 'swift', hostname: 'auth.example.net' }, '/container/key', false],
+    ['spectra://ds3.example.net/bucket/key', { protocol: 'spectra', hostname: 'ds3.example.net' }, '/bucket/key', false],
+    ['gs:/bucket/x', { protocol: 'googlestorage' }, '/bucket/x', false],
+    ['b2:bucket/x', { protocol: 'b2' }, '~/bucket/x', false],
+    ['googledrive:/My Drive/', { protocol: 'googledrive' }, '/My Drive', true],
+    ['box:x', { protocol: 'box' }, '~/x', false],
+    ['sharepoint:/Sites/', { protocol: 'sharepoint' }, '/Sites', true],
+    ['dracoon://team.dracoon.example/room/', { protocol: 'dracoon', hostname: 'team.dracoon.example' }, '/room', true],
+    ['dav://h/x', { protocol: 'dav' }, '/x', false], ['davs://h/x', { protocol: 'davs' }, '/x', false], ['smb://h/share/x', { protocol: 'smb' }, '/share/x', false],
+    ['nextcloud://h/x', { hostname: 'h' }, '/x', false], ['owncloud://h/x', { hostname: 'h' }, '/x', false],
     ['file:/D:/x/', { protocol: 'file' }, '/D:/x', true],
-    ['rackspace:/container/', { protocol: 'swift', vendor: 'rackspaceuk' }, '/container', true],
+    ['rackspace:/container/', { protocol: 'swift' }, '/container', true],
   ])('%s', (url, host, path, isFolder) => {
     const parsed = target(url)
-    if (url.startsWith('rackspace')) expect(parsed.host.protocol).toBe('swift')
-    else expect(parsed.host).toMatchObject(host)
+    expect(parsed.host).toMatchObject(host)
     expect(parsed.path).toBe(path)
     expect(parsed.folder).toBe(isFolder)
   })
@@ -115,6 +126,7 @@ describe('local paths', () => {
     expect(local('~/Downloads/')).toEqual({ path: homedir() + '/Downloads/', folder: true })
     expect(local('~')).toEqual({ path: homedir(), folder: false })
     expect(local('a~/b')).toEqual({ path: 'a~/b', folder: false })
+    expect([local('.'), local('../..'), local('a.')].map(l => l.folder)).toEqual([true, true, false])
   })
   it.each(['sftp://host/x', 's3:/bucket/x'])('refuses the URL %s', url => { expect(() => local(url)).toThrow(UsageError) })
   it.runIf(process.platform === 'win32')('understands paths of Windows', () => {
@@ -131,5 +143,5 @@ describe('local paths', () => {
     expect(await expandLocal([local(join(folder, 'p/t*') + '/')])).toEqual([{ path: join(folder, 'p/two'), folder: false, isFolder: true }])
     await expect(expand('p/*.pdf')).rejects.toMatchObject({ code: 'local-not-found' })
   })
-  it('names the current folder', () => { expect(localName('.')).toBe(process.cwd().split(/[\\/]/).pop()) })
+  it('names files and folders', () => { expect(['a/b/', 'c.txt'].map(localName)).toEqual(['b', 'c.txt']) })
 })

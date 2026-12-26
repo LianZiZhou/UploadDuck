@@ -3,6 +3,7 @@ import { t } from '../../../shared/i18n.ts'
 import { ConnectionDialog } from '../bookmark/ConnectionDialog.tsx'
 import { showError } from '../shared/errors.ts'
 import { askText } from '../shared/TextDialog.tsx'
+import { ChooseHostDialog } from './dialogs/ChooseHostDialog.tsx'
 import { CommandDialog } from './dialogs/CommandDialog.tsx'
 import { ImportDialog } from './dialogs/ImportDialog.tsx'
 import { NewFolderDialog } from './dialogs/NewFolderDialog.tsx'
@@ -33,6 +34,7 @@ export function createPageUi(saveSecrets: () => boolean): Ui {
     restoreDays: (items, days) => showDialog(close => <RestoreDialog items={items} proposed={days} onClose={close} />),
     share: request => showDialog<void>(close => <ShareDialog {...request} onClose={() => close()} />),
     command: request => showDialog<void>(close => <CommandDialog {...request} onClose={() => close()} />),
+    chooseHost: question => showDialog(close => <ChooseHostDialog {...question} onClose={close} />),
     connection: host => showDialog(close => <ConnectionDialog {...(host && { host })} onClose={() => close(undefined)} onConnect={(h, credentials) => close({ host: h, ...(credentials && { credentials }) })} />),
     importBookmarks: importers => showDialog(close => <ImportDialog importers={importers} onClose={close} />),
     toolbar: (items, labels) => showDialog(close => <ToolbarDialog items={items} labels={labels} onClose={close} />),

@@ -31,7 +31,7 @@ export async function overview(run: Run, roots: Unit[], names: string[]): Promis
   const items: TransferPromptItem[] = []
   let conflicts = false
   // Skipped links are counted when the folder is listed for the transfer.
-  const quiet: Run = { ...run, progress: new Progress() }
+  const quiet: Run = { ...run, progress: new Progress(), report: () => undefined }
   const add = async (unit: Unit, name?: string): Promise<boolean> => {
     const existing = await lookUp(run, unit)
     items.push({ ...itemOf(unit, existing), ...(name !== undefined && { name }) })

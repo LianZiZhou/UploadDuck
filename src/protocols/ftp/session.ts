@@ -3,13 +3,13 @@ import { BackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { canChecksum, checksum } from './checksum.ts'
 import { FtpConnection, raceAbort } from './connection.ts'
-import { canChmod, canSetTimestamp, chmod, mkdir, move, read, remove, setTimestamp, stat, symlink, write } from './files.ts'
+import { canChmod, canSetTimestamp, chmod, mkdir, move, read, remove, setTimestamp, sitePath, stat, symlink, write } from './files.ts'
 import { listDirectory, readLines } from './list.ts'
 import { isAnonymous, negotiate, openConnection, signIn } from './login.ts'
 import { fileUrls } from './urls.ts'
 
-/** Commands that would break the login or need a file on our side. */
-const RESERVED = /^(AUTH|CCC|PBSZ|PROT|USER|PASS|ACCT|REIN|RETR|STOR|STOU|APPE)$/
+/** Commands that would break the login, change the format of later transfers or need a file on our side. */
+const RESERVED = /^(AUTH|CCC|PBSZ|PROT|USER|PASS|ACCT|REIN|MODE|STRU|RETR|STOR|STOU|APPE)$/
 
 /**
  * FTP (RFC 959 and extensions) and FTPS (RFC 4217). Operations are serialised; a download occupies the session until
@@ -17,6 +17,9 @@ const RESERVED = /^(AUTH|CCC|PBSZ|PROT|USER|PASS|ACCT|REIN|RETR|STOR|STOU|APPE)$
  */
 export class FtpSession extends BaseSession {
   #connection: FtpConnection | undefined
+
+  /** A plain connection may have been secured on request, and a secure login does not imply protected files. */
+  get encrypted(): boolean { return this.#connection !== undefined && this.#connection.encrypted && this.#connection.protectData }
 
   protected async open(signal?: AbortSignal): Promise<void> {
     const c: FtpConnection = new FtpConnection(this.host, this.descriptor, this.context, () => { if (this.#connection === c) this.markDisconnected() })
@@ -48,6 +51,7 @@ export class FtpSession extends BaseSession {
           await openConnection(c, signal)
           await signIn(c, credentials)
         }
+        Object.assign(credentials, c.certificate)
       })
     await negotiate(c)
   }
@@ -80,7 +84,7 @@ export class FtpSession extends BaseSession {
     const { capabilities } = c
     const changeAccount = (command: 'CHOWN' | 'CHGRP') => async (item: PathRef, name: string, o?: OpOptions) => {
       if (/\s/.test(name)) throw new BackendError('invalid-argument', 'Names must not contain blanks')
-      await c.run(o?.signal, () => c.expect(`SITE ${command} ${name}`, c.path(item), { path: item.path }))
+      await c.run(o?.signal, () => c.expect(`SITE ${command} ${name}`, sitePath(c, item), { path: item.path }))
     }
     return {
       ...reading,

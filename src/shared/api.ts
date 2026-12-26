@@ -26,6 +26,8 @@ export interface BrowserState {
   descriptor: ProtocolDescriptor
   home: PathRef
   workdir: PathRef
+  /** Unlocked vault that contains `workdir`. */
+  vault?: string
   capabilities: Capabilities
   /** Transport is encrypted. */
   secure: boolean
@@ -55,7 +57,13 @@ export type InfoTab = 'general' | 'permissions' | 'acl' | 'metadata' | 'versions
 /** Questions from the engine; answered with `prompt.respond`. `browserId` selects the window that shows it. */
 export type PromptRequest = { id: string; browserId?: BrowserId } & (
   | { kind: 'login'; host: Host; descriptor: ProtocolDescriptor; prompt: LoginPrompt }
-  | { kind: 'confirm'; title: string; message: string; ok: string; cancel: string; suppressKey?: string }
+  | {
+    kind: 'confirm'; title: string; message: string; ok: string; cancel: string; suppressKey?: string
+    /** Label of a third answer. */
+    other?: string
+    /** `cancel` is the default button, because agreeing cannot be undone. */
+    cautious?: boolean
+  }
   | { kind: 'text'; title: string; message: string; value?: string; secret?: boolean; save?: boolean; optional?: boolean; confirmSecret?: boolean }
   | { kind: 'host-key'; hostname: string; port: number; type: string; fingerprint: string; changed: boolean }
   | { kind: 'certificate'; hostname: string; reason: string; chain: CertificateInfo[] }
@@ -66,7 +74,7 @@ export type PromptRequest = { id: string; browserId?: BrowserId } & (
 )
 export type PromptAnswers = {
   login: Credentials | null
-  confirm: { ok: boolean; suppress?: boolean }
+  confirm: { ok: boolean; /** The third answer was chosen; `ok` is false then. */ other?: boolean; suppress?: boolean }
   text: { value: string; save?: boolean } | null
   'host-key': { accept: boolean; always: boolean }
   certificate: { accept: boolean; always: boolean }
@@ -89,6 +97,11 @@ export interface EngineMethods {
   'host.parse'(input: string): P<Host>
   'host.create'(protocol: string, vendor?: string): P<Host>
   'host.url'(host: Host, path?: string): P<string>
+  /**
+   * Values for fields of the bookmark that are still empty, from `~/.ssh/config` (SFTP) or `~/.aws/credentials` (S3).
+   * Both files are only read, and nothing secret is returned.
+   */
+  'host.suggest'(host: Host): P<{ username?: string; port?: number; identityFile?: string }>
   'host.reachable'(host: Host): P<{ reachable: boolean; reason?: string }>
   // ---- bookmarks
   'bookmarks.list'(source: BookmarkSource): P<Host[]>
@@ -103,6 +116,8 @@ export interface EngineMethods {
   'bookmarks.setPassword'(uuid: string, password: string | undefined): P<void>
   /** Whether a password is stored for the bookmark. */
   'bookmarks.hasPassword'(uuid: string): P<boolean>
+  /** Icon of the web site (`webUrl`) as data URL; undefined without one or while `bookmark.favicon.download` is off. */
+  'bookmarks.favicon'(uuid: string): P<string | undefined>
   // ---- browser
   /** `credentials` are used for the first login attempt; `credentials.save` decides about the credential store. */
   'browser.connect'(browser: BrowserId, host: Host, credentials?: Credentials): P<BrowserState>

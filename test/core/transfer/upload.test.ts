@@ -58,6 +58,17 @@ describe('uploads', () => {
     }
   })
 
+  it('changes the access control list for chosen permissions, but never for those of the local file', async () => {
+    const chosen = { 'queue.upload.permissions.default': 'true' }
+    for (const [preferences, expected] of [[chosen, ['public-read']], [{ ...chosen, 'queue.upload.permissions.file.default': '600' }, ['private']], [{ ...chosen, 'memory.default.acl': 'bucket-owner-read' }, []], [{}, []]] as [Record<string, string>, string[]][]) {
+      const lists: unknown[] = []
+      const h = start({ preferences, features: ({ permissions: _, ...f }) => ({ ...f, acl: { get: async () => ({ entries: [] }), set: async (_p, a) => { lists.push(a.canned) }, roles: () => [], grantees: () => [] } }) })
+      put(h.local('a.txt'), 'x')
+      expect((await h.run(single(h, 'a.txt'))).state).toBe('complete')
+      expect(lists).toEqual(expected)
+    }
+  })
+
   it('sets date and permissions afterwards only when the upload did not', async () => {
     for (const applies of [true, false]) {
       const operations: string[] = []
@@ -114,6 +125,15 @@ describe('uploads', () => {
       expect(other).toMatch(/^a \(.+\)\.txt$/)
       expect([files['a.txt'], files[other]]).toEqual(action === 'rename' ? ['old', 'new'] : ['new', 'old'])
     }
+  })
+
+  it('renames an existing file once, even when the answer is lost', async () => {
+    let lost = false
+    const h = start({ features: f => ({ ...f, move: { ...f.move!, run: async (a, b, o) => { const r = await f.move!.run(a, b, o); if (!lost) { lost = true; throw new BackendError('connection-lost') } return r } } }) })
+    h.server.put('/a.txt', 'old')
+    put(h.local('a.txt'), 'new')
+    expect((await h.run(single(h, 'a.txt', { exists: 'rename-existing' }))).state).toBe('complete')
+    expect(Object.values(remoteTree(h.server)).sort()).toEqual(['new', 'old'])
   })
 
   it('never touches the target when the source cannot be read', async () => {
@@ -301,6 +321,22 @@ describe('uploads in parts', () => {
       expect(parts).toBe(matching ? 10 : 11)
       expect(md5(stored(h, '/big.bin'))).toBe(md5(data))
     }
+  })
+
+  it('never combines a new file with parts of the old one that the server kept', async () => {
+    // Azure cannot drop the blocks of an unfinished upload, and does not tell checksums of them.
+    const h = inParts({ features: f => ({ ...f, multipart: f.multipart && { ...f.multipart, abort: () => Promise.reject(new BackendError('unsupported')) } }) })
+    h.server.put('/big.bin', 'short')
+    h.server.before = async op => { if (op === 'multipart-part') await new Promise(r => setTimeout(r, 20)) }
+    const { id } = await h.queue.add({ host: h.host(), ...single(h, 'big.bin', { exists: 'resume' }) })
+    await until(() => [...h.server.uploads.values()].some(u => u.parts.size >= 3))
+    await h.queue.stop(id)
+    h.server.before = undefined
+    const next = randomBytes(data.length)
+    put(h.local('big.bin'), next, Date.UTC(2025, 1, 1))
+    await h.queue.restart(id, 'resume')
+    expect((await h.queue.wait(id)).state).toBe('complete')
+    expect(md5(stored(h, '/big.bin'))).toBe(md5(next))
   })
 
   it('obeys part size, order and support as decided by the server', async () => {

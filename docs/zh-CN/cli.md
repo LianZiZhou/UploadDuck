@@ -59,6 +59,7 @@ uduck --download sftp://user@example.net/~/backup/report.pdf ~/Downloads/
 | `-y`, `--assumeyes` | 对所有问题回答“是”，但绝不接受已改变的主机密钥 |
 | `-q`, `--quiet` | 不显示进度信息 |
 | `-v`, `--verbose` | 输出协议通信记录 |
+| `--debug` | 输出程序正在执行的操作。环境变量 `logging` 可设为 `debug`、`info`、`warn` 或 `error`，以选择其他级别 |
 | `-V`, `--version` | 输出版本 |
 | `-h`, `--help` | 输出帮助 |
 
@@ -66,7 +67,7 @@ uduck --download sftp://user@example.net/~/backup/report.pdf ~/Downloads/
 
 | 操作 | |
 | --- | --- |
-| `overwrite` | 替换已有文件 |
+| `overwrite` | 替换已有文件。本机上的旧文件不会移到回收站 |
 | `resume` | 续传较小的已有文件，跳过大小相同的文件 |
 | `rename` | 在传输的文件名中加入日期 |
 | `rename-existing` | 在已有文件的名称中加入日期 |

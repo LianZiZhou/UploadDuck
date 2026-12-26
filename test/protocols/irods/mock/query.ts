@@ -13,7 +13,7 @@ const COLUMNS: Record<number, (row: Joined, names: (level: number) => string) =>
   409: r => r.replica!.resource, 410: r => `/var/lib/irods/Vault/${r.object!.id}`, 411: r => r.object!.owner.name, 412: r => r.object!.owner.zone, 413: r => r.replica!.status, 414: () => '',
   415: r => r.replica!.checksum, 416: () => time(0), 417: () => 0, 418: () => '', 419: r => time(r.replica!.created), 420: r => time(r.replica!.modified), 421: () => 33188, 422: r => r.replica!.resource, 423: () => 10014, 424: () => time(1),
   500: r => r.collection!.id, 501: r => r.collection!.path, 502: r => parentOf(r.collection!.path), 503: r => r.collection!.owner.name, 504: r => r.collection!.owner.zone, 505: () => 0,
-  506: r => r.collection!.inherit ? 1 : '', 507: () => '', 508: r => time(r.collection!.created), 509: r => time(r.collection!.modified), 510: () => '',
+  506: r => r.collection!.inherit ? 1 : '', 507: () => '', 508: r => time(r.collection!.created), 509: r => time(r.collection!.modified), 510: r => r.collection!.type ?? '', 511: r => r.collection!.target ?? '', 512: () => '',
   600: r => r.avu!.attribute, 601: r => r.avu!.value, 602: r => r.avu!.units, 603: r => r.avu!.id, 604: () => time(1), 605: () => time(1),
   610: r => r.avu!.attribute, 611: r => r.avu!.value, 612: r => r.avu!.units, 613: r => r.avu!.id, 614: () => time(1), 615: () => time(1),
   700: r => r.grant!.level, 701: (r, n) => n(r.grant!.level), 702: () => 'access_type', 703: r => r.grant!.user, 704: r => r.object!.id,

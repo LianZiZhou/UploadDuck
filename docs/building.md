@@ -41,7 +41,9 @@ python -m venv .venv-test
 .venv-test\Scripts\python.exe -m pip install -r test\requirements.txt    # Windows
 ```
 
-The tests for Azure use Microsoft's emulator: `npm install --prefix .tools/azurite azurite`. Tests whose server is missing skip themselves and say so.
+The tests for Azure use Microsoft's emulator: `npm install --prefix .tools/azurite azurite`. Tests whose server is missing skip themselves and say so. On the build machines this is an error: `scripts/check-skipped.mjs` lists the groups that may be skipped there, with the reason.
+
+If you add an option, declare it in `src/shared/defaults.ts` and describe it in `src/ui/windows/preferences/catalogue.ts`. `node scripts/check-options.mjs` finds options that are not declared, not described or read nowhere.
 
 Run a part with `npx vitest run test/protocols/ftp`. The tests of the user interface open Electron windows; on Linux without a display put `xvfb-run` in front.
 

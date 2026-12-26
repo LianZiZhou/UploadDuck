@@ -1,7 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { rm } from 'node:fs/promises'
 import type { Prompts } from '../core/auth/prompts.ts'
 import type {
   Credentials, Host, OptionReader, PathRef, ProtocolDescriptor, SessionFactory, SessionPool, TranscriptListener,
 } from '../core/contracts/index.ts'
+import type { OpenEdit } from '../core/editor/index.ts'
 import { createVaultService } from '../core/cryptomator/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import { hostToUrl } from '../core/host/index.ts'
@@ -26,6 +29,9 @@ export interface ConnectionOptions {
   /** Whether transfers on this connection need the vault to stay locked. */
   vaultHeld: (connection: Connection, vault: string) => boolean
 }
+
+/** Of the login or operation that is running. Its questions are withdrawn when it is cancelled. */
+const operation = new AsyncLocalStorage<AbortSignal>()
 
 /** Failures of a login that will not go away by trying again. */
 const NEEDS_USER = new Set(['login-failure', 'login-canceled', 'host-key-rejected', 'certificate-rejected'])
@@ -54,6 +60,11 @@ export class Connection {
   #pool: SessionPool | undefined
   #refused: BackendError | undefined
   #cdn: Promise<CdnProvider> | undefined
+  /** Files open in an editor. They keep the login and the vaults, but no open connection. */
+  readonly edits = new Set<OpenEdit>()
+  #uploads = 0
+  /** Downloaded previews by file and state, with their folder and the vaults they are from. */
+  readonly previews = new Map<string, { folder: string; path: string; vaults: string[] }>()
 
   constructor(context: EngineContext, o: ConnectionOptions) {
     this.#context = context
@@ -63,16 +74,17 @@ export class Connection {
     this.secure = o.descriptor.secure
     this.options = context.preferences.forHost(o.host, o.descriptor)
     this.vaults = new VaultAccess({
-      service: createVaultService({ preferences: this.options, log: context.log }), secrets: context.credentials, options: this.options, log: context.log,
+      service: createVaultService({ preferences: { ...this.options, set: context.preferences.set }, log: context.log }), secrets: context.credentials, options: this.options, log: context.log,
       account: path => hostToUrl(this.#host, o.descriptor, path), held: path => o.vaultHeld(this, path),
     })
-    this.prompts = context.prompts.for(o.browser, this.#open.signal)
+    const prompts = context.prompts.for(o.browser, this.#open.signal)
+    this.prompts = { ask: (question, signal) => prompts.ask(question, signal ?? operation.getStore()) }
     this.#sessions = context.sessions.scoped({ prompts: this.prompts, transcript: o.transcript, ...(o.credentials && { initial: { host: o.host, credentials: o.credentials } }) })
     this.#factory = async (host, overrides) => {
       const session = await this.#sessions(host, overrides)
       const connect = session.connect.bind(session)
       session.connect = async signal => {
-        try { await connect(signal); this.#refused = undefined; this.secure = session.encrypted ?? o.descriptor.secure } catch (e) {
+        try { await (signal ? operation.run(signal, () => connect(signal)) : connect()); this.#refused = undefined; this.secure = session.encrypted ?? o.descriptor.secure } catch (e) {
           const err = toBackendError(e)
           if (NEEDS_USER.has(err.code)) this.#refused = err
           throw err
@@ -85,12 +97,16 @@ export class Connection {
   get host(): Host { return this.#host }
 
   /** The connections used for browsing: one, or one that runs everything in parallel. */
-  get pool(): SessionPool { return this.#pool ??= this.createPool(1) }
+  get pool(): SessionPool {
+    if (this.#open.signal.aborted) throw new BackendError('canceled')
+    return this.#pool ??= this.createPool(1)
+  }
 
   /** Further connections with the same login. */
   createPool(size: number, transcript?: TranscriptListener): SessionPool {
     const { preferences, log } = this.#context
-    return createSessionPool({ host: this.#host, descriptor: this.descriptor, factory: this.#factory, size, preferences, log, ...(transcript && { context: { transcript } }) })
+    const pool = createSessionPool({ host: this.#host, descriptor: this.descriptor, factory: this.#factory, size, preferences, log, ...(transcript && { context: { transcript } }) })
+    return { ...pool, use: (fn, o) => pool.use(session => o?.signal ? operation.run(o.signal, () => fn(session)) : fn(session), o) }
   }
 
   /** Opens new connections with changed settings. */
@@ -107,7 +123,7 @@ export class Connection {
     return {
       signal: task.signal, parallel: this.concurrent ? Math.max(1, this.options.getNumber('queue.connections.limit', 5)) : 1, temp: this.#context.paths.temp,
       status: text => task.status(text),
-      use: (fn, o) => this.pool.use(session => { task.running(); return fn(session) }, { ...o, signal: task.signal }),
+      use: async (fn, o) => this.pool.use(session => { task.running(); return fn(session) }, { ...o, signal: task.signal }),
     }
   }
 
@@ -124,18 +140,40 @@ export class Connection {
 
   retain(holder: unknown): void { this.#holders.add(holder) }
   /** Closes everything when nobody needs the connection anymore. */
-  async release(holder: unknown): Promise<void> {
-    if (this.#holders.delete(holder) && !this.#holders.size) await this.close()
+  async release(holder: unknown): Promise<void> { this.#holders.delete(holder); await this.#settle() }
+  /** For uploads from an editor. */
+  async upload<T>(run: (pool: SessionPool) => Promise<T>): Promise<T> {
+    this.#uploads++
+    try { return await run(this.pool) } finally { this.#uploads--; await this.#settle() }
   }
-  get inUse(): boolean { return this.#holders.size > 0 }
+  async #settle(): Promise<void> {
+    if (this.#open.signal.aborted || this.#holders.size || this.#uploads) return
+    if (!this.edits.size) return this.close()
+    // The next upload logs in again, with the same credentials.
+    const pool = this.#pool
+    this.#pool = undefined
+    await pool?.close()
+  }
+  get inUse(): boolean { return this.#holders.size + this.edits.size > 0 }
+
+  /** Decrypted files must not outlive the time their vault is open. */
+  async removePreviews(closed: string[]): Promise<void> {
+    for (const [key, { folder, vaults }] of [...this.previews]) {
+      if (!vaults.some(v => closed.includes(v))) continue
+      this.previews.delete(key)
+      await rm(folder, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
+    }
+  }
 
   async close(): Promise<void> {
     this.#holders.clear()
+    this.edits.clear()
     this.#open.abort()
     const pool = this.#pool
     this.#pool = undefined
     await pool?.close()
     await this.#cdn?.then(c => c.close(), () => undefined)
     this.vaults.service.lockAll()
+    await this.removePreviews(this.vaults.service.list().map(v => v.directory.path))
   }
 }

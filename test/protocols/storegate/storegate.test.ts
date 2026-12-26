@@ -10,7 +10,7 @@ import { conformance, file, folder, listAll } from '../../support/conformance.ts
 import { createTestContext, testHost } from '../../support/context.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
 import { MockStoregate, PART } from './mock.ts'
-import { checkStalledDownload, checkStalledUpload, StalledServer } from './stalls.ts'
+import { checkStalledDownload, checkStalledUpload, STALLED_SIZE, StalledServer } from './stalls.ts'
 
 const ROOT = '/My files'
 const descriptor = protocol.descriptors[0]!
@@ -172,12 +172,72 @@ describe('storegate', () => {
       expect(server.find('/Home/alice/a.bin')).toBeUndefined()
     })
     it('closes the connection of downloads', async () => {
-      await put(`${ROOT}/a.bin`, 'abc')
+      await put(`${ROOT}/a.bin`, Buffer.alloc(STALLED_SIZE))
       const stalled = await new StalledServer().start()
       try {
         server.redirectDownloads = stalled.origin
         await checkStalledDownload(s.features, `${ROOT}/a.bin`, stalled)
       } finally { await stalled.stop() }
+    })
+  })
+
+  describe('when the server answers in an unexpected way', () => {
+    it('does not take an unconfirmed upload for a success', async () => {
+      await put(`${ROOT}/a.txt`, 'old')
+      // The previous version has the same size, so looking at the file afterwards would not reveal it.
+      for (const answer of [{ status: 308 }, { status: 200 }, { status: 200, body: [] }, { status: 200, body: { id: 'x', size: 2 } }]) {
+        server.answer = call => call.method === 'PUT' ? answer : undefined
+        await expect(put(`${ROOT}/a.txt`, 'new')).rejects.toMatchObject({ code: 'interoperability', path: `${ROOT}/a.txt` })
+        const mp = s.features.multipart!
+        const upload = await mp.create(file(`${ROOT}/a.txt`), { size: 3 })
+        await expect(mp.uploadPart(upload, 1, bufferStream('new'), { offset: 0, size: 3 })).rejects.toMatchObject({ code: 'interoperability' })
+      }
+      server.answer = undefined
+      expect(await text(s.features.read(file(`${ROOT}/a.txt`)))).toBe('old')
+    })
+    it('compares the size when the parts are complete', async () => {
+      const mp = s.features.multipart!
+      const upload = await mp.create(file(`${ROOT}/a.txt`), { size: 3 })
+      const part = await mp.uploadPart(upload, 1, bufferStream('new'), { offset: 0, size: 3 })
+      server.find('/Home/alice/a.txt')!.data = Buffer.from('x')
+      await expect(mp.complete(upload, [part])).rejects.toMatchObject({ code: 'interoperability', path: `${ROOT}/a.txt` })
+    })
+    it('leaves an upload alone that may be finished', async () => {
+      server.before = call => { if (call.method === 'PUT') server.dropAnswer = true; return undefined }
+      await expect(put(`${ROOT}/a.txt`, 'new')).rejects.toMatchObject({ code: 'connection-lost' })
+      expect(server.find('/Home/alice/a.txt')!.data.toString()).toBe('new')
+      expect(server.requests(/^DELETE/)).toHaveLength(0)
+    })
+    it('refuses contents that do not belong to the file', async () => {
+      await put(`${ROOT}/a.txt`, 'one')
+      await put(`${ROOT}/a.txt`, 'second')
+      const f = await s.features.stat(file(`${ROOT}/a.txt`))
+      const [old] = await s.features.versioning!.versions(f)
+      // Empty, and the current content instead of the old version.
+      for (const [ref, data] of [[f, ''], [f, 'seco'], [old!, 'second']] as const) {
+        for (const chunked of [false, true]) {
+          server.content = { data: Buffer.from(data), chunked }
+          await expect(text(s.features.read(ref)), `${data} ${chunked}`).rejects.toMatchObject({ code: 'interoperability' })
+        }
+      }
+      const versions = server.find('/Home/alice/a.txt')!.versions.length
+      await expect(s.features.versioning!.revert!(old!)).rejects.toMatchObject({ code: 'interoperability' })
+      expect(server.find('/Home/alice/a.txt')!.versions).toHaveLength(versions)
+      // Another part than the one asked for.
+      server.content = { data: Buffer.from('sec'), range: 'bytes 0-2/6' }
+      await expect(text(s.features.read(f, { offset: 3 }))).rejects.toMatchObject({ code: 'interoperability' })
+      server.content = { data: Buffer.from('ond'), range: 'bytes 3-5/7' }
+      await expect(text(s.features.read(f, { offset: 3 }))).rejects.toMatchObject({ code: 'interoperability' })
+    })
+    it('notices when a file was not moved or copied to the requested place', async () => {
+      await put(`${ROOT}/a.txt`, 'source')
+      await put(`${ROOT}/b.txt`, 'other target')
+      server.answer = call => call.method === 'POST' && /\/(move|copy)$/.test(call.path) ? { status: 204 } : undefined
+      for (const feature of [s.features.move!, s.features.copy!]) {
+        await expect(feature.run(file(`${ROOT}/a.txt`), file(`${ROOT}/b.txt`), { overwrite: true })).rejects.toMatchObject({ code: 'interoperability' })
+      }
+      expect(await text(s.features.read(file(`${ROOT}/a.txt`)))).toBe('source')
+      expect(server.requests(/^DELETE/)).toHaveLength(0)
     })
   })
 

@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { crc32 } from 'node:zlib'
 import { escapeXml, parseXml, textOf } from '../../../src/core/net/xml.ts'
 import type { XmlNode } from '../../../src/core/net/xml.ts'
@@ -70,6 +70,11 @@ export class BlackPearl {
   ejected = new Set<string>()
   /** Changes data on its way into the store. */
   corrupt: ((data: Buffer) => Buffer) | undefined
+  /** Sends only this many bytes of a blob and leaves the connection open. */
+  stallAfter: number | undefined
+  /** Open connections; idle ones wait for the next request. */
+  readonly sockets: { idle: boolean }[] = []
+  readonly #states = new WeakMap<object, { idle: boolean }>()
   /** Return a reply to answer instead of the gateway. */
   before: ((call: Call) => Reply | undefined | Promise<Reply | undefined>) | undefined
   #server: http.Server | undefined
@@ -107,6 +112,12 @@ export class BlackPearl {
   async start(tls?: { key: string; cert: string }): Promise<this> {
     const handler: http.RequestListener = (q, s) => { void this.#serve(q, s) }
     this.#server = tls ? https.createServer(tls, handler) : http.createServer(handler)
+    this.#server.on(tls ? 'secureConnection' : 'connection', (socket: Socket) => {
+      const state = { idle: true }
+      this.sockets.push(state)
+      this.#states.set(socket, state)
+      socket.on('error', () => undefined).once('close', () => { this.sockets.splice(this.sockets.indexOf(state), 1) })
+    })
     await new Promise<void>(resolve => this.#server!.listen(0, '127.0.0.1', resolve))
     return this
   }
@@ -116,6 +127,9 @@ export class BlackPearl {
   }
 
   async #serve(q: http.IncomingMessage, s: http.ServerResponse): Promise<void> {
+    const state = this.#states.get(q.socket)!
+    state.idle = false
+    s.once('finish', () => { state.idle = true })
     const [rawPath = '/', rawQuery = ''] = q.url!.split(/\?(.*)/s)
     const query: Record<string, string> = {}
     for (const part of rawQuery.split('&').filter(Boolean)) { const i = part.indexOf('='); query[decodeURIComponent(i < 0 ? part : part.slice(0, i))] = i < 0 ? '' : decodeURIComponent(part.slice(i + 1)) }
@@ -139,6 +153,7 @@ export class BlackPearl {
     this.log.push({ method: q.method!, path, query, headers: q.headers, status })
     const body = Buffer.from((reply.body ?? '') as string)
     s.writeHead(status, { 'x-amz-request-id': String(this.log.length), 'content-length': body.length, ...reply.headers })
+    if (this.stallAfter !== undefined && q.method === 'GET' && query.job && query.offset) { s.write(body.subarray(0, this.stallAfter)); return }
     s.end(q.method === 'HEAD' ? undefined : body)
   }
 

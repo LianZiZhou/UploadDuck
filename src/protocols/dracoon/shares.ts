@@ -15,7 +15,7 @@ export function shareFeature(http: HttpClient, tree: NodeTree, keys: KeyRing, ac
     const url = `${origin}/public/${kind}-shares/${share.accessKey}`
     if (recipient) {
       await http.send({
-        method: 'POST', url: `/shares/${kind}s/${share.id}/email`, ...(signal && { signal }),
+        method: 'POST', url: `/shares/${kind}s/${share.id}/email`, retries: 0, ...(signal && { signal }),
         json: { recipients: [recipient], body: `${userName(account)} ${kind === 'download' ? 'has shared' : 'asks you to upload files to'} "${basename(item.path)}":\n\n${url}` },
       })
     }
@@ -35,7 +35,7 @@ export function shareFeature(http: HttpClient, tree: NodeTree, keys: KeyRing, ac
         const { password, signal } = options
         const share = await tree.with(item, signal, async node => {
           const request = { nodeId: node.id, expiration: expiration(options) }
-          const create = (more: object) => http.json<Share>({ method: 'POST', url: '/shares/downloads', json: { ...request, ...more }, ...(signal && { signal }) })
+          const create = (more: object) => http.json<Share>({ method: 'POST', url: '/shares/downloads', retries: 0, json: { ...request, ...more }, ...(signal && { signal }) })
           if (!node.encrypted) return create(password ? { password } : {})
           if (node.type !== 'file') throw new BackendError('unsupported', 'Only single files of an encrypted data room can be shared.', { path: item.path })
           if (!password) throw new BackendError('invalid-argument', 'Encrypted files can only be shared with a password.', { path: item.path })
@@ -58,7 +58,7 @@ export function shareFeature(http: HttpClient, tree: NodeTree, keys: KeyRing, ac
         const share = await tree.with(item, signal, node => {
           if (node.type === 'file') throw new BackendError('unsupported', 'Files can only be uploaded to folders and data rooms.', { path: item.path })
           return http.json<Share>({
-            method: 'POST', url: '/shares/uploads', ...(signal && { signal }),
+            method: 'POST', url: '/shares/uploads', retries: 0, ...(signal && { signal }),
             json: { targetId: node.id, name: basename(item.path), expiration: expiration(options), ...(password && { password }) },
           })
         })

@@ -72,7 +72,7 @@ export const DEFAULTS: Record<string, string> = {
   'queue.upload.skip.enable': 'true', 'queue.upload.skip.regex': '.*~\\..*|\\.DS_Store|\\.svn|CVS',
   'queue.download.include.regex': '', 'queue.upload.include.regex': '',
   'queue.download.priority.regex': '', 'queue.upload.priority.regex': '',
-  'queue.download.file.rename.format': '{0} ({1}){2}', 'queue.upload.file.rename.format': '{0} ({1}){2}', // name, number, extension with dot
+  'queue.download.file.rename.format': '{0} ({1}){2}', 'queue.upload.file.rename.format': '{0} ({1}){2}', // name, date and time, extension with dot
   'path.symboliclink.resolve': 'false', 'local.symboliclink.resolve': 'false',
   'queue.download.permissions.change': 'true', 'queue.download.permissions.default': 'false', 'queue.download.permissions.file.default': '644', 'queue.download.permissions.folder.default': '755',
   'queue.upload.permissions.change': 'true', 'queue.upload.permissions.default': 'false', 'queue.upload.permissions.file.default': '644', 'queue.upload.permissions.folder.default': '755',
@@ -92,8 +92,10 @@ export const DEFAULTS: Record<string, string> = {
   'ftp.encoding.default': 'UTF-8', 'ftp.command.send': '', 'ftp.anonymous.email': 'uploadduck@example.net',
   's3.default.region': 'us-east-1', 's3.default.storageclass': 'STANDARD', 's3.default.encryption': '', 's3.default.acl': '',
   's3.url.expire.seconds': '86400', 's3.upload.multipart.threshold': '104857600', 's3.upload.multipart.size': '10485760',
+  // Without a default, because it depends on the provider: `s3.upload.multipart.parts`, `s3.storage.class.options`;
+  // `s3.acl.default` is Cyberduck's name of `s3.default.acl`
   's3.bucket.virtualhost.disable': 'false', 's3.bucket.requesterpays': 'true', 's3.endpoint.dualstack.enable': 'true', 's3.accelerate.enable': 'true',
-  's3.listing.version': '2', 's3.listing.chunksize': '1000', 's3.connections.limit': '32', 's3.metadata.default': '', 's3.timestamp.enable': 'true',
+  's3.listing.version': '2', 's3.listing.metadata.enable': 'false', 's3.listing.chunksize': '1000', 's3.connections.limit': '32', 's3.metadata.default': '', 's3.timestamp.enable': 'true',
   's3.mfa.serialnumber': '', 's3.glacier.restore.tier': 'Standard', 's3.glacier.restore.expiration.days': '2',
   's3.upload.expect-continue': 'true', 's3.upload.checksum.algorithm': 'crc64nvme', 's3.upload.put.limit': '5368709120',
   's3.copy.multipart.threshold': '5368709120', 's3.copy.multipart.size': '268435456',
@@ -110,6 +112,11 @@ export const DEFAULTS: Record<string, string> = {
   'googlestorage.upload.multipart.threshold': '104857600', 'googlestorage.upload.multipart.size': '10485760',
   'googlestorage.url.expire.seconds': '86400',
   'openstack.upload.largeobject': 'true', 'openstack.upload.largeobject.threshold': '2147483648', 'openstack.upload.largeobject.size': '100000000', 'openstack.delete.largeobject.segments': 'true',
+  'storegate.api.version': 'v4.3', 'storegate.listing.chunksize': '500', 'storegate.lock.hours': '24',
+  // `webdav.basic.preemptive` has no default: unset means on for HTTPS and off for HTTP
+  'webdav.expect-continue': 'true', 'http.credentials.encoding': 'UTF-8', 'webdav.microsoftiis.header.translate': 'true',
+  'webdav.ntlm.environment': 'false', 'webdav.ntlm.domain': '', 'webdav.ntlm.workstation': '', // environment = domain and computer name of this Windows session
+  'smb.encrypt': 'true', 'smb.sign': 'true', 'smb.dfs.enable': 'true', 'smb.names.map': 'true', 'smb.domain.default': 'WORKGROUP',
   'azure.upload.blobtype': 'BLOCK_BLOB', 'azure.metadata.default': '', 'azure.upload.multipart.threshold': '104857600', 'azure.upload.multipart.size': '10485760',
   'googledrive.docs.export': 'false', // Google documents: false = links to the online editor, true = exported files
   'googledrive.docs.document': 'docx', 'googledrive.docs.spreadsheet': 'xlsx', 'googledrive.docs.presentation': 'pptx', 'googledrive.docs.drawing': 'pdf', 'googledrive.docs.script': 'json', // or link

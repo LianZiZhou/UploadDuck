@@ -17,10 +17,10 @@ type Json = Record<string, any>
 type Union = { '.tag': string } & Json
 interface Entry { id: string; path: string; type: 'file' | 'folder'; data: Buffer; hash: string; client: string; server: string; rev: string; extra: Json }
 interface Revision { entry?: Entry }
-interface UploadSession { concurrent: boolean; parts: Map<number, Buffer>; size: number; closed: boolean; committed: boolean }
+interface UploadSession { parts: Map<number, Buffer>; size: number; closed: boolean; committed: boolean }
 interface Call { route: string; arg: any; headers: http.IncomingHttpHeaders; size: number }
 interface Reply { status: number; headers?: Record<string, string>; json?: unknown; text?: string }
-interface Context { base: string; body: Buffer; headers: http.IncomingHttpHeaders; closedBefore: boolean; res: http.ServerResponse }
+interface Context { base: string; body: Buffer; headers: http.IncomingHttpHeaders; res: http.ServerResponse }
 
 const MIB = 1024 * 1024
 const BLOCK = 4 * MIB
@@ -73,8 +73,6 @@ export class DropboxMock {
   cutDownload: number | undefined
   /** Failures for the next entries of batches; `undefined` lets one pass. */
   entryFailures: (Union | undefined)[] = []
-  /** Milliseconds by which appends are delayed. */
-  appendDelay = 0
   calls: Call[] = []
   /** Violations of the specification by the mock itself. */
   bugs: string[] = []
@@ -82,8 +80,6 @@ export class DropboxMock {
   strangers: string[] = []
   /** Runs when a request has arrived. */
   onCall: ((route: string) => void) | undefined
-  activeAppends = 0
-  maxActiveAppends = 0
   sessions = new Map<string, UploadSession>()
 
   #entries = new Map<string, Entry>()
@@ -137,15 +133,9 @@ export class DropboxMock {
 
   async #serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const route = (req.url ?? '').replace(/^\/2\//, '')
-    const append = route === 'files/upload_session/append_v2'
-    if (append) this.maxActiveAppends = Math.max(this.maxActiveAppends, ++this.activeAppends)
     try {
-      const header = req.headers['dropbox-api-arg']
-      const session = append && typeof header === 'string' ? this.sessions.get((JSON.parse(header) as Json)['cursor']?.session_id) : undefined
-      const closedBefore = session?.closed ?? false
       const body = await readAll(req, 200 * MIB)
-      if (append && this.appendDelay) await new Promise(r => setTimeout(r, this.appendDelay))
-      const reply = this.#process(req, route, body, closedBefore, res)
+      const reply = this.#process(req, route, body, res)
       const lost = this.#lost.findIndex(l => l.route === route && l.after-- === 0)
       if (lost >= 0) { this.#lost.splice(lost, 1); req.socket.destroy(); return }
       if (reply) this.#reply(res, reply)
@@ -153,8 +143,6 @@ export class DropboxMock {
       if (res.destroyed || req.destroyed && !req.complete) return
       this.bugs.push(String((e as Error).stack ?? e))
       this.#reply(res, { status: 500, text: String(e) })
-    } finally {
-      if (append) this.activeAppends--
     }
   }
 
@@ -167,7 +155,7 @@ export class DropboxMock {
     res.end(body)
   }
 
-  #process(req: http.IncomingMessage, route: string, body: Buffer, closedBefore: boolean, res: http.ServerResponse): Reply | undefined {
+  #process(req: http.IncomingMessage, route: string, body: Buffer, res: http.ServerResponse): Reply | undefined {
     const { headers } = req
     const definition = spec.routes[route]
     const host = definition?.host === 'content' ? 'content.dropboxapi.com' : 'api.dropboxapi.com'
@@ -219,7 +207,7 @@ export class DropboxMock {
     try {
       if (upload && body.length > 150 * MIB) fail('payload_too_large')
       if (upload && arg['content_hash'] && arg['content_hash'] !== referenceHash(body)) fail('content_hash_mismatch')
-      const result = this.#run(route, arg ?? {}, { base, body, headers, closedBefore, res })
+      const result = this.#run(route, arg ?? {}, { base, body, headers, res })
       if (route === 'files/download') return undefined
       const wrong = check(definition.result, result, 'result')
       if (wrong) this.bugs.push(`${route}: ${wrong}`)
@@ -430,16 +418,15 @@ export class DropboxMock {
         try { return this.#metadata(this.#commit(this.#resolve(arg['path'], base, 'path'), c.body, arg), base, false) } catch (e) {
           if (!(e instanceof ApiError)) throw e
           const id = `pid_upload_session:${randomBytes(12).toString('hex')}`
-          this.sessions.set(id, { concurrent: false, parts: new Map([[0, c.body]]), size: c.body.length, closed: false, committed: false })
+          this.sessions.set(id, { parts: new Map([[0, c.body]]), size: c.body.length, closed: false, committed: false })
           throw new ApiError({ '.tag': 'path', reason: e.error['path'], upload_session_id: id })
         }
       }
       case 'files/upload_session/start': {
-        const concurrent = (arg['session_type']?.['.tag'] ?? arg['session_type']) === 'concurrent'
-        if (concurrent && c.body.length) fail('concurrent_session_data_not_allowed')
-        if (concurrent && arg['close']) fail('concurrent_session_close_not_allowed')
+        // Pieces of a concurrent session may arrive in any order, but the one that closes it has to be the last.
+        if ((arg['session_type']?.['.tag'] ?? arg['session_type'] ?? 'sequential') !== 'sequential') throw new Error('Concurrent upload sessions are not implemented')
         const id = `pid_upload_session:${randomBytes(24).toString('base64url')}`
-        this.sessions.set(id, { concurrent, parts: new Map(c.body.length ? [[0, c.body]] : []), size: c.body.length, closed: arg['close'] === true, committed: false })
+        this.sessions.set(id, { parts: new Map(c.body.length ? [[0, c.body]] : []), size: c.body.length, closed: arg['close'] === true, committed: false })
         return { session_id: id }
       }
       case 'files/upload_session/append_v2': return this.#append(arg, c)
@@ -540,18 +527,9 @@ export class DropboxMock {
   #append(arg: Json, c: Context): null {
     const { session_id: id, offset } = arg['cursor'] as { session_id: string; offset: number }
     const s = this.sessions.get(id) ?? fail('not_found')
-    const { length } = c.body
-    if (s.concurrent) {
-      // Requests that were on their way when the closing one arrived are still accepted.
-      if (s.committed || c.closedBefore) fail('closed')
-      if (offset % BLOCK) fail('concurrent_session_invalid_offset')
-      if (length % BLOCK && !arg['close']) fail('concurrent_session_invalid_data_size')
-      s.size = Math.max(s.size, offset + length)
-    } else {
-      if (s.closed) fail('closed')
-      if (offset !== s.size) throw new ApiError({ '.tag': 'incorrect_offset', correct_offset: s.size })
-      s.size += length
-    }
+    if (s.closed || s.committed) fail('closed')
+    if (offset !== s.size) throw new ApiError({ '.tag': 'incorrect_offset', correct_offset: s.size })
+    s.size += c.body.length
     s.parts.set(offset, c.body)
     if (arg['close']) s.closed = true
     return null
@@ -560,15 +538,9 @@ export class DropboxMock {
     const { session_id: id, offset } = arg['cursor'] as { session_id: string; offset: number }
     const s = this.sessions.get(id) ?? fail('lookup_failed', 'not_found')
     if (s.committed) fail('lookup_failed', 'closed')
-    if (s.concurrent && c.body.length) fail('concurrent_session_data_not_allowed')
-    if (s.concurrent && !s.closed) fail('concurrent_session_not_closed')
-    if (!s.concurrent && offset !== s.size) throw new ApiError({ '.tag': 'lookup_failed', lookup_failed: { '.tag': 'incorrect_offset', correct_offset: s.size } })
+    if (offset !== s.size) throw new ApiError({ '.tag': 'lookup_failed', lookup_failed: { '.tag': 'incorrect_offset', correct_offset: s.size } })
     if (c.body.length) { s.parts.set(s.size, c.body); s.size += c.body.length }
-    const parts = [...s.parts].sort(([a], [b]) => a - b)
-    let end = 0
-    for (const [at, data] of parts) { if (at !== end) fail('concurrent_session_missing_data'); end += data.length }
-    if (s.concurrent && offset !== end) fail('concurrent_session_missing_data')
-    const entry = this.#commit(this.#resolve(arg['commit']['path'], c.base, 'path'), Buffer.concat(parts.map(([, d]) => d)), arg['commit'])
+    const entry = this.#commit(this.#resolve(arg['commit']['path'], c.base, 'path'), Buffer.concat([...s.parts.values()]), arg['commit'])
     s.committed = true
     return this.#metadata(entry, c.base, false)
   }

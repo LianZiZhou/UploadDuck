@@ -3,7 +3,7 @@ import { BackendError } from '../../core/errors.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { isDescendant, isFolder, makeItem } from '../../core/util/paths.ts'
 import { locate, notFound, versionItem } from './files.ts'
-import { cancel, finish, partSize } from './large.ts'
+import { finish, giveUp, partSize } from './large.ts'
 import { HEADERS, largeCopyInfo, metadataOf, replaceInfo } from './metadata.ts'
 import { removeCurrent } from './remove.ts'
 import { MAX_SINGLE_SIZE, PARALLEL, SLOW_TIMEOUT } from './services.ts'
@@ -36,7 +36,7 @@ async function copyVersion(b2: B2Services, file: B2File, target: PathRef, { info
     }, call))
     return await finish(b2, fileId, parts, signal)
   } catch (e) {
-    await cancel(b2, fileId).catch(() => { /* the first error counts */ })
+    await giveUp(b2, fileId, signal)
     throw e
   }
 }
@@ -47,6 +47,8 @@ async function copyTree(b2: B2Services, source: PathRef, target: PathRef, option
   throwIfAborted(signal)
   const folder = isFolder(source)
   if (folder && isDescendant(target.path, source.path)) throw new BackendError('invalid-argument', 'A folder cannot be copied into itself', { path: target.path })
+  // Copies would turn up in the listing of the source while it is being read.
+  if (folder && isDescendant(source.path, target.path)) throw new BackendError('invalid-argument', 'A folder cannot be replaced by something inside of it', { path: target.path })
   if (!overwrite && await (folder ? b2.files.folderExists(target, signal) : b2.files.current(target, signal))) throw new BackendError('conflict', 'The target already exists', { path: target.path })
   if (!folder) {
     const { file } = await b2.files.find(source, signal)

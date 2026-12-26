@@ -6,7 +6,7 @@ import type { CodecOptions, Struct } from './codec.ts'
 import { decode, encode, keywords } from './codec.ts'
 import { select } from './query.ts'
 import type { DataObject, Replica, User } from './store.ts'
-import { ACCESS, checksumOf, now, parentOf, RESOURCES, Status, Store } from './store.ts'
+import { ACCESS, checksumOf, nameOf, now, parentOf, RESOURCES, Status, Store } from './store.ts'
 
 export interface MockOptions {
   version?: string
@@ -21,12 +21,15 @@ export interface MockOptions {
   dialog?: DialogStep[]
   /** Refuse to share replicas, like another server behind a load balancer. */
   unknownTokens?: boolean
+  /** Changes what the server answers. */
+  tamper?: (api: string, reply: Reply) => Reply
 }
 /** `expect` is the answer the step wants, `state` what the client must have stored by then. */
 export interface DialogStep { operation: string; message?: Record<string, unknown>; expect?: string; state?: unknown }
 
-interface Descriptor { path: string; object: DataObject; replica: Replica; writable: boolean; position: number; shared: boolean; written: boolean; size: number; keywords: Record<string, string> }
-interface Reply { code?: number; struct?: string; body?: Struct; stream?: Buffer }
+/** `created` replicas have the expected `size`; `written` is -1 before the first byte. */
+interface Descriptor { path: string; object: DataObject; replica: Replica; writable: boolean; position: number; shared: boolean; created: boolean; written: number; size: number; keywords: Record<string, string> }
+export interface Reply { code?: number; struct?: string; body?: Struct; stream?: Buffer }
 type Handler = (peer: Peer, input: Struct, stream: Buffer) => Reply | Promise<Reply>
 
 /** Behaves like an iRODS server as far as its public documentation and headers describe it. */
@@ -111,8 +114,7 @@ export class Peer {
     } catch (e) {
       if (!(e instanceof Disconnected)) this.server.violations.push(String(e instanceof Error ? e.message : e))
     } finally {
-      // The agent closes what its client left open.
-      for (const fd of [...this.descriptors.keys()]) try { closeDescriptor(this, fd) } catch { /* the replica is stale now */ }
+      for (const fd of [...this.descriptors.keys()]) abandon(this, fd)
       this.destroy()
     }
   }
@@ -176,7 +178,8 @@ export class Peer {
         const input = api.input ? decode(api.input, message.body, this.#codec) : {}
         if (!api.input && message.body) throw new Error(`${api.name} takes no input`)
         await this.server.before?.(api.name, input)
-        const reply = await api.run(this, input, message.stream)
+        const answer = await api.run(this, input, message.stream)
+        const reply = this.server.options.tamper?.(api.name, answer) ?? answer
         this.#send('RODS_API_REPLY', reply.code ?? 0, reply.struct ? encode(reply.struct, reply.body ?? {}, this.#codec) : '', reply.stream)
       } catch (e) {
         if (e instanceof Disconnected) throw e
@@ -320,24 +323,33 @@ function openObject(peer: Peer, input: Struct): Reply {
   } else store.require(object, user, writable ? 'modify_object' : 'read_object')
 
   const sharing = kv.replicaToken !== undefined
-  const locked = object.replicas.find(r => r.status > GOOD)
-  if (locked && (!sharing || locked.token !== kv.replicaToken || locked.resource !== kv.resc_hier || options.unknownTokens)) throw new Status(locked.status === 2 ? -405000 : -406000)
-  if (sharing && !locked) throw new Error('replica token without open replica')
-  if (sharing && truncate) throw new Error('additional descriptor truncates')
-  let replica = locked ?? (kv.destRescName && create ? object.replicas.find(r => r.resource === kv.destRescName) : object.replicas.find(r => r.status === GOOD) ?? object.replicas[0])
-  const fresh = !replica
-  if (!replica) {
-    replica = { number: object.replicas.length, resource: kv.destRescName ?? RESOURCES[0]!, status: 2, checksum: '', modified: now(), created: now(), content: Buffer.alloc(0), size: 0 }
-    object.replicas.push(replica)
+  const modern = peer.server.atLeast(4, 2, 9)
+  const { replicas } = object
+  let replica: Replica | undefined
+  if (sharing) {
+    if (truncate) throw new Error('additional descriptor truncates')
+    replica = replicas.find(r => r.status === 2 && r.token === kv.replicaToken && r.resource === kv.resc_hier)
+    if (!replica || options.unknownTokens) throw new Status(-405000)
+  } else {
+    // Replicas that are locked or being written get no vote when the server chooses one.
+    if (replicas.some(r => r.status > GOOD)) throw new Status(replicas.some(r => r.status <= GOOD) ? -406000 : -1803000)
+    replica = kv.destRescName && create ? replicas.find(r => r.resource === kv.destRescName) : replicas.find(r => r.status === GOOD) ?? replicas[0]
   }
+  const created = !replica
+  replica ??= { number: replicas.length, resource: kv.destRescName ?? RESOURCES[0]!, status: GOOD, checksum: '', modified: now(), created: now(), content: Buffer.alloc(0), size: 0, stored: 0 }
+  if (created) replicas.push(replica)
   if (writable && !sharing) {
-    replica.status = fresh ? 2 : 4
-    if (peer.server.atLeast(4, 2, 9)) replica.token = randomBytes(12).toString('hex')
-    if (truncate) replica.size = 0
+    if (modern) {
+      for (const r of replicas) { r.before = r === replica && created ? 0 : r.status; r.status = r === replica ? 2 : 4 }
+      replica.token = randomBytes(12).toString('hex')
+    }
+    // The catalog reflects the truncation at once.
+    if (truncate) Object.assign(replica, { size: 0, stored: 0, checksum: modern ? '' : replica.checksum })
   }
   let fd = 3
   while (peer.descriptors.has(fd)) fd++
-  peer.descriptors.set(fd, { path, object, replica, writable, position: 0, shared: sharing, written: fresh || truncate, size: input.dataSize, keywords: kv })
+  // The expected size only counts for new replicas.
+  peer.descriptors.set(fd, { path, object, replica, writable, position: 0, shared: sharing, created, written: -1, size: created ? input.dataSize : truncate ? 0 : -1, keywords: kv })
   return { code: fd }
 }
 
@@ -350,40 +362,81 @@ function descriptor(peer: Peer, fd: number): Descriptor {
 function write(d: Descriptor, data: Buffer): void {
   const { replica } = d
   const end = d.position + data.length
-  if (end > replica.content.length) { const larger = Buffer.alloc(Math.max(end, replica.content.length * 2)); replica.content.copy(larger); replica.content = larger }
-  if (d.position > replica.size) replica.content.fill(0, replica.size, d.position)
+  if (end > replica.content.length) { const larger = Buffer.alloc(Math.max(end, replica.content.length * 2)); replica.content.copy(larger, 0, 0, replica.stored); replica.content = larger }
+  if (d.position > replica.stored) replica.content.fill(0, replica.stored, d.position)
   data.copy(replica.content, d.position)
   d.position = end
-  d.written = true
-  replica.size = Math.max(replica.size, end)
+  d.written = Math.max(d.written, 0) + data.length
+  replica.stored = Math.max(replica.stored, end)
 }
 
-/** `DATA_OBJ_CLOSE`: verifies and publishes the replica. */
+/** Unlocks the object. The other replicas become stale, or what they were before. */
+function publish({ object, replica }: Descriptor, status: number, others: 'stale' | 'restored'): void {
+  for (const r of object.replicas) {
+    if (r !== replica) r.status = others === 'stale' ? 0 : r.before ?? r.status
+    delete r.before
+  }
+  delete replica.token
+  Object.assign(replica, { status, size: replica.stored })
+}
+
+/**
+ * `DATA_OBJ_CLOSE` after `rsDataObjClose.cpp`: declares the replica to be good. Only the expected size of new replicas and a
+ * checksum from the client can prevent that.
+ */
 function closeDescriptor(peer: Peer, fd: number): Reply {
   const d = descriptor(peer, fd)
-  const { replica, object } = d
+  const { replica } = d
   peer.descriptors.delete(fd)
   if (!d.writable) return {}
-  if (d.shared) return {}
   if (peer.server.descriptors.some(o => o !== d && o.replica === replica && o.writable)) peer.server.violations.push(`${d.path} was finalized while other descriptors are open`)
-  delete replica.token
-  if (!d.written) { replica.status = GOOD; return {} }
-  replica.modified = now()
-  replica.status = 0
-  // A size mismatch leaves a stale replica, but the status is positive.
-  if (d.size > 0 && d.size !== replica.size) return { code: replica.size }
-  const content = replica.content.subarray(0, replica.size)
+  if (!peer.server.atLeast(4, 2, 9)) return closeOld(d)
+  replica.checksum = ''
+  if (d.size > 0 && d.size !== replica.stored) { publish(d, 0, 'restored'); return { code: replica.stored } }
   const wanted = d.keywords.verifyChksum ?? d.keywords.regChksum
-  replica.checksum = wanted === undefined ? '' : checksumOf(content, wanted || undefined)
-  if (d.keywords.verifyChksum && replica.checksum !== d.keywords.verifyChksum) throw new Status(-314000)
-  for (const other of object.replicas) other.status = 0
-  replica.status = GOOD
+  if (wanted !== undefined) {
+    replica.checksum = checksumOf(replica.content.subarray(0, replica.stored), wanted || undefined)
+    if (d.keywords.verifyChksum && replica.checksum !== wanted) { publish(d, 0, 'restored'); throw new Status(-314000) }
+  }
+  if (d.created || d.written > 0) { replica.modified = now(); publish(d, GOOD, 'stale') }
+  else publish(d, replica.before ?? GOOD, 'restored')
   return {}
+}
+
+/** Versions before 4.2.9 have no locks, and know the size and checksum only after a regular close. */
+function closeOld(d: Descriptor): Reply {
+  const { replica, object } = d
+  if (d.written < 0) return {}
+  if (d.size > 0 && d.size !== replica.stored) throw new Status(-27000)
+  const content = replica.content.subarray(0, replica.stored)
+  const { verifyChksum, regChksum } = d.keywords
+  // A registered checksum is replaced, and the one of the client is not looked at.
+  if (replica.checksum) replica.checksum = checksumOf(content, verifyChksum || undefined)
+  else if (verifyChksum || regChksum !== undefined) {
+    const checksum = checksumOf(content, verifyChksum || regChksum || undefined)
+    if (verifyChksum && checksum !== verifyChksum) throw new Status(-314000)
+    replica.checksum = checksum
+  }
+  for (const other of object.replicas) other.status = other === replica ? GOOD : 0
+  Object.assign(replica, { size: replica.stored, modified: now() })
+  return {}
+}
+
+/** What an agent does with descriptors when its client is gone (`close_all_l1_descriptors`): nobody knows whether the file is complete. */
+function abandon(peer: Peer, fd: number): void {
+  const d = descriptor(peer, fd)
+  peer.descriptors.delete(fd)
+  if (!d.writable || !peer.server.atLeast(4, 2, 9)) return
+  Object.assign(d.replica, { checksum: '', modified: now() })
+  publish(d, 0, 'restored')
 }
 
 async function removeCollection(peer: Peer, input: Struct): Promise<Reply> {
   const { store } = peer.server
-  const path = input.collName as string
+  const link = store.collections.get(input.collName)
+  if (link?.type === 'mountPoint') { link.target = 'emptied'; return {} }
+  // Links are resolved first, so that the collection behind them is removed.
+  const path = (link?.type === 'linkPoint' ? link.target! : input.collName) as string
   const kv = keywords(input)
   const collection = store.collections.get(path)
   if (!collection) throw new Status(-814000)
@@ -398,6 +451,10 @@ async function removeCollection(peer: Peer, input: Struct): Promise<Reply> {
   return {}
 }
 
+/** Any replica that is locked or being written makes other changes of the object impossible. */
+function requireUnlocked(object: DataObject): void { if (object.replicas.some(r => r.status === 2 || r.status === 4)) throw new Status(-406000) }
+
+/** `rsDataObjRename.cpp`: first the new name in the old collection, then the new collection. The force flag has no effect for these types. */
 function rename(peer: Peer, input: Struct): Reply {
   const { store } = peer.server
   const user = peer.user!
@@ -409,13 +466,15 @@ function rename(peer: Peer, input: Struct): Reply {
   if (from === to) throw new Status(-339000)
   const entity = isFile ? store.objects.get(from) : store.collections.get(from)
   if (!entity) throw new Status(isFile ? -808000 : -814000)
-  store.require(entity, user, 'delete_object')
-  if (isFile && store.objects.has(to) && keywords(target).forceFlag !== undefined && peer.server.atLeast(4, 3, 0)) { store.require(store.objects.get(to)!, user, 'delete_object'); store.objects.delete(to) }
-  const taken = store.exists(to)
-  if (taken) throw new Status(taken)
-  const parent = store.collections.get(parentOf(to))
-  if (!parent) throw new Status(-814000)
-  store.require(parent, user, 'modify_object')
+  store.require(entity, user, 'own')
+  const taken = (path: string) => { const code = store.exists(path); if (code) throw new Status(code) }
+  if (nameOf(from) !== nameOf(to)) taken(`${parentOf(from)}/${nameOf(to)}`)
+  if (parentOf(from) !== parentOf(to)) {
+    const parent = store.collections.get(parentOf(to))
+    if (!parent) throw new Status(-814000)
+    store.require(parent, user, 'modify_object')
+    taken(to)
+  }
   if (to.startsWith(`${from}/`)) throw new Status(-837000)
   store.move(from, to)
   return {}
@@ -426,17 +485,26 @@ function copy(peer: Peer, input: Struct): Reply {
   const [source, target] = input.DataObjInp_PI as [Struct, Struct]
   if (source.oprType !== 10 || target.oprType !== 9) throw new Error('invalid copy operation')
   const from = store.objects.get(source.objPath)
-  if (!from) throw new Status(-358000)
+  if (!from) throw new Status(-317000)
   store.require(from, peer.user!, 'read_object')
+  requireUnlocked(from)
   const kv = keywords(target)
   if (store.collections.has(target.objPath)) throw new Status(-317000)
-  if (store.objects.has(target.objPath) && kv.forceFlag === undefined) throw new Status(-312000)
+  const existing = store.objects.get(target.objPath)
+  if (existing) {
+    if (kv.forceFlag === undefined) throw new Status(-312000)
+    if (kv.destRescName && !existing.replicas.some(r => r.resource === kv.destRescName) && peer.server.atLeast(4, 3, 2)) throw new Status(-1803000)
+  }
   const parent = store.collections.get(parentOf(target.objPath))
   if (!parent) throw new Status(-814000)
   store.require(parent, peer.user!, 'create_object')
-  const object = store.objects.get(target.objPath) ?? store.addObject(target.objPath, peer.user!)
-  const original = from.replicas[0]!
-  object.replicas = [{ ...original, number: 0, resource: kv.destRescName ?? RESOURCES[0]!, status: GOOD, modified: now(), created: now(), content: Buffer.from(original.content) }]
+  const object = existing ?? store.addObject(target.objPath, peer.user!)
+  const original = from.replicas.find(r => r.status === GOOD) ?? from.replicas[0]!
+  const resource = kv.destRescName ?? object.replicas[0]?.resource ?? RESOURCES[0]!
+  object.replicas = [
+    ...object.replicas.filter(r => r.resource !== resource).map(r => ({ ...r, status: 0 })),
+    { ...original, number: object.replicas.length, resource, status: GOOD, modified: now(), created: now(), content: Buffer.from(original.content) },
+  ]
   return {}
 }
 
@@ -529,7 +597,13 @@ function touch(peer: Peer, input: Struct): void {
     return
   }
   const object = store.objects.get(path)
-  if (!object) { if (no_create) return; throw new Status(-358000) }
+  if (!object) {
+    if (no_create) return
+    if (number !== undefined) throw new Status(-358000)
+    // Like the command of the same name.
+    openObject(peer, { objPath: path, openFlags: 0o101, dataSize: -1, KeyValPair_PI: {} })
+    return
+  }
   store.require(object, peer.user!, 'modify_object')
   const good = object.replicas.filter(r => r.status === GOOD).sort((a, b) => b.modified - a.modified)
   const replica = number === undefined ? good[0] : object.replicas.find(r => r.number === number)
@@ -554,6 +628,7 @@ const APIS: Record<number, { name: string; input?: string; open?: boolean; run: 
     const object = store.objects.get(input.objPath)
     if (!object) throw new Status(-808000)
     store.require(object, peer.user!, 'delete_object')
+    requireUnlocked(object)
     if (keywords(input).forceFlag === undefined) store.toTrash(input.objPath, peer.user!)
     else store.objects.delete(input.objPath)
     return {}
@@ -574,7 +649,7 @@ const APIS: Record<number, { name: string; input?: string; open?: boolean; run: 
   673: { name: 'DATA_OBJ_CLOSE', input: 'OpenedDataObjInp_PI', run: (peer, input) => closeDescriptor(peer, input.l1descInx) },
   674: { name: 'DATA_OBJ_LSEEK', input: 'OpenedDataObjInp_PI', run: (peer, input) => {
     const d = descriptor(peer, input.l1descInx)
-    d.position = [0, d.position, d.replica.size][input.whence]! + input.offset
+    d.position = [0, d.position, d.replica.stored][input.whence]! + input.offset
     return { struct: 'fileLseekOut_PI', body: { offset: d.position } }
   } },
   675: { name: 'DATA_OBJ_READ', input: 'OpenedDataObjInp_PI', run: (peer, input) => {

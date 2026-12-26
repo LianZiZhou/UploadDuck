@@ -11,7 +11,7 @@ import { fileAttributes, formatTimestamp } from './model.ts'
 import type { FileMetadata, Metadata } from './model.ts'
 
 const MIB = 1024 * 1024
-/** Granularity of concurrent upload sessions. */
+/** Dropbox stores and hashes files in blocks of this size. */
 const BLOCK_SIZE = 4 * MIB
 /** Largest content of one request. */
 const MAX_REQUEST = 150 * MIB
@@ -38,8 +38,8 @@ function result(file: PathRef, metadata: FileMetadata, expected: string | undefi
 
 const expectedHash = (options: Pick<WriteOptions, 'checksum'>) => options.checksum?.algorithm === 'dropbox' ? options.checksum.hash : undefined
 
-function start(api: DropboxApi, type: 'sequential' | 'concurrent', options: CallOptions): Promise<{ session_id: string }> {
-  return api.upload('files/upload_session/start', { close: false, session_type: type }, undefined, options)
+async function start(api: DropboxApi, options: CallOptions): Promise<string> {
+  return (await api.upload<{ session_id: string }>('files/upload_session/start', { close: false }, undefined, options)).session_id
 }
 
 /** `hash` is the content hash of the complete file, if it is known. */
@@ -56,9 +56,11 @@ async function finish(api: DropboxApi, session: string, size: number, commit: Re
   }
 }
 
-/** `not_found` and `closed` refer to the session here and not to the file. Neither can be continued. */
+/** These refer to the session and not to the file. It is gone, or lacks data that was sent earlier. */
+const UNUSABLE = ['not_found', 'closed', 'incorrect_offset']
+
 function expired(e: unknown, path: string | undefined): unknown {
-  if (!(e instanceof DropboxError) || !['not_found', 'closed'].includes(e.tags.at(-1)!)) return e
+  if (!(e instanceof DropboxError) || !UNUSABLE.includes(e.tags.at(-1)!)) return e
   return new BackendError('not-found', 'The upload session is no longer available. The upload has to be started again', { cause: e, ...(path !== undefined && { path }) })
 }
 
@@ -68,12 +70,13 @@ function contentHash(data: Buffer): string {
   return hash.digest()
 }
 
-async function append(api: DropboxApi, session: string, offset: number, data: Buffer, options: CallOptions): Promise<void> {
+/** `hash` is the content hash of `body`, if it is known. */
+async function append(api: DropboxApi, session: string, offset: number, body: Buffer | Readable, size: number, hash: string | undefined, options: CallOptions): Promise<void> {
   try {
-    await api.upload('files/upload_session/append_v2', { cursor: { session_id: session, offset }, close: false, content_hash: contentHash(data) }, data, options)
+    await api.upload('files/upload_session/append_v2', { cursor: { session_id: session, offset }, close: false, ...(hash !== undefined && { content_hash: hash }) }, body, { ...options, size })
   } catch (e) {
-    // When the response of an append gets lost, its repeat is rejected although the data has been stored.
-    if (!(e instanceof DropboxError) || e.union['correct_offset'] !== offset + data.length) throw expired(e, options.path)
+    // The server has this data already when the reply to an earlier attempt got lost.
+    if (!(e instanceof DropboxError) || !(Number(e.union['correct_offset']) >= offset + size)) throw expired(e, options.path)
   }
 }
 
@@ -128,8 +131,8 @@ async function writeBlocks(api: DropboxApi, source: Readable, size: number | und
   for await (const block of chunked(source, BUFFER_SIZE)) {
     hash.update(block)
     if (pending.length) {
-      session ??= (await start(api, 'sequential', options)).session_id
-      await append(api, session, offset, pending, options)
+      session ??= await start(api, options)
+      await append(api, session, offset, pending, pending.length, contentHash(pending), options)
       offset += pending.length
     }
     pending = block
@@ -139,7 +142,7 @@ async function writeBlocks(api: DropboxApi, source: Readable, size: number | und
   const actual = hash.digest()
   if (expected !== undefined && actual !== expected) throw new BackendError('checksum-mismatch', 'The file has changed while it was being uploaded', place)
   if (session === undefined) return { hash: actual, metadata: await api.upload<FileMetadata>('files/upload', { ...commit, content_hash: actual }, pending, options) }
-  await append(api, session, offset, pending, options)
+  await append(api, session, offset, pending, pending.length, contentHash(pending), options)
   return { hash: actual, metadata: await finish(api, session, total, commit, actual, options) }
 }
 
@@ -160,19 +163,21 @@ export async function write(api: DropboxApi, file: PathRef, source: Readable, op
   }
 }
 
-/** Upload sessions of the type `concurrent`: parts are multiples of 4 MiB and arrive in any order. */
+/**
+ * Upload sessions take parts of any size in order. Concurrent sessions would accept them in any order except for the last
+ * one, which has to be the final request and usually is the smallest and fastest.
+ */
 export function multipart(api: DropboxApi): MultipartFeature {
   return {
     threshold: 48 * MIB,
     minPartSize: BLOCK_SIZE,
-    partMultiple: BLOCK_SIZE,
     maxParts: Math.ceil(MAX_FILE / MAX_PART),
-    parallel: true,
+    parallel: false,
     // Some teams have a monthly limit on the number of upload requests, hence the generous parts.
     partSize: size => Math.min(MAX_PART, Math.max(MIN_PART, Math.ceil(size / 1000 / BLOCK_SIZE) * BLOCK_SIZE)),
     async create(file, options) {
       if (options.size === undefined) throw new BackendError('invalid-argument', 'The size of the file has to be known', { path: file.path })
-      const { session_id: id } = await start(api, 'concurrent', { signal: options.signal, path: file.path })
+      const id = await start(api, { signal: options.signal, path: file.path })
       const hash = expectedHash(options)
       return {
         id, file, createdAt: Date.now(),
@@ -180,17 +185,9 @@ export function multipart(api: DropboxApi): MultipartFeature {
       }
     },
     async uploadPart(upload, number, source, part) {
-      // The part at the end of the file closes the session. Parts still on their way are accepted nevertheless.
-      const close = part.offset + part.size === sizeOf(upload)
-      const hash = expectedHash(part)
       const body = pipeline(source, exactly(part.size), () => { /* surfaced by the request */ })
       try {
-        await api.upload('files/upload_session/append_v2', {
-          cursor: { session_id: upload.id, offset: part.offset }, close, ...(hash !== undefined && { content_hash: hash }),
-        }, body, { signal: part.signal, path: upload.file.path, size: part.size })
-      } catch (e) {
-        // Closed already: the response of an earlier attempt got lost. `complete` detects missing data.
-        if (!close || !(e instanceof DropboxError) || e.tags.at(-1) !== 'closed') throw expired(e, upload.file.path)
+        await append(api, upload.id, part.offset, body, part.size, expectedHash(part), { signal: part.signal, path: upload.file.path })
       } finally {
         source.destroy()
       }

@@ -15,11 +15,11 @@ export const Access = {
   /** Read, write and query a named pipe. */
   PIPE: 0x12019f,
 } as const
-export const Share = { NONE: 0, READ: 1, WRITE: 2, DELETE: 4, ALL: 7 } as const
+export const Share = { READ: 1, ALL: 7 } as const
 export const Disposition = { OPEN: 1, CREATE: 2, OPEN_IF: 3, OVERWRITE_IF: 5 } as const
 export const Options = { DIRECTORY: 0x1, SEQUENTIAL_ONLY: 0x4, NON_DIRECTORY: 0x40, OPEN_REPARSE_POINT: 0x200000 } as const
 export const Attribute = { READONLY: 0x1, HIDDEN: 0x2, SYSTEM: 0x4, DIRECTORY: 0x10, ARCHIVE: 0x20, NORMAL: 0x80, REPARSE_POINT: 0x400 } as const
-export const FileInfo = { BASIC: 4, RENAME: 10, DISPOSITION: 13, END_OF_FILE: 20, ID_FULL_DIRECTORY: 38 } as const
+const FileInfo = { BASIC: 4, RENAME: 10, DISPOSITION: 13, END_OF_FILE: 20, ID_FULL_DIRECTORY: 38 } as const
 const FS_FULL_SIZE = 7
 const INFO_FILE = 1
 const INFO_FILESYSTEM = 2
@@ -28,7 +28,7 @@ export const Fsctl = {
   REQUEST_RESUME_KEY: 0x00140078, COPYCHUNK: 0x001440f2, VALIDATE_NEGOTIATE_INFO: 0x00140204,
 } as const
 export const HeaderFlag = { RESPONSE: 0x1, ASYNC: 0x2, RELATED: 0x4, SIGNED: 0x8, DFS: 0x10000000 } as const
-export const LockFlag = { SHARED: 0x1, EXCLUSIVE: 0x2, UNLOCK: 0x4, FAIL_IMMEDIATELY: 0x10 } as const
+export const LockFlag = { SHARED: 0x1, UNLOCK: 0x4, FAIL_IMMEDIATELY: 0x10 } as const
 
 /** Stands for the file opened by the preceding CREATE of the same chain. */
 export const RELATED_FILE = Buffer.alloc(16, 0xff)
@@ -231,7 +231,7 @@ export function parseFileSystemSize(packet: Buffer): { total: number; available:
   return { total: bytes(0), available: bytes(8), free: bytes(16) }
 }
 
-export function setInfo(id: Buffer, kind: number, data: Buffer): Operation {
+function setInfo(id: Buffer, kind: number, data: Buffer): Operation {
   const b = body(33)
   b[2] = INFO_FILE; b[3] = kind
   b.writeUInt32LE(data.length, 4)

@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto'
 import net from 'node:net'
+import { Readable } from 'node:stream'
 import type { Host, ProtocolDescriptor, SessionContext } from '../../core/contracts/index.ts'
 import type { PathRef } from '../../core/contracts/item.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, toBackendError } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse, OutgoingRequest } from '../../core/net/http.ts'
 import type { XmlNode } from '../../core/net/xml.ts'
+import { retry, runOnce } from '../../core/util/async.ts'
 import { encodePath, keyOf, volumeOf } from '../../core/util/paths.ts'
+import { keyOfPath } from '../googlestorage/names.ts'
 import { API_VERSION, delegationSas, serviceSas, sharedKey } from './auth.ts'
 import type { Authorization, SasRequest, SignableRequest, UserDelegationKey } from './auth.ts'
 import { azureError } from './errors.ts'
@@ -51,14 +55,21 @@ export function parseRevision(id: string): Revision {
   return prefixed ? { kind: prefixed[1] as 'snapshot' | 'deletion', value: prefixed[2]! } : { kind: 'versionid', value: id }
 }
 
-export interface BlobName { container: string; key: string; versionId?: string }
+export interface BlobName { container: string; key: string; versionId?: string; /** Stands for the container itself. */ root?: boolean }
 
 export function blobName(ref: PathRef): BlobName {
   const container = volumeOf(ref.path)
   if (!container) throw new BackendError('invalid-argument', 'Files can only be stored in containers', { path: ref.path })
-  const key = keyOf(ref.path)
-  if (key.split('/').some(part => part === '.' || part === '..')) throw new BackendError('invalid-filename', 'Azure Storage cannot address names consisting of dots only', { path: ref.path })
-  return { container, key, ...(ref.versionId !== undefined && { versionId: ref.versionId }) }
+  const inside = keyOf(ref.path)
+  return { container, key: keyOfPath(inside), ...(inside === '' && { root: true }), ...(ref.versionId !== undefined && { versionId: ref.versionId }) }
+}
+
+/** URLs resolve such segments, also when they are escaped, and would lead to something else. */
+export function isAddressable(key: string): boolean { return !key.split('/').some(part => part === '.' || part === '..') }
+
+/** Unused name in the same folder, for something that has to wait there until it can take the place of `name`. */
+export function sibling(name: BlobName, id: string = randomUUID()): BlobName {
+  return { container: name.container, key: `${name.key.slice(0, name.key.lastIndexOf('/') + 1)}.${id}` }
 }
 
 /** Query parameter that addresses the version or snapshot of `name`. */
@@ -77,6 +88,15 @@ export interface AzureRequest extends Omit<HttpRequest, 'url' | 'headers'> {
   headers?: Record<string, string | number | undefined>
 }
 
+/**
+ * Whether the server created something (or changed it, with `last-modified`) while a request was under way that began at
+ * `started` (`performance.now()`). Both times come from the clock of the server, which reports seconds.
+ */
+export function createdSince(started: number, response: HttpResponse, header = response.header('x-ms-creation-time') ? 'x-ms-creation-time' : 'last-modified'): boolean {
+  const time = (name: string) => Date.parse(response.header(name) ?? '')
+  return time(header) >= time('date') - (performance.now() - started) - 1000
+}
+
 /** Lists header names whose case matters; removed again before sending. */
 const CASE_HEADER = 'x-uploadduck-case'
 /** For requests that the server completes only after moving or checking a lot of data. */
@@ -89,10 +109,13 @@ export class AzureClient {
   readonly endpoint: Endpoint
   readonly authorization: Authorization
   readonly #http: HttpClient
+  /** Repetitions after failures of the connection. */
+  readonly #retries: number
 
   constructor(context: SessionContext, endpoint: Endpoint, authorization: Authorization) {
     this.endpoint = endpoint
     this.authorization = authorization
+    this.#retries = context.options.getNumber('connection.retry', 2)
     this.#http = new HttpClient({
       context,
       authorize: request => this.#authorize(request),
@@ -113,15 +136,26 @@ export class AzureClient {
   url(container = '', key = '', dfs = false): string {
     const base = dfs ? this.endpoint.dfs : this.endpoint.blob
     if (base === undefined) throw new BackendError('unsupported', 'The Data Lake Storage endpoint of this server is unknown')
-    return `${base}/${container}${key && '/' + encodePath(key)}`
+    if (!isAddressable(key) || container === '.' || container === '..') throw new BackendError('invalid-filename', 'Azure Storage cannot address names consisting of dots only', { path: `/${container}/${key}` })
+    // The names of system containers begin with a dollar sign.
+    return `${base}/${encodeURIComponent(container).replace('%24', '$')}${key && '/' + encodePath(key)}`
   }
 
   /** Resolves with the response headers received; the caller consumes the body. */
-  open(request: AzureRequest): Promise<HttpResponse> {
+  async open(request: AzureRequest): Promise<HttpResponse> {
     const { container, key, dfs, headers = {}, ...rest } = request
     // HttpClient lower-cases names, but the service keeps the case of metadata names for display.
     const cased = Object.keys(headers).filter(name => name !== name.toLowerCase())
-    return this.#http.request({ ...rest, url: this.url(container, key, dfs), headers: { ...headers, ...(cased.length > 0 && { [CASE_HEADER]: cased.join(',') }) } })
+    try {
+      // The service never redirects, and whoever does must not get the authorization.
+      return await this.#http.request({ redirect: 'manual', ...rest, url: this.url(container, key, dfs), headers: { ...headers, ...(cased.length > 0 && { [CASE_HEADER]: cased.join(',') }) } })
+    } catch (e) {
+      const error = toBackendError(e), { authorization } = this
+      if (!(rest.body instanceof Readable) || error.status !== 401 || authorization.kind !== 'token') throw error
+      // The content cannot be sent again from here. The transfer repeats it with a new token.
+      await authorization.refresh()
+      throw new BackendError('expired-token', error.message, { status: 401, cause: e })
+    }
   }
 
   /** Discards the response body. */
@@ -131,11 +165,24 @@ export class AzureClient {
     return response
   }
 
+  /** For requests whose repetition would fail after a lost answer. `check` looks for what the request did since `started`. */
+  once(request: AzureRequest, check: (started: number) => Promise<HttpResponse | undefined>): Promise<HttpResponse> {
+    const started = performance.now()
+    return runOnce(() => this.send({ ...request, retries: 0 }), () => check(started), this.#repeat(request))
+  }
+
+  /** Deletes something. When the answer to an earlier attempt got lost, it is fine that nothing is there any more. */
+  remove(request: AzureRequest): Promise<HttpResponse> {
+    return retry(attempt => this.send({ ...request, method: 'DELETE', retries: 0, ...(attempt > 0 && { allow: [404] }) }), this.#repeat(request))
+  }
+
+  #repeat({ signal }: AzureRequest) { return { retries: this.#retries, ...(signal && { signal }) } }
+
   async xml(request: AzureRequest): Promise<XmlNode> { return (await this.open(request)).xml() }
 
   /** Properties of a blob, version or snapshot. */
-  head(name: BlobName, signal?: AbortSignal): Promise<HttpResponse> {
-    return this.send({ method: 'HEAD', container: name.container, key: name.key, query: revisionQuery(name), ...(signal && { signal }) })
+  head(name: BlobName, signal?: AbortSignal, allow?: number[]): Promise<HttpResponse> {
+    return this.send({ method: 'HEAD', container: name.container, key: name.key, query: revisionQuery(name), ...(allow && { allow }), ...(signal && { signal }) })
   }
 
   /** Adds what authorizes `request`; also used for the parts of a batch. */

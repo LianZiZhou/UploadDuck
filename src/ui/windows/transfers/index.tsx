@@ -170,7 +170,7 @@ export function TransfersWindow(_: { id: string; params: WindowParams }) {
           <ComboBox
             value={filter} width={120} title={t('Show')} onChange={v => setFilter(v as TransferFilter)}
             items={[
-              { value: 'all', label: t('All Transfers') }, { value: 'active', label: t('Active') }, { value: 'incomplete', label: t('Incomplete') }, { value: 'complete', label: t('Complete') },
+              { value: 'all', label: t('All Transfers') }, { value: 'active', label: t('Running') }, { value: 'incomplete', label: t('Incomplete') }, { value: 'complete', label: t('Complete') },
               { value: 'download', label: t('Downloads') }, { value: 'upload', label: t('Uploads') }, { value: 'sync', label: t('Synchronizations') }, { value: 'copy', label: t('Copies') },
             ]}
           />

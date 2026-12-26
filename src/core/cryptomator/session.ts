@@ -1,5 +1,5 @@
 import type { PathRef, RemoteItem } from '../contracts/item.ts'
-import type { MultipartFeature, MultipartUpload, OpOptions, Session, SessionFeatures } from '../contracts/session.ts'
+import type { ListOptions, MultipartFeature, MultipartUpload, OpOptions, Session, SessionFeatures } from '../contracts/session.ts'
 import { BackendError } from '../errors.ts'
 import { globToRegExp } from '../util/glob.ts'
 import { isDescendant, isFolder, joinPath } from '../util/paths.ts'
@@ -52,7 +52,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
   const carrier = async (ref: PathRef, options?: OpOptions): Promise<PathRef> => (await carriers(ref, options))[0]!
   const carriers = async (ref: PathRef, options?: OpOptions): Promise<PathRef[]> => {
     const vault = inside(ref)
-    return vault ? operations.located(ref.path, () => operations.carriers(vault, io, ref, options)) : [ref]
+    return vault ? operations.carriers(vault, io, ref, options) : [ref]
   }
   const each = async (ref: PathRef, options: OpOptions | undefined, run: (raw: PathRef) => Promise<void>) => {
     const targets = await carriers(ref, options)
@@ -73,6 +73,8 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
       const vault = inside(ref)
       return vault ? operations.read(vault, io, ref, options) : f.read(ref, options)
     },
+    // Chunks are authenticated one by one, whatever the server or its protocol can tell about ranges.
+    ranges: f.ranges && (async (ref, options) => inside(ref) ? true : f.ranges!(ref, options)),
     write: f.write && (async (ref, source, options) => {
       const vault = inside(ref)
       if (vault) return operations.write(vault, io, ref, source, options)
@@ -207,7 +209,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
     urls: f.urls && (async (item, options) => inside(item) ? [] : f.urls!(item, options)),
     command: f.command && (async (command, onOutput, options) => {
       const vault = options?.cwd && inside(options.cwd)
-      const cwd = vault ? vault.ref((await vault.folder(io, options!.cwd!.path, options)).path, 'directory') : options?.cwd
+      const cwd = vault ? vault.ref((await vault.use(() => vault.folder(io, options!.cwd!.path, options))).path, 'directory') : options?.cwd
       return f.command!(command, onOutput, { ...signalOf(options), ...(cwd && { cwd }) })
     }),
     archive: f.archive && {
@@ -262,11 +264,12 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
     }
   }
 
-  async function *search(directory: PathRef, query: string, options?: OpOptions): AsyncGenerator<RemoteItem[]> {
+  async function *search(directory: PathRef, query: string, options?: ListOptions): AsyncGenerator<RemoteItem[]> {
     const pattern = globToRegExp(query)
     async function *walk(vault: Vault, path: string): AsyncGenerator<RemoteItem[]> {
       const folders: string[] = []
-      for await (const items of vault.list(io, path, options)) {
+      // Nobody concludes from a search that a file is missing.
+      for await (const items of vault.list(io, path, { ...options, onUnreadable: options?.onUnreadable ?? (() => { /* logged */ }) })) {
         folders.push(...items.filter(isFolder).map(i => i.path))
         const found = items.filter(i => pattern.test(i.name))
         if (found.length) yield found
@@ -329,8 +332,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         const vault = owner(upload)
         return vault ? parts.completeUpload(vault, io, upload, uploaded, options) : m.complete(upload, uploaded, options)
       },
-      // Possible without the keys, since nothing is written.
-      abort: async (upload, options) => parts.isEncrypted(upload) ? parts.abortUpload(io, upload, options) : m.abort(upload, options),
+      abort: async (upload, options) => parts.isEncrypted(upload) ? parts.abortUpload(inside(upload.file), io, upload, options) : m.abort(upload, options),
     }
     return wrapped
   }

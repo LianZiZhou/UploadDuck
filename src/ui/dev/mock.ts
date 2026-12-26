@@ -80,7 +80,7 @@ export function createMockBridge(overrides: { engine?: Handlers<EngineMethods>; 
     'bookmarks.remove': async (_s, ids) => { hosts = hosts.filter(h => !ids.includes(h.uuid)); engine.emit('bookmarks.changed', { source: 'bookmarks' }) },
     'bookmarks.reorder': async ids => { hosts = ids.map(id => hosts.find(h => h.uuid === id)!).filter(Boolean) },
     'bookmarks.sort': async by => { hosts = [...hosts].sort((a, b) => String(a[by] ?? '').localeCompare(String(b[by] ?? ''))); engine.emit('bookmarks.changed', { source: 'bookmarks' }) },
-    'bookmarks.importers': async () => [{ id: 'filezilla', name: 'FileZilla', path: 'C:\\Users\\alice\\AppData\\Roaming\\FileZilla\\sitemanager.xml', found: true }, { id: 'winscp', name: 'WinSCP', found: false }], 'bookmarks.hasPassword': async () => false, 'bookmarks.importFrom': async () => ({ added: [], skipped: [{ name: 'Old server', reason: 'The protocol “hsftp” is not supported' }] }),
+    'bookmarks.importers': async () => [{ id: 'filezilla', name: 'FileZilla', path: 'C:\\Users\\alice\\AppData\\Roaming\\FileZilla\\sitemanager.xml', found: true }, { id: 'winscp', name: 'WinSCP', found: false }], 'host.suggest': async () => ({}), 'bookmarks.hasPassword': async () => false, 'bookmarks.favicon': async () => undefined, 'bookmarks.importFrom': async () => ({ added: [], skipped: [{ name: 'Old server', reason: 'The protocol “hsftp” is not supported' }] }),
     'bookmarks.setPassword': async () => {},
     'browser.connect': async (id, h) => { await new Promise(r => setTimeout(r, 150)); const s = state(id, h); states.set(id, s); engine.emit('browser.state', s); return s },
     'browser.disconnect': async id => { states.delete(id); engine.emit('browser.closed', { browser: id }) },

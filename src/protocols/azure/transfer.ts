@@ -5,7 +5,7 @@ import { BackendError, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { createHasher } from '../../core/util/checksum.ts'
-import { emptyStream } from '../../core/util/streams.ts'
+import { abortable, emptyStream } from '../../core/util/streams.ts'
 import { LONG_TIMEOUT, revisionQuery } from './client.ts'
 import type { AzureClient, AzureRequest, BlobName } from './client.ts'
 import { crc64, headerValue, IntegrityStream, sameChecksum } from './integrity.ts'
@@ -32,8 +32,12 @@ export async function readBlob(client: AzureClient, name: BlobName, o: ReadOptio
     if (offset <= size) return emptyStream()
     throw new BackendError('invalid-argument', `The file has only ${size} bytes`, { path: `/${name.container}/${name.key}`, status: 416 })
   }
-  const checksum = checked ? response.header('content-md5') : undefined
   const { body } = response
+  if (range && response.status !== 206) {
+    body.destroy()
+    throw new BackendError('interoperability', 'The server ignored the requested range', { path: `/${name.container}/${name.key}` })
+  }
+  const checksum = checked ? response.header('content-md5') : undefined
   const out = checksum === undefined ? new PassThrough() : new IntegrityStream(checksum)
   const fail = (e: unknown) => out.destroy(signal?.aborted ? new BackendError('canceled') : toBackendError(e, { fallback: 'connection-lost' }))
   body.once('error', fail)
@@ -51,7 +55,11 @@ export class Splitter {
   readonly #md5 = createHash('md5')
   #rest: Uint8Array | undefined
 
-  constructor(source: Readable) { this.#chunks = source[Symbol.asyncIterator]() }
+  constructor(source: Readable, signal?: AbortSignal) {
+    // Failures are seen by whoever reads, but the source may fail while the server is asked something else.
+    source.on('error', () => undefined)
+    this.#chunks = abortable(source, signal)[Symbol.asyncIterator]()
+  }
 
   /** MD5 (hex) of everything that was read. Call once, at the end. */
   md5(): string { return this.#md5.digest('hex') }

@@ -43,6 +43,11 @@ export interface SessionFeatures {
   /** Current attributes, or rejects with `not-found`. */
   stat(path: PathRef, options?: OpOptions): Promise<RemoteItem>
   read(file: PathRef, options?: ReadOptions): Promise<Readable>
+  /**
+   * False when only a complete `read` of `file` can detect damaged data (end-to-end encryption). Downloads then use one
+   * stream and start over instead of resuming. Absent means that ranges are as good as the whole file.
+   */
+  ranges?(file: PathRef, options?: OpOptions): Promise<boolean>
 
   // ---- modification (absent on read-only connections)
   /** Takes files of every size the provider accepts; splits the stream itself where one request is limited. */
@@ -108,6 +113,11 @@ export interface ReadOptions extends OpOptions {
   offset?: number
   /** Number of bytes; undefined reads to the end. */
   length?: number
+  /**
+   * The caller detects damaged data itself. Allows ranges of files for which `SessionFeatures.ranges` is false; they are
+   * refused with `unsupported` otherwise.
+   */
+  unverified?: boolean
 }
 
 export interface WriteAttributes {
@@ -191,8 +201,11 @@ export interface MultipartFeature {
   /** `create` needs `WriteOptions.checksum` of the whole content in this algorithm; the engine calculates it first. */
   readonly checksum?: ChecksumAlgorithm
   create(file: PathRef, options: WriteOptions): Promise<MultipartUpload>
-  /** Pending uploads for `file`, newest first; enables resuming. */
-  pending?(file: PathRef, options?: OpOptions): Promise<MultipartUpload[]>
+  /**
+   * Pending uploads for `file`, newest first; enables resuming. `size` and `modified` describe the local file: where the
+   * server knows them, uploads of another version of the file are left out.
+   */
+  pending?(file: PathRef, options?: OpOptions & Pick<WriteOptions, 'size' | 'modified'>): Promise<MultipartUpload[]>
   /** Uploads part `number` (1-based). `source` yields exactly `size` bytes starting at `offset`. */
   uploadPart(upload: MultipartUpload, number: number, source: Readable, part: PartOptions): Promise<UploadedPart>
   listParts?(upload: MultipartUpload, options?: OpOptions): Promise<UploadedPart[]>

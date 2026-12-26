@@ -1,7 +1,7 @@
 import type { AclEntry, ItemAttributes, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { HttpClient } from '../../core/net/http.ts'
-import { basename, dirname, joinPath, makeItem, normalizePath } from '../../core/util/paths.ts'
+import { basename, dirname, joinPath, makeItem, normalizePath, volumeOf } from '../../core/util/paths.ts'
 import { PAGE_SIZE, pages, parseDate } from './api.ts'
 import type { ApiNode, DeletedNode, NodePermissions, NodeType } from './api.ts'
 
@@ -12,6 +12,8 @@ export interface NodeInfo {
   path: string
   encrypted: boolean
   permissions?: NodePermissions
+  /** Of files, whose content belongs to the id. */
+  size?: number
 }
 
 const ROOT_NODE: NodeInfo = { id: 0, type: 'root', path: '/', encrypted: false }
@@ -53,7 +55,7 @@ export class NodeTree {
   }
 
   remember(path: string, node: ApiNode): NodeInfo {
-    const info: NodeInfo = { id: node.id, type: node.type, path, encrypted: node.isEncrypted === true, ...(node.permissions && { permissions: node.permissions }) }
+    const info: NodeInfo = { id: node.id, type: node.type, path, encrypted: node.isEncrypted === true, ...(node.permissions && { permissions: node.permissions }), ...(node.type === 'file' && node.size !== undefined && { size: node.size }) }
     const key = this.#key(path)
     // The oldest entries go first, so move the entry to the end.
     this.#cache.delete(key)
@@ -94,60 +96,82 @@ export class NodeTree {
   }
 
   async #find(path: string, signal?: AbortSignal): Promise<ApiNode> {
-    const name = basename(path)
+    const name = basename(path), folder: PathRef = { path: dirname(path), type: 'directory' }
     if (ILLEGAL.test(name)) throw notFound(path)
-    return this.with({ path: dirname(path), type: 'directory' }, signal, async parent => {
-      if (parent.type === 'file') throw notFound(path)
-      const search = async (): Promise<ApiNode | undefined> => {
-        let similar: ApiNode | undefined
-        for await (const items of pages<ApiNode>(this.#http, '/nodes', { parent_id: parent.id, filter: `name:${this.#nameFilter}:${name}` }, signal)) {
-          const exact = items.find(n => n.name === name)
-          if (exact) return exact
-          similar ??= items.find(n => n.name.toLowerCase() === name.toLowerCase())
-        }
-        return similar
+    const remembered = this.cached(folder)
+    let node = remembered && await this.#child(remembered, name, signal)
+    // Others may have renamed the folder, so what a remembered one contains only counts when the server confirms the place.
+    if (remembered?.type !== 'root' && !(node && isAt(node, path))) {
+      const parent = await this.resolve(folder, signal)
+      if (parent.id !== remembered?.id) node = await this.#child(parent, name, signal)
+    }
+    if (!node) throw notFound(path)
+    this.remember(path, node)
+    return node
+  }
+
+  /** Undefined when `parent` does not exist or has no such child. */
+  async #child(parent: NodeInfo, name: string, signal?: AbortSignal): Promise<ApiNode | undefined> {
+    if (parent.type === 'file') return undefined
+    const search = async (): Promise<ApiNode | undefined> => {
+      let similar: ApiNode | undefined
+      for await (const items of pages<ApiNode>(this.#http, '/nodes', { parent_id: parent.id, filter: `name:${this.#nameFilter}:${name}` }, signal)) {
+        const exact = items.find(n => n.name === name)
+        if (exact) return exact
+        similar ??= items.find(n => n.name.toLowerCase() === name.toLowerCase())
       }
-      const node = await search().catch(e => {
+      return similar
+    }
+    try {
+      return await search().catch(e => {
         if (this.#nameFilter === 'cn' || !(e instanceof BackendError) || e.code !== 'invalid-argument') throw e
         this.#nameFilter = 'cn'
         return search()
       })
-      if (!node) throw notFound(path)
-      this.remember(path, node)
-      return node
-    })
+    } catch (e) { if (isMissing(e)) return undefined; throw e }
   }
 
-  /** Id and type of `ref`, from the cache when possible. */
+  /**
+   * Id, type and encryption of `ref`. A remembered id is only taken for granted when the caller names it, too. Otherwise the server
+   * is asked whether it still belongs to the path: others may have renamed, moved or encrypted a folder since, and files would
+   * be stored in the wrong place or without encryption.
+   */
   async resolve(ref: PathRef, signal?: AbortSignal): Promise<NodeInfo> {
     if (ref.versionId !== undefined) {
       const node = await this.#deleted(ref.versionId, signal)
       return { id: node.id, type: node.type, path: ref.path, encrypted: node.isEncrypted === true }
     }
     const known = this.cached(ref)
-    if (known) return known
+    if (known && (known.type === 'root' || ref.fileId !== undefined)) return known
+    if (known) {
+      const node = await this.get(known.id, signal).catch(e => { if (isMissing(e)) return undefined; throw e })
+      if (node && isAt(node, ref.path)) return this.remember(ref.path, node)
+      // The change may concern any folder above.
+      this.forget('/' + volumeOf(ref.path))
+    }
     const node = await this.node(ref, signal)
     return this.remember(joinPath(parentOf(node, ref.path), node.name), node)
   }
 
-  /** Runs `work` with the node of `ref`, and once more when the remembered id turns out to be outdated. */
+  /** Runs `work` with the node of `ref`, and once more when the id that the caller knows turns out to be outdated. */
   async with<T>(ref: PathRef, signal: AbortSignal | undefined, work: (node: NodeInfo) => Promise<T>): Promise<T> {
-    const known = this.cached(ref)
-    if (!known) return work(await this.resolve(ref, signal))
+    const known = ref.fileId !== undefined && this.cached(ref) !== undefined
+    const node = await this.resolve(ref, signal)
     // Another client may have replaced the node since.
-    try { return await work(known) } catch (e) {
-      if (known.type === 'root' || !isMissing(e)) throw e
+    try { return await work(node) } catch (e) {
+      if (!known || node.type === 'root' || !isMissing(e)) throw e
       this.forget(ref.path)
-      const node = await this.resolve({ path: ref.path, type: ref.type }, signal)
-      if (node.id === known.id) throw e
-      return work(node)
+      const now = await this.resolve({ path: ref.path, type: ref.type }, signal)
+      if (now.id === node.id) throw e
+      return work(now)
     }
   }
 
   /** The data room that contains `path`, or is `path`. */
   async roomOf(path: string, signal?: AbortSignal): Promise<NodeInfo> {
     for (let p = path; p !== '/'; p = dirname(p)) {
-      const info = await this.resolve({ path: p, type: 'directory' }, signal)
+      const folder: PathRef = { path: p, type: 'directory' }
+      const info = this.cached(folder) ?? await this.resolve(folder, signal)
       if (info.type === 'room') return info
     }
     throw new BackendError('unsupported', 'Only data rooms are possible at the top', { path })
@@ -198,6 +222,8 @@ export class NodeTree {
       ...(node.mediaType && { contentType: node.mediaType }),
       ...(node.createdBy && { owner: userName(node.createdBy) }),
       ...(node.branchVersion !== undefined && { revision: String(node.branchVersion) }),
+      // Every version of a file has an id of its own.
+      ...(!container && { etag: String(node.id) }),
       // The checksum of an encrypted file is that of the encrypted content.
       ...(!container && !node.isEncrypted && /^[0-9a-f]{32}$/i.test(node.hash ?? '') && { checksum: { algorithm: 'md5', hash: node.hash!.toLowerCase() } }),
       ...(p && { readable: p.read, writable: container ? p.create : p.change || p.delete, acl: { entries: this.#acl(p) } }),
@@ -221,6 +247,12 @@ export class NodeTree {
       custom: { 'dracoon.type': node.type, ...(node.isEncrypted && { 'dracoon.encrypted': 'true' }), ...(deleted !== undefined && { 'dracoon.deleted': String(deleted) }) },
     }, { fileId: id, versionId: id })
   }
+}
+
+/** Whether the server has `node` at `path`. */
+function isAt({ name, parentPath }: ApiNode, path: string): boolean {
+  const fold = (s: string) => s.normalize('NFC').toLowerCase()
+  return fold(name) === fold(basename(path)) && (parentPath === undefined || fold(normalizePath(parentPath)) === fold(dirname(path)))
 }
 
 /** Folder of a node: that of `path` in the spelling of the caller, unless the node was moved. */

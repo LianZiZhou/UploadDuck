@@ -15,6 +15,10 @@ const MAX_PAUSE = 5 * 60_000
 const BATCH_SIZE = 20
 export const REDIRECTS = [301, 302, 303, 307, 308]
 
+export interface GraphRequest extends HttpRequest {
+  /** Used instead of `signal` for steps that must not be left half done: ends the pauses after refusals, but no request. */
+  pauseSignal?: AbortSignal
+}
 export interface TokenSource { get(): Promise<string>; refresh(): Promise<void> }
 export interface BatchRequest { method: string; url: string; headers?: Record<string, string>; body?: unknown }
 /** `error` is set when this single request failed. */
@@ -50,9 +54,9 @@ export class GraphClient {
     })
   }
 
-  request(request: HttpRequest): Promise<HttpResponse> { return this.#run(this.#graph, request) }
+  request(request: GraphRequest): Promise<HttpResponse> { return this.#run(this.#graph, request) }
 
-  async json<T>(request: HttpRequest): Promise<T> { return (await this.request(request)).json<T>() }
+  async json<T>(request: GraphRequest): Promise<T> { return (await this.request(request)).json<T>() }
 
   async send(request: HttpRequest): Promise<HttpResponse> { const response = await this.request(request); await response.discard(); return response }
 
@@ -134,12 +138,12 @@ export class GraphClient {
    * Other temporary failures are only repeated for GET, or as often as the request allows: a lost reply does not tell
    * whether a change was made.
    */
-  async #run(client: HttpClient, request: HttpRequest): Promise<HttpResponse> {
+  async #run(client: HttpClient, { pauseSignal, ...request }: GraphRequest): Promise<HttpResponse> {
     const replayable = !(request.body instanceof Readable)
     const retries = request.retries ?? ((request.method ?? 'GET') === 'GET' ? this.#context.options.getNumber('connection.retry', 1) : 0)
     const origin = /^https?:/i.test(String(request.url)) ? new URL(request.url).origin : this.#origin
     for (let throttled = 0, failed = 0; ;) {
-      await this.#pause(origin, request.signal)
+      await this.#pause(origin, pauseSignal ?? request.signal)
       try {
         return await client.request({ ...request, retries: 0 })
       } catch (e) {

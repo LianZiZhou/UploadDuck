@@ -16,8 +16,8 @@ export function keyTexts(category: ProtocolDescriptor['category']): { label: str
 }
 
 /** Local file or folder: the path can be typed, chosen or cleared. */
-export function PathField({ value, onChange, title, directory, filters, placeholder, disabled }: {
-  value: string; onChange: (path: string) => void; title: string; directory?: boolean; filters?: FileFilter[]; placeholder?: string; disabled?: boolean
+export function PathField({ value, onChange, title, directory, filters, placeholder, disabled, className }: {
+  value: string; onChange: (path: string) => void; title: string; directory?: boolean; filters?: FileFilter[]; placeholder?: string; disabled?: boolean; className?: string
 }) {
   async function browse() {
     try {
@@ -30,7 +30,7 @@ export function PathField({ value, onChange, title, directory, filters, placehol
   }
   return (
     <div className="ud-row">
-      <div className="ud-grow"><TextBox value={value} onChange={onChange} disabled={disabled} width="100%" placeholder={placeholder ?? t('None')} /></div>
+      <div className="ud-grow"><TextBox className={className} value={value} onChange={onChange} disabled={disabled} width="100%" placeholder={placeholder ?? t('None')} /></div>
       <Button label={t('Browse...')} disabled={disabled} onClick={() => void browse()} />
     </div>
   )

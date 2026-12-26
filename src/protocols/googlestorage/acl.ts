@@ -91,9 +91,9 @@ export function readPolicy(api: StorageApi, bucket: string, signal?: AbortSignal
   return api.json<Policy>({ url: `${bucketUrl(bucket)}/iam`, query: { optionsRequestedPolicyVersion: POLICY_VERSION }, buckets: [bucket], ...withSignal(signal) })
 }
 
-/** The `etag` of the policy that was read makes the server reject the change when somebody else was faster. */
+/** The `etag` of the policy that was read makes the server reject the change when somebody else was faster. Callers repeat both. */
 export async function writePolicy(api: StorageApi, bucket: string, policy: Policy, bindings: PolicyBinding[], signal?: AbortSignal): Promise<void> {
-  await api.send({ method: 'PUT', url: `${bucketUrl(bucket)}/iam`, json: { version: POLICY_VERSION, etag: policy.etag, bindings }, buckets: [bucket], ...withSignal(signal) })
+  await api.send({ method: 'PUT', url: `${bucketUrl(bucket)}/iam`, json: { version: POLICY_VERSION, etag: policy.etag, bindings }, buckets: [bucket], retries: 0, ...withSignal(signal) })
 }
 
 async function readIamAcl(api: StorageApi, bucket: string, signal?: AbortSignal): Promise<Acl> {
@@ -103,7 +103,6 @@ async function readIamAcl(api: StorageApi, bucket: string, signal?: AbortSignal)
 
 async function writeIamAcl(api: StorageApi, bucket: string, acl: Acl, signal?: AbortSignal): Promise<void> {
   if (acl.canned) throw new BackendError('unsupported', 'Predefined access control lists are not available with uniform bucket-level access')
-  const policy = await readPolicy(api, bucket, signal)
   const members = new Map<string, Set<string>>()
   for (const entry of acl.entries) {
     if (entry.editable === false) continue
@@ -112,8 +111,11 @@ async function writeIamAcl(api: StorageApi, bucket: string, acl: Acl, signal?: A
     members.set(entry.role, set.add(toMember(entry)))
   }
   if (!members.size) throw new BackendError('invalid-argument', 'This would remove all permanent access to the bucket, including your own')
-  const conditional = (policy.bindings ?? []).filter(b => b.condition)
-  await writePolicy(api, bucket, policy, [...conditional, ...[...members].map(([role, set]) => ({ role, members: [...set] }))], signal)
+  await api.repeat(async () => {
+    const policy = await readPolicy(api, bucket, signal)
+    const conditional = (policy.bindings ?? []).filter(b => b.condition)
+    await writePolicy(api, bucket, policy, [...conditional, ...[...members].map(([role, set]) => ({ role, members: [...set] }))], signal)
+  }, signal)
 }
 
 // ---- feature
@@ -163,13 +165,15 @@ export async function grantRead(api: StorageApi, item: PathRef, entity: string, 
 }
 
 /** Adds a principal to a role of the bucket, unless it already has it. */
-export async function grantRole(api: StorageApi, bucket: string, role: string, member: string, signal?: AbortSignal): Promise<void> {
-  const policy = await readPolicy(api, bucket, signal)
-  const bindings = policy.bindings ?? []
-  const binding = bindings.find(b => b.role === role && !b.condition)
-  if (binding?.members.includes(member)) return
-  const changed = binding ? bindings.map(b => b === binding ? { ...b, members: [...b.members, member] } : b) : [...bindings, { role, members: [member] }]
-  await writePolicy(api, bucket, policy, changed, signal)
+export function grantRole(api: StorageApi, bucket: string, role: string, member: string, signal?: AbortSignal): Promise<void> {
+  return api.repeat(async () => {
+    const policy = await readPolicy(api, bucket, signal)
+    const bindings = policy.bindings ?? []
+    const binding = bindings.find(b => b.role === role && !b.condition)
+    if (binding?.members.includes(member)) return
+    const changed = binding ? bindings.map(b => b === binding ? { ...b, members: [...b.members, member] } : b) : [...bindings, { role, members: [member] }]
+    await writePolicy(api, bucket, policy, changed, signal)
+  }, signal)
 }
 
 export function aclFeature(api: StorageApi): AclFeature {

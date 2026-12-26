@@ -1,7 +1,7 @@
 import type { OptionReader, PathRef } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { basename, dirname } from '../../core/util/paths.ts'
-import { DRIVES, FILES, isNotFound, quote } from './api.ts'
+import { DRIVES, FILES, isNotFound, quote, reasonOf } from './api.ts'
 import type { DriveApi } from './api.ts'
 import type { DriveCache } from './cache.ts'
 import { documentViews } from './documents.ts'
@@ -44,6 +44,8 @@ export interface Scope { q: string; corpus: Corpus; ids?: string[]; accept?(file
 
 export const DRIVE_FIELDS = 'id,name,createdTime,hidden,capabilities(canAddChildren,canListChildren)'
 
+const RESERVED_IDS = 100
+
 /** Maps paths to Drive ids. */
 export class DriveTree {
   readonly api: DriveApi
@@ -61,14 +63,45 @@ export class DriveTree {
     this.viewOf = documentViews(options)
   }
 
-  async get(id: string, signal?: AbortSignal): Promise<DriveFile> {
-    const file = await this.api.json<DriveFile>({ url: `${FILES}/${encodeURIComponent(id)}`, query: { fields: FILE_FIELDS, supportsAllDrives: true }, ids: [id], ...(signal && { signal }) })
+  async get(id: string, signal?: AbortSignal, fields = FILE_FIELDS): Promise<DriveFile> {
+    const file = await this.api.json<DriveFile>({ url: `${FILES}/${encodeURIComponent(id)}`, query: { fields, supportsAllDrives: true }, ids: [id], ...(signal && { signal }) })
     this.cache.keep(file)
     return file
   }
 
+  /**
+   * Id for a new file or folder at `path`. The server creates it only once, however often the request is sent. Should its outcome
+   * stay unknown, the next attempt finds the file by this id, even while lists do not contain it.
+   */
+  async reserve(path: string | undefined, signal?: AbortSignal): Promise<string> {
+    const { ids } = this.cache
+    if (!ids.length) ids.push(...(await this.api.json<{ ids: string[] }>({ url: `${FILES}/generateIds`, query: { count: RESERVED_IDS, fields: 'ids' }, ...(signal && { signal }) })).ids)
+    const id = ids.pop()!
+    if (path !== undefined) this.cache.remember(path, id)
+    return id
+  }
+  /** Sends the request that creates the file with the reserved `id`. */
+  create(id: string, send: () => Promise<DriveFile>, signal?: AbortSignal, fields?: string): Promise<DriveFile> {
+    return this.api.once(send, () => this.get(id, signal, fields), signal)
+  }
+
   /** Pages of files matching a query. */
   async *files(scope: Scope, signal?: AbortSignal): AsyncGenerator<DriveFile[]> {
+    const drive = scope.corpus.driveId as string | undefined
+    const { foreignDrives } = this.cache
+    if (drive === undefined || foreignDrives.has(drive)) return void (yield* this.#pages(drive === undefined ? scope : { ...scope, corpus: corpusOf({}) }, signal))
+    let started = false
+    try {
+      for await (const page of this.#pages(scope, signal)) { started = true; yield page }
+    } catch (e) {
+      // Only members can search a shared drive, but others may have access to single folders in it.
+      if (started || !(isNotFound(e) || reasonOf(e) === 'teamDriveMembershipRequired')) throw e
+      yield* this.#pages({ ...scope, corpus: corpusOf({}) }, signal)
+      foreignDrives.add(drive)
+    }
+  }
+
+  async *#pages(scope: Scope, signal?: AbortSignal): AsyncGenerator<DriveFile[]> {
     const { q, corpus, ids, accept } = scope
     const pageSize = Math.min(1000, Math.max(1, Math.trunc(this.options.getNumber('googledrive.list.limit', 1000))))
     const pages = this.api.pages<DriveFile>('files', FILE_FIELDS, { url: FILES, query: { q, pageSize, supportsAllDrives: true, ...corpus }, ...(ids && { ids }), ...(signal && { signal }) })
@@ -188,11 +221,11 @@ export class DriveTree {
     return folder
   }
 
-  /** Target of a shortcut, or the file itself. */
-  async follow(file: DriveFile, signal?: AbortSignal): Promise<DriveFile> {
+  /** Target of a shortcut, or the file itself. `fresh` does not accept remembered properties. */
+  async follow(file: DriveFile, signal?: AbortSignal, fresh = false): Promise<DriveFile> {
     if (file.mimeType !== SHORTCUT) return file
     const id = file.shortcutDetails?.targetId
-    const known = id === undefined ? undefined : this.cache.file(id)
+    const known = id === undefined || fresh ? undefined : this.cache.file(id)
     if (known) return known
     try {
       if (id !== undefined) return await this.get(id, signal)

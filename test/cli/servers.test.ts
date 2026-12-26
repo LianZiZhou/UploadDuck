@@ -1,9 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { startProvider } from '../core/auth/provider.ts'
-import { bundle, converse, createHome, python, startFtp, startS3, startSftp, startWebdav } from './support.ts'
+import { bundle, converse, createHome, python, runInside, startFtp, startS3, startSftp, startWebdav } from './support.ts'
 import type { Home, PythonServer } from './support.ts'
 
 /** Amazon S3 without encryption, for moto. */
@@ -15,6 +19,21 @@ const PROFILE = `<?xml version="1.0" encoding="UTF-8"?>
 <key>Default Hostname</key><string>127.0.0.1</string><key>Default Port</key><string>PORT</string>
 <key>Properties</key><dict><key>s3.bucket.virtualhost.disable</key><string>true</string></dict>
 </dict></plist>`
+
+/** Creates a distribution and prints its id, or prints the invalidated paths of one. */
+const CLOUDFRONT = `import boto3, sys
+url, action, value = sys.argv[1:]
+client = boto3.client('cloudfront', endpoint_url=url, region_name='us-east-1', aws_access_key_id='x', aws_secret_access_key='x')
+if action == 'paths':
+    batches = client.list_invalidations(DistributionId=value)['InvalidationList'].get('Items', [])
+    print(' '.join(sorted(p for b in batches for p in client.get_invalidation(DistributionId=value, Id=b['Id'])['Invalidation']['InvalidationBatch']['Paths']['Items'])))
+else:
+    amazon = value.endswith('.amazonaws.com')
+    origin = {'S3OriginConfig': {'OriginAccessIdentity': ''}} if amazon else {'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'https-only'}}
+    print(client.create_distribution(DistributionConfig={'CallerReference': value, 'Comment': '', 'Enabled': True,
+        'Origins': {'Quantity': 1, 'Items': [{'Id': 'o', 'DomainName': value, **origin}]},
+        'DefaultCacheBehavior': {'TargetOriginId': 'o', 'ViewerProtocolPolicy': 'allow-all', 'MinTTL': 0, 'ForwardedValues': {'QueryString': False, 'Cookies': {'Forward': 'none'}}}})['Distribution']['Id'])`
+const boto = (...args: string[]) => execFileSync(python!, ['-c', CLOUDFRONT, ...args], { env: { ...process.env, AWS_CONFIG_FILE: 'none', AWS_SHARED_CREDENTIALS_FILE: 'none' } }).toString().trim()
 
 describe.skipIf(!python)('uduck with other servers', () => {
   let cli: string, sftp: PythonServer, ftp: PythonServer, dav: PythonServer, s3: PythonServer, home: Home
@@ -64,13 +83,28 @@ describe.skipIf(!python)('uduck with other servers', () => {
     expect(existsSync(join(home.path, 'support', 'Profiles', 'moto.cyberduckprofile'))).toBe(false)
   })
 
-  it('sets metadata and access of uploads from the environment', async () => {
-    expect((await inS3(['--mkdir', 'moto:/meta/'])).code).toBe(0)
+  it('sets region, metadata and access', async () => {
+    expect((await inS3(['--mkdir', 'moto:/meta/', '--region', 'eu-central-1'])).code).toBe(0)
+    expect(await (await fetch(`http://127.0.0.1:${s3.port}/meta?location`)).text()).toContain('eu-central-1')
     home.file('feed', '<a/>')
     expect((await inS3(['--upload', 'moto:/meta/', 'feed'], { 's3.metadata.default': 'Content-Type=application/xml', 's3.acl.default': 'public-read' })).code).toBe(0)
     const response = await fetch(`http://127.0.0.1:${s3.port}/meta/feed`)
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toBe('application/xml')
+  })
+
+  it('leaves previous versions in a bucket that keeps them', async () => {
+    expect((await inS3(['--mkdir', 'moto:/versions/'])).code).toBe(0)
+    const bucket = `http://127.0.0.1:${s3.port}/versions`
+    await fetch(bucket + '?versioning', { method: 'PUT', body: '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' })
+    home.file('a.txt', 'a'); home.file('b.txt', 'b')
+    expect((await inS3(['--upload', 'moto:/versions/', 'a.txt', 'b.txt'])).code).toBe(0)
+    expect((await inS3(['--delete', 'moto:/versions/a.txt'])).code).toBe(0)
+    expect((await inS3(['--delete', 'moto:/versions/b*'])).code).toBe(0)
+    expect((await inS3(['--list', 'moto:/versions/'])).stdout).toBe('')
+    const versions = await (await fetch(bucket + '?versions')).text()
+    expect(versions.match(/<DeleteMarker>/g)).toHaveLength(2)
+    expect(versions.match(/<Version>/g)).toHaveLength(2)
   })
 
   it('copies between two servers, each with its own password', async () => {
@@ -99,6 +133,46 @@ describe.skipIf(!python)('uduck with other servers', () => {
     expect(result.stderr).toContain('no content delivery network')
   })
 
+  it('invalidates files in CloudFront', async () => {
+    // Everything that is meant for Amazon ends up at moto, which also shows that the proxy of the environment is used.
+    const targets: string[] = []
+    const proxy = createServer().on('connect', (request, client: Socket, head: Buffer) => {
+      targets.push(request.url!)
+      const upstream = connect(s3.port, '127.0.0.1', () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); upstream.write(head); client.pipe(upstream).pipe(client) })
+      for (const socket of [client, upstream]) socket.on('error', () => { client.destroy(); upstream.destroy() })
+    })
+    await new Promise<void>(done => proxy.listen(0, '127.0.0.1', done))
+    try {
+      const moto = `http://127.0.0.1:${s3.port}`
+      const id = boto(moto, 'create', 'site.s3.amazonaws.com')
+      const file = home.file('aws.cyberduckprofile', PROFILE.replace('PORT', '80').replace('<string>127.0.0.1</string>', '<string>s3.amazonaws.com</string>'))
+      const env = { UDUCK_PASSWORD: 'k', http_proxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`, UPLOADDUCK_CONNECTION_PROXY_ENABLE: 'true', UPLOADDUCK_S3_CLOUDFRONT_ENDPOINT: moto }
+      const run = (...args: string[]) => home.run(['--profile', file, '-u', 'AKIDEXAMPLE', ...args], { env })
+      expect((await run('--mkdir', 'moto:/site/')).code).toBe(0)
+      for (const path of ['moto:/site/index.html', 'moto:/site/css/']) expect(await run('--purge', path)).toMatchObject({ code: 0, stdout: '' })
+      expect(boto(moto, 'paths', id)).toBe('/css/* /index.html')
+      expect(new Set(targets.map(t => t.replace(/^.*(amazonaws\.com:80)$/, '$1')))).toEqual(new Set(['amazonaws.com:80']))
+      expect((await run('--mkdir', 'moto:/other/')).code).toBe(0)
+      const none = await run('--purge', 'moto:/other/')
+      expect(none.code).toBe(5)
+      expect(none.stderr).toContain('There is no distribution')
+      expect((await run('--purge', 'moto:/')).code).toBe(2)
+    } finally { proxy.close(); proxy.closeAllConnections() }
+  })
+
+  it('invalidates files of a web server behind CloudFront, below the folder of its bookmark', async () => {
+    const moto = `http://127.0.0.1:${s3.port}`, id = boto(moto, 'create', 'www.example.net')
+    const bookmarks = join(home.path, 'support', 'Bookmarks')
+    mkdirSync(bookmarks)
+    writeFileSync(join(bookmarks, 'web.duck'), `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>${Object.entries({
+      'Protocol': 'ftp', 'UUID': 'web', 'Hostname': '127.0.0.1', 'Port': ftp.port, 'Username': 'duck', 'Path': '/htdocs', 'Web URL': 'https://www.example.net/',
+    }).map(([k, v]) => `<key>${k}</key><string>${v}</string>`).join('')}</dict></plist>`)
+    const secrets = new Map([[`UploadDuck: ftp://127.0.0.1:${ftp.port}|duck`, 'quack']])
+    const { code, messages } = await runInside(home, ['--purge', `ftp://127.0.0.1:${ftp.port}/htdocs/css/`, '-y'], { secrets, answers: ['AKIDEXAMPLE', 'secret-key'], env: { UPLOADDUCK_S3_CLOUDFRONT_ENDPOINT: moto } })
+    expect(code, messages.join('\n')).toBe(0)
+    expect(boto(moto, 'paths', id)).toBe('/css/*')
+  })
+
   describe('vaults written by Cryptomator', () => {
     const passphrase = { UDUCK_VAULT_PASSPHRASE: 'correct horse battery staple' }
     beforeAll(async () => {
@@ -120,6 +194,14 @@ describe.skipIf(!python)('uduck with other servers', () => {
       expect((await inS3(['--list', 'moto:/vaults/my vault/*.bin'], passphrase)).stdout).toContain('70000.bin\n')
     })
 
+    it('are not left out by mistake', async () => {
+      home.file('a.txt', 'a')
+      const outside = await inS3(['--upload', 'moto:/vaults/other/', 'a.txt', '--vault', '/vaults/my vault/'], passphrase)
+      expect(outside.code).toBe(2)
+      expect(outside.stderr).toContain('is not in the vault')
+      expect((await inS3(['--list', 'moto:/vaults/'], passphrase)).stdout).toBe('my vault/\n')
+    })
+
     it('receive encrypted files, also in folders inside of them', async () => {
       home.file('secret plan.txt', 'plan')
       expect((await inS3(['--upload', 'moto:/vaults/my vault/nested/', 'secret plan.txt'], passphrase)).code).toBe(0)
@@ -133,7 +215,7 @@ describe.skipIf(!python)('uduck with other servers', () => {
 
     it('stay closed without the right passphrase, and nothing is stored in the clear', async () => {
       home.file('leak.txt', 'leak')
-      for (const env of [{}, { UDUCK_VAULT_PASSPHRASE: 'wrong-phrase' }]) {
+      for (const env of [{}, { UDUCK_VAULT_PASSPHRASE: 'wrong-phrase' }] as Record<string, string>[]) {
         for (const args of [['--list', 'moto:/vaults/my vault/'], ['--upload', 'moto:/vaults/my vault/nested/', 'leak.txt'], ['--upload', 'moto:/vaults/my vault/', 'leak.txt']]) {
           const result = await inS3(args, env)
           expect(result, args.join(' ')).toMatchObject({ code: 4, stdout: '' })
@@ -147,6 +229,36 @@ describe.skipIf(!python)('uduck with other servers', () => {
     })
   })
 
+  it('refuses an unknown certificate, unless told otherwise', async () => {
+    const secure = await startFtp({ tls: 'explicit' })
+    try {
+      writeFileSync(join(secure.root, 'a.txt'), 'a')
+      const args = ['--list', `ftps://duck@127.0.0.1:${secure.port}/`], env = { UDUCK_PASSWORD: 'quack' }
+      const refused = await home.run(args, { env })
+      expect(refused).toMatchObject({ code: 4, stdout: '' })
+      expect(refused.stderr).toMatch(/self-signed[\s\S]*SHA-256/)
+      const accepted = await home.run([...args, '-y'], { env })
+      expect(accepted).toMatchObject({ code: 0, stdout: 'a.txt\n' })
+      expect(accepted.stderr).toContain('may not be the one it claims to be')
+      // Not for good: the next run asks again.
+      expect((await home.run(args, { env })).code).toBe(4)
+      expect((await converse(home, args, [['SHA-256[\\s\\S]*Choice \\[n\\]:', 'y\r']], { env })).code).toBe(0)
+      expect(await home.run(args, { env })).toMatchObject({ code: 0, stdout: 'a.txt\n' })
+    } finally { await secure.stop() }
+  })
+
+  it('lets several runs share the files of the application', async () => {
+    const base = `ftp://duck@127.0.0.1:${ftp.port}/shared`
+    mkdirSync(join(ftp.root, 'shared'))
+    const names = Array.from({ length: 6 }, (_, i) => `n${i}.txt`)
+    for (const name of names) home.file(name, name)
+    const results = await Promise.all(names.map(name => home.run(['--upload', base + '/', name, '-y'], { env: { UDUCK_PASSWORD: 'quack' } })))
+    expect(results.map(r => r.code)).toEqual(names.map(() => 0))
+    expect(names.map(name => readFileSync(join(ftp.root, 'shared', name), 'utf8'))).toEqual(names)
+    // No run leaves its transfer behind in the list of the application.
+    expect(readdirSync(join(home.path, 'support', 'Transfers')).filter(n => n !== 'uploads')).toEqual([])
+  })
+
   it('signs in through the browser', async () => {
     const provider = await startProvider()
     try {
@@ -157,8 +269,8 @@ describe.skipIf(!python)('uduck with other servers', () => {
       ].join('')))
       const args = ['--profile', file, '--list', 'moto:/']
       // Follows the redirect like a browser after the user has agreed.
-      const browser = home.file('browser.cjs', 'fetch(process.argv.at(-1))')
-      const opened = await converse(home, args, [], { env: { BROWSER: `"${process.execPath}" "${browser}"` } })
+      const browser = home.file('browser.py', 'import sys, urllib.request\nurllib.request.urlopen(sys.argv[1]).read()\n')
+      const opened = await converse(home, args, [], { env: { BROWSER: `"${python}" "${browser}"` } })
       expect(opened.output).toContain('/authorize?tenant=a%20b')
       expect(opened.code).toBe(0)
       expect(provider.count('authorization_code')).toBe(1)

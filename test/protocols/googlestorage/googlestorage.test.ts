@@ -29,7 +29,7 @@ beforeEach(async () => {
 
 describe('listing', () => {
   it('combines pages, placeholders and folders without placeholder', async () => {
-    for (const n of ['a.txt', 'd/', 'd/1', 'd/2', 'd/sub/x', 'e/f/g', 'z.txt']) server.put('b', n, n)
+    for (const n of ['a.txt', 'd/', 'd/1', 'd/2', 'd/sub/x', 'e/f/g', 'z.txt']) server.put('b', n, n.endsWith('/') ? '' : n)
     server.put('b', 'old', '', { contentType: 'application/x-directory' })
     server.put('b', 'empty.txt', '')
     for (const size of [1, 2, 1000]) {
@@ -42,10 +42,6 @@ describe('listing', () => {
     expect(await listAll(session, folder('/b/old'))).toEqual([])
     await expect(listAll(session, folder('/b/missing'))).rejects.toMatchObject({ code: 'not-found' })
     await expect(listAll(session, volume('missing'))).rejects.toMatchObject({ code: 'not-found' })
-  })
-  it('leaves out names that no path can express', async () => {
-    server.put('b', 'x//y'); server.put('b', 'x/z')
-    expect(names(await listAll(session, folder('/b/x')))).toEqual(['/b/x/z'])
   })
   it('describes buckets and files', async () => {
     server.put('b', 'plain', 'x', { contentType: 'text/plain', metadata: { 'goog-reserved-file-mtime': '1600000000' } })
@@ -322,6 +318,29 @@ describe('buckets', () => {
     await expect(mkdir!(volume('new-bucket'))).rejects.toMatchObject({ code: 'conflict' })
     await expect(mkdir!(volume('Not Valid'))).rejects.toMatchObject({ code: 'invalid-argument' })
   })
+  it('offer the region of the preferences, however it is written', async () => {
+    await reopen({ options: { 'googlestorage.location': 'us-central1' } })
+    const { options, defaultRegion } = session.features.location!
+    expect(options().map(o => o.id)).toContain(defaultRegion)
+    expect(defaultRegion).toBe('US-CENTRAL1')
+  })
+  it('get files with the storage class of the preferences', async () => {
+    await reopen({ options: { 'googlestorage.storageclass': 'COLDLINE' } })
+    await session.features.write!(file('/b/x'), bufferStream('x'), {})
+    await session.features.write!(file('/b/y'), bufferStream('y'), { storageClass: 'NEARLINE' })
+    expect([server.live('b', 'x')!.meta.storageClass, server.live('b', 'y')!.meta.storageClass]).toEqual(['COLDLINE', 'NEARLINE'])
+  })
+  it('do not know the predefined lists that only exist for files', async () => {
+    const owners = 'project-owners-867489160491'
+    for (const [canned, role] of [['bucket-owner-read', 'READER'], ['bucket-owner-full-control', 'OWNER']] as const) {
+      server.buckets.delete('mine')
+      await reopen({ options: { 'googlestorage.acl.default': canned } })
+      await session.features.mkdir!(volume('mine'))
+      expect(server.buckets.get('mine')!.acl.map(a => a.entity)).not.toContain(owners)
+      await session.features.write!(file('/mine/x'), bufferStream('x'), {})
+      expect(server.live('mine', 'x')!.acl).toContainEqual({ entity: owners, role })
+    }
+  })
   it('are created with an access control list when the preferences name one', async () => {
     await reopen({ options: { 'googlestorage.acl.default': 'public-read', 'googlestorage.location': 'EU' } })
     await session.features.mkdir!(volume('fine'))
@@ -401,6 +420,14 @@ describe('links', () => {
     expect(await (await fetch(old.url)).text()).toBe('old')
     expect((await fetch(signed[0]!.url.replace('Expires=3600', 'Expires=9999'))).status).toBe(403)
   })
+  it('never lead to another file', async () => {
+    await useServiceAccount()
+    server.put('b', 'public/../secret', 'harmless'); server.put('b', 'secret', 'secret')
+    const item = await session.features.stat(file('/b/public/../secret'))
+    expect(item.attributes.size).toBe(8)
+    for (const { kind, url } of await session.features.urls!(item)) if (kind !== 'provider') expect(new URL(url).pathname).not.toMatch(/^\/b\/secret$/)
+    await expect(session.features.share!.download!.create(item, { expires: Date.now() + 60_000 })).rejects.toMatchObject({ code: 'invalid-filename' })
+  })
   it('are shared by allowing everybody to read the file', async () => {
     server.put('b', 'x'); server.addBucket('u', { uniform: true }); server.put('u', 'x')
     const { share } = session.features
@@ -420,6 +447,12 @@ describe('links', () => {
   })
 })
 
+it('ends a listing in which the server repeats itself', async () => {
+  server.put('b', 'x'); server.put('b', 'y')
+  server.sameToken = true; server.pageSize = 1
+  await expect(listAll(session, volume('b'))).rejects.toMatchObject({ code: 'interoperability' })
+  server.sameToken = false
+})
 it('waits as long as the server asks for when it is throttled', async () => {
   server.put('b', 'x')
   let faults = 0

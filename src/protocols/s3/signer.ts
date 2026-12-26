@@ -39,7 +39,7 @@ export interface SignV4Options {
   date?: Date
   /** Hex SHA-256 of the body, `UNSIGNED-PAYLOAD` or a `STREAMING-...` constant. Defaults to an existing content hash header, then to the hash of `body`. */
   payloadHash?: string
-  /** Send the content hash as header. Default: only for object storage (`s3`, `storage`), which requires it. */
+  /** Send the content hash as header. Default: only for object storage (`s3`, `s3-outposts`, `storage`, ...), which requires it. */
   contentHashHeader?: boolean
   /** Object storage signs the path as sent; all other services collapse slashes and encode it once more. */
   encodePathTwice?: boolean
@@ -126,7 +126,7 @@ function prepare(options: SignV4Options): Prepared {
   const dialect = options.dialect ?? AWS4
   const date = amzDate(options.date ?? new Date())
   const day = date.slice(0, 8)
-  const objectStorage = options.service === 's3' || options.service === 'storage'
+  const objectStorage = /^(?:s3|s3-outposts|s3-object-lambda|storage)$/.test(options.service)
   return {
     dialect, date, objectStorage,
     scope: `${day}/${options.region}/${options.service}/${dialect.terminator}`,

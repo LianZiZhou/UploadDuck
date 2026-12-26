@@ -7,12 +7,20 @@ import { isNavigable } from './items.ts'
 export type Pane = 'files' | 'bookmarks' | 'history' | 'bonjour'
 /** Everything that decides whether a command can be used right now. */
 export interface CommandContext {
+  /** Tells whether the files still belong to the open connection. */
+  connectionId: number
   pane: Pane
   connected: boolean
   busy: boolean
   workdir?: PathRef
   /** Folder that receives new files. */
   target?: PathRef
+  /** Unlocked vault that contains `workdir`. */
+  vault?: PathRef
+  /** `workdir`, when it is a vault that was not unlocked. */
+  lockedVault?: PathRef
+  /** Support for Cryptomator is switched on. */
+  vaults: boolean
   descriptor?: ProtocolDescriptor
   capabilities?: Capabilities
   /** Selected files; empty while bookmarks are shown. */
@@ -48,6 +56,8 @@ export function isEnabled(id: string, c: CommandContext): boolean {
   if (c.pane !== 'files' && NEEDS_FILES.has(id)) return false
   // Without a selection it shows the current folder.
   if (id === 'file.info' && !c.selection.length) return c.connected && c.pane === 'files'
+  if (id === 'file.lockVault' && !c.selection.length) return c.connected && c.pane === 'files' && c.vault !== undefined
+  if (id === 'file.unlockVault' && !c.selection.length) return c.connected && c.pane === 'files' && c.vaults && c.lockedVault !== undefined
   for (const need of spec.needs ?? []) {
     if (need === 'connection' && !c.connected) return false
     if (need === 'selection' && !c.selection.length) return false
@@ -61,9 +71,12 @@ export function isEnabled(id: string, c: CommandContext): boolean {
   const old = c.selection.some(i => i.attributes.previousVersion || i.attributes.deleteMarker)
   switch (id) {
     case 'file.newFile': return filesAllowed(c.target, c.descriptor)
+    case 'file.newVault': return c.vaults
     case 'file.upload': return filesAllowed(c.target, c.descriptor)
     case 'file.newSymlink': case 'file.duplicate': return !volumes && !old
     case 'file.rename': return !old
+    case 'file.unlockVault': return c.selection[0]?.attributes.custom?.vault === 'locked'
+    case 'file.lockVault': return c.selection[0]?.attributes.custom?.vault === 'unlocked'
     case 'file.edit': case 'file.editWith': return !c.selection.some(i => i.attributes.deleteMarker)
     case 'file.revert': return c.selection.length > 0 && c.selection.every(i => i.attributes.previousVersion && !i.attributes.deleteMarker)
     case 'file.restore': return c.selection.every(i => i.type === 'file')
@@ -76,6 +89,7 @@ export function isEnabled(id: string, c: CommandContext): boolean {
     // Local files on the clipboard are only known after asking the system.
     case 'edit.paste': return c.connected && !!c.capabilities?.write && filesAllowed(c.target, c.descriptor)
     case 'edit.selectAll': return c.pane !== 'files' || c.connected
+    case 'view.encoding': return !!c.descriptor?.encodingConfigurable
     case 'go.back': return c.canBack
     case 'go.forward': return c.canForward
     case 'go.up': return !!c.workdir && c.workdir.path !== '/'
@@ -84,6 +98,8 @@ export function isEnabled(id: string, c: CommandContext): boolean {
     case 'go.terminal': return !!c.descriptor?.schemes.some(s => s === 'sftp' || s === 'ssh')
     case 'bookmark.edit': return c.bookmarks.length === 1 && c.pane === 'bookmarks'
     case 'bookmark.delete': return c.pane !== 'bonjour'
+    // The engine only knows the files of bookmarks.
+    case 'bookmark.export': return c.pane === 'bookmarks'
     case 'help.help': return !!c.helpUrl
     default: return true
   }

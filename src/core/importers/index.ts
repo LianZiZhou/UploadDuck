@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import type { BookmarkImporter } from '../contracts/services.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { cloudberry } from './cloudberry.ts'
@@ -12,7 +13,6 @@ import { flashfxp } from './flashfxp.ts'
 import { macImporters } from './mac.ts'
 import { openssh } from './openssh.ts'
 import { putty } from './putty.ts'
-import { s3browser } from './s3browser.ts'
 import { assignIds } from './site.ts'
 import { smartftp } from './smartftp.ts'
 import { totalCommander } from './totalcommander.ts'
@@ -23,7 +23,7 @@ export type { ImportEnvironment } from './environment.ts'
 
 const definitions: ImporterDefinition[] = [
   cyberduck, filezilla, winscp, totalCommander, smartftp, flashfxp, wsftp, crossftp, fireftp, putty, openssh,
-  ...cloudberry, s3browser, expandrive, ...macImporters,
+  ...cloudberry, expandrive, ...macImporters,
 ]
 
 function createImporter(definition: ImporterDefinition, env: () => ImportEnvironment): BookmarkImporter {
@@ -42,7 +42,13 @@ function createImporter(definition: ImporterDefinition, env: () => ImportEnviron
   }
   return {
     id, name, locate,
-    read: path => run(path, async source => assignIds(id, await definition.read(source, env()))),
+    read: (path, onSkipped) => run(path, async source => {
+      let skipped = 0
+      const sites = await definition.read(source, env(), (name, reason) => { skipped++; onSkipped?.({ name: name ?? basename(source), reason }) })
+      // Either the list is empty or the application has changed its format.
+      if (sites.length === 0 && skipped === 0) onSkipped?.({ name: basename(source), reason: 'No servers were found in this file' })
+      return assignIds(id, sites)
+    }),
     ...(definition.profiles && { profiles: path => run(path, source => definition.profiles!(source)) }),
   }
 }

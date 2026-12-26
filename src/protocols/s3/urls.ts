@@ -17,12 +17,17 @@ function duration(seconds: number): string {
 
 function keyIn(item: PathRef): string { return isBucket(item) ? '' : keyOf(item.path) + (isFolder(item) ? '/' : '') }
 
-async function signed(s: S3Session, file: PathRef, seconds: number, signal?: AbortSignal): Promise<UrlEntry> {
-  const expires = Math.min(seconds, s.maxPresignSeconds)
+/** Seconds a link can be valid: links signed with temporary credentials end with them. */
+async function lifetime(s: S3Session, signal?: AbortSignal): Promise<{ limit: number; session: boolean }> {
+  const { expiresAt, sessionToken } = (await s.credentials?.get(signal)) ?? {}
+  const left = expiresAt === undefined ? Infinity : Math.max(1, Math.floor((expiresAt - s.now().getTime()) / 1000))
+  return { limit: Math.min(s.maxPresignSeconds, left > 60 ? Math.floor(left / 60) * 60 : left), session: !!sessionToken && expiresAt === undefined }
+}
+
+async function signed(s: S3Session, file: PathRef, seconds: number, { limit, session }: Awaited<ReturnType<typeof lifetime>>, signal?: AbortSignal): Promise<UrlEntry> {
+  const expires = Math.min(seconds, limit)
   const url = await s.presign({ bucket: bucketOf(file), key: keyOf(file.path), ...(file.versionId !== undefined && { query: versionQuery(file)! }), ...(signal && { signal }) }, expires)
-  // Links signed with temporary credentials end with them.
-  const { expiresAt } = (await s.credentials?.get(signal)) ?? {}
-  return { kind: 'signed', url, label: `Pre-Signed URL (expires in ${duration(expires)})`, expires: Math.min(Date.now() + expires * 1000, expiresAt ?? Infinity) }
+  return { kind: 'signed', url, label: `Pre-Signed URL (expires in ${duration(expires)}${session ? ' or with the session' : ''})`, expires: Date.now() + expires * 1000 }
 }
 
 export async function urls(s: S3Session, item: RemoteItem, options: OpOptions = {}): Promise<UrlEntry[]> {
@@ -40,10 +45,10 @@ export async function urls(s: S3Session, item: RemoteItem, options: OpOptions = 
   entries.push({ kind: 'provider', url: `s3://${bucketOf(item)}/${encodePath(key)}`, label: 'S3 URL' })
   if (file && s.credentials) {
     const preferred = Math.floor(s.options.getNumber('s3.url.expire.seconds', DAY))
-    const choices = new Set([HOUR, DAY, 7 * DAY, ...(s.legacySignature ? [30 * DAY] : []), ...(preferred > 0 ? [Math.min(preferred, s.maxPresignSeconds)] : [])])
-    for (const seconds of [...choices].sort((a, b) => a - b)) entries.push(await signed(s, item, seconds, options.signal))
+    const life = await lifetime(s, options.signal)
+    const choices = new Set([HOUR, DAY, 7 * DAY, ...(s.legacySignature ? [30 * DAY] : []), ...(preferred > 0 ? [preferred] : [])].map(seconds => Math.min(seconds, life.limit)))
+    for (const seconds of [...choices].sort((a, b) => a - b)) entries.push(await signed(s, item, seconds, life, options.signal))
   }
-  if (file && current && s.aws) entries.push({ kind: 'torrent', url: url.href + '?torrent', label: 'Torrent' })
   return entries
 }
 
@@ -53,7 +58,7 @@ export function shareFeature(s: S3Session): ShareFeature {
     download: {
       supported: item => !isFolder(item) && !isBucket(item) && !isRoot(item) && item.fileId === undefined,
       async create(item, options = {}) {
-        if (options.expires !== undefined) return signed(s, item, Math.max(1, Math.round((options.expires - Date.now()) / 1000)), options.signal)
+        if (options.expires !== undefined) return signed(s, item, Math.max(1, Math.round((options.expires - Date.now()) / 1000)), await lifetime(s, options.signal), options.signal)
         await publish(s, item, options)
         return { kind: 'share', url: s.publicUrl(bucketOf(item), keyOf(item.path)).href, label: 'Public URL' }
       },

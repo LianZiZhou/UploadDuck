@@ -2,6 +2,7 @@ import { createSocket, type Socket } from 'node:dgram'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Bonjour } from 'bonjour-service'
 import type { DiscoveryService, Host, ProtocolDescriptor } from '../../../src/core/contracts/index.ts'
+import { browseInterface } from '../../../src/core/discovery/browser.ts'
 import { createDiscovery, type DiscoveryOptions } from '../../../src/core/discovery/index.ts'
 import { toHost } from '../../../src/core/discovery/service.ts'
 
@@ -205,6 +206,18 @@ describe('discovery', () => {
     })
   })
 
+  it('does not remember an unlimited number of announcements', async () => {
+    const port = await freePort()
+    const seen = new Set<string>()
+    const log = { debug() {}, info() {}, warn() {}, error() {} }
+    const browser = browseInterface(LOOPBACK, ['ftp'], { port, bind: '0.0.0.0', interfaces: () => [] }, { up: (_, service) => { seen.add(service.fqdn) }, down() {}, failed() {} }, log)
+    cleanup.push(() => browser.close())
+    const send = await rawSender(port)
+    await eventually(() => { for (let i = 0; i < 400; i++) send(announcement(`n${i}`, 'ftp', {})); expect(seen.size).toBe(400) })
+    for (let i = 400; i < 700; i++) send(announcement(`n${i}`, 'ftp', {}))
+    await new Promise(done => setTimeout(done, 300))
+    expect(seen.size).toBe(400)
+  })
   it('reports an occupied port instead of failing', async () => {
     const port = await freePort()
     const blocker = createSocket('udp4')

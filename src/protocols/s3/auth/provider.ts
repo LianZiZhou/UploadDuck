@@ -60,7 +60,8 @@ class SharedCredentials {
       const { expiresAt } = credentials
       this.#current = credentials
       this.region = region
-      this.#refreshAt = expiresAt === undefined ? Infinity : expiresAt - Math.min(WINDOW, (expiresAt - now) / 4)
+      // Expired on arrival means that a clock is wrong: use them until the server rejects them, instead of asking for others before every request.
+      this.#refreshAt = expiresAt === undefined || expiresAt <= now ? Infinity : expiresAt - Math.min(WINDOW, (expiresAt - now) / 4)
       return credentials
     })
     const pending: Pending = { abort, promise, waiting: 0 }

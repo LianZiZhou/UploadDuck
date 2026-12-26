@@ -1,5 +1,6 @@
 import type { Checksum, ItemAttributes, RemoteItem } from '../../core/contracts/index.ts'
 import { makeItem } from '../../core/util/paths.ts'
+import { pathOfKey } from './names.ts'
 import type { BucketResource, ObjectResource, ObjectSettings } from './types.ts'
 
 /** Content type of the empty objects that stand for folders. */
@@ -63,14 +64,17 @@ function attributesOf(o: ObjectResource): ItemAttributes {
   }
 }
 
-/** `versionId` is set for noncurrent versions only: deleting an item with a version is permanent. */
-export function objectItem(bucket: string, o: ObjectResource): RemoteItem {
+/**
+ * `versionId` is set for noncurrent versions only: deleting an item with a version is permanent. A trailing slash marks the
+ * placeholder of a folder, unless the content of that object is wanted.
+ */
+export function objectItem(bucket: string, o: ObjectResource, folder = o.name.endsWith('/')): RemoteItem {
   const attributes = attributesOf(o)
-  if (o.name.endsWith('/')) {
+  if (folder) {
     const { size: _, checksum: _c, ...rest } = attributes
-    return makeItem(`/${bucket}/${o.name.slice(0, -1)}`, 'directory', rest)
+    return makeItem(`/${bucket}/${pathOfKey(o.name.slice(0, -1))}`, 'directory', rest)
   }
-  return makeItem(`/${bucket}/${o.name}`, 'file', attributes, o.timeDeleted && o.generation ? { versionId: o.generation } : {})
+  return makeItem(`/${bucket}/${pathOfKey(o.name)}`, 'file', attributes, o.timeDeleted && o.generation ? { versionId: o.generation } : {})
 }
 
 export function bucketItem(b: BucketResource): RemoteItem {

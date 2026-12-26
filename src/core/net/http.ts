@@ -1,6 +1,6 @@
 import http from 'node:http'
 import type { Duplex } from 'node:stream'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { SessionContext, TlsOptions } from '../contracts/context.ts'
 import { BackendError, httpStatusToCode, toBackendError } from '../errors.ts'
@@ -94,6 +94,8 @@ const DISCARD_LIMIT = 1024 * 1024
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 const SECRET_HEADER = /^(authorization|proxy-authorization|cookie|set-cookie|dpop|x-.*(token|secret|password|key|auth).*|api-key|x-amz-mfa|x-guploader-uploadid)$/i
 const SECRET_QUERY = /((?:sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential|access_token|token|auth|password|code|client_secret|refresh_token|temp_url_sig|upload_id)=)[^&\s]+/gi
+/** Header lines, which AWS quotes in the answer to a wrong signature, and members of JSON answers. */
+const SECRET_FIELD = /((?:"(?:access_token|refresh_token|id_token|token|secret|client_secret|password)"|x-amz-security-token|authorization)\s*:\s*"?(?:(?:Bearer|Basic|Negotiate|NTLM|DPoP)\s+)?)[^"\s,&}<]+/gi
 
 /** Pooled HTTP/1.1 client on top of the context's connector (proxy, trust prompts, transcript). */
 export class HttpClient {
@@ -195,7 +197,11 @@ export class HttpClient {
       const tls = foreign ? {} : this.#options.tls
       ;(agent as unknown as { createConnection: unknown }).createConnection = (o: { connectSignal?: AbortSignal }, cb: (e: Error | null, s?: Duplex) => void) => {
         connector.connect({ host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port) || (secure ? 443 : 80), ...(secure && { tls: { ...tls } }), ...(o.connectSignal && { signal: o.connectSignal }) })
-          .then(s => cb(null, s), e => cb(e as Error))
+          .then(s => {
+            // Not every version of Node closes a connection that arrives after the agent has been destroyed.
+            if (this.#closed || o.connectSignal?.aborted) { s.destroy(); return cb(new BackendError('canceled')) }
+            cb(null, s)
+          }, e => cb(e as Error))
       }
       this.#agents.set(key, agent)
     }
@@ -227,6 +233,8 @@ export class HttpClient {
       let settled = false
       /** Failure of the body stream, e.g. an unreadable local file. It ends the request as well, but only as a lost connection. */
       let bodyError: unknown
+      /** The whole body has been handed over. */
+      let delivered = body === undefined
       const fail = (e: unknown) => { if (settled) return; settled = true; req.destroy(); reject(request.signal?.aborted ? new BackendError('canceled') : toBackendError(bodyError ?? e, { fallback: isParseError(e) ? 'interoperability' : 'connection-lost' })) }
       const req = http.request({
         protocol: 'http:', agent: this.#agent(url, foreign), method, path: url.pathname + url.search, host: url.hostname.replace(/^\[|\]$/g, ''),
@@ -252,16 +260,20 @@ export class HttpClient {
         const response = new HttpResponse(message, url)
         this.#transcribe('response', `HTTP/${message.httpVersion} ${response.status} ${response.statusText}`, message.headers)
         message.on('error', () => { /* consumers see it through the stream */ })
-        if (!settled) { settled = true; resolve(response) } else message.resume()
+        if (settled) message.resume()
+        // E.g. the login page of a proxy or a broken front end. The file has not been stored.
+        else if (response.ok && !delivered) fail(new BackendError('interoperability', 'The server confirmed the upload before it had received the file'))
+        else { settled = true; resolve(response) }
       })
       const sendBody = () => {
         if (body === undefined) return void req.end()
-        if (body instanceof Uint8Array) return void req.end(body)
+        if (body instanceof Uint8Array) { delivered = true; return void req.end(body) }
         const source = contentLength === 0 ? emptyStream() : typeof body === 'function' ? body() : (body as Readable)
         // When the connection breaks first, the pipeline passes that error to the source, but the request has settled then.
-        source.once('error', e => { if (!settled) bodyError = e })
+        const content = exactly(contentLength, () => { delivered = true })
+        for (const s of [source, content]) s.once('error', e => { if (!settled) bodyError ??= e })
         // The server may answer early (e.g. 403) and close; the response wins over the broken pipe.
-        pipeline(source, req).catch(e => { if (!settled) setTimeout(() => fail(e), 50) })
+        pipeline(source, content, req).catch(e => { if (!settled) setTimeout(() => fail(e), 50) })
       }
       if (expect) {
         let started = false
@@ -283,6 +295,30 @@ export class HttpClient {
   }
 }
 
+/**
+ * Passes on a body that has to consist of `size` bytes. The end is held back until the source has ended, so that a server
+ * never gets a complete file, nor bytes of the next request, from a source that has changed meanwhile.
+ */
+function exactly(size: number | undefined, done: () => void): Transform {
+  const changed = () => new BackendError('local-io', 'The file has changed during the upload')
+  let left = size ?? Infinity
+  let last: Buffer | undefined
+  return new Transform({
+    transform(chunk: Buffer, _encoding, next) {
+      left -= chunk.length
+      if (left < 0) return next(changed())
+      if (left > 0) return next(null, chunk)
+      last = last ? Buffer.concat([last, chunk]) : chunk
+      next()
+    },
+    flush(next) {
+      if (size !== undefined && left > 0) return next(changed())
+      done()
+      next(null, last)
+    },
+  })
+}
+
 /** The same origin, or the encrypted port of the same host. */
 function isSameServer(a: URL, b: URL): boolean { return a.origin === b.origin || (a.protocol === 'http:' && b.origin === `https://${a.hostname}`) }
 /** An answer that is not valid HTTP, e.g. with oversized headers, will not get better by asking again. */
@@ -290,6 +326,7 @@ function isParseError(e: unknown): boolean { return /^HPE_(?!INVALID_EOF_STATE)/
 
 /** Masks tokens and signatures in URLs and form bodies, and JSON web tokens anywhere, e.g. in the path of an upload URL. */
 export function redact(text: string): string { return text.replace(SECRET_QUERY, '$1********').replace(/\beyJ[\w-]+(?:\.[\w-]*){2,4}/g, '********')
+  .replace(SECRET_FIELD, '$1********')
   // Azure and S3 quote the signature of a refused request.
   .replace(/(MAC signature found in the HTTP request '|<SignatureProvided>)[^'<]*/g, '$1********') }
 

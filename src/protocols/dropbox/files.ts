@@ -2,12 +2,12 @@ import { PassThrough } from 'node:stream'
 import type { Readable } from 'node:stream'
 import { randomBytes } from 'node:crypto'
 import type { DeleteFeature, ListOptions, MkdirOptions, OpOptions, PathRef, ReadOptions, RemoteItem } from '../../core/contracts/index.ts'
-import { BackendError, toBackendError } from '../../core/errors.ts'
-import { throwIfAborted } from '../../core/util/async.ts'
+import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
+import { runOnce, throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, isDescendant, isFolder, isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
 import { SliceStream, emptyStream } from '../../core/util/streams.ts'
 import { THROTTLE_RETRIES, backoff } from './api.ts'
-import type { DropboxApi } from './api.ts'
+import type { CallOptions, DropboxApi } from './api.ts'
 import { DropboxError, unionError } from './errors.ts'
 import { comparable, locate, pathArgument, toItem } from './model.ts'
 import type { FolderMetadata, Metadata, Union } from './model.ts'
@@ -81,24 +81,37 @@ export async function mkdir(api: DropboxApi, directory: PathRef, options: MkdirO
 type Relocation = 'move' | 'copy'
 
 /**
- * A lost reply is reported and not followed by a repetition, which would find the source gone, or its own result at the
- * target. Callers that made room for the result must not mistake that for a refusal.
+ * Moves or copies `source` to `target`, which must not exist. `isResult` recognises the result of a request whose reply
+ * was lost. Without it that failure is reported: a repetition would find the source gone, or its own copy at the target,
+ * and callers that made room for the result must not mistake that for a refusal.
  */
-async function relocateOnce(api: DropboxApi, kind: Relocation, source: PathRef, target: string, signal?: AbortSignal): Promise<Metadata> {
+async function relocateOnce(api: DropboxApi, kind: Relocation, source: PathRef, target: string, isResult: ((found: RemoteItem) => boolean) | undefined, { signal, pauseSignal = signal }: Pick<CallOptions, 'signal' | 'pauseSignal'>): Promise<Metadata> {
   const paths = { from_path: pathArgument(source), to_path: target }
   const flags = { autorename: false, ...(kind === 'move' && { allow_ownership_transfer: true }) }
-  const call = { signal, path: source.path, once: true }
-  if (!isFolder(source)) return (await api.rpc<{ metadata: Metadata }>(`files/${kind}_v2`, { ...paths, ...flags }, call)).metadata
-  // Large folders take longer than a request may last; the batch endpoints run in the background.
-  for (let attempt = 0; ; attempt++) {
-    const { entries: [entry] } = await api.job<{ entries: Union[] }>(`files/${kind}_batch_v2`, { entries: [paths], ...flags }, call)
-    if (entry?.['.tag'] === 'success') return entry['success'] as Metadata
-    if (!entry?.['failure']) throw new BackendError('interoperability', 'Dropbox returned no result', { path: source.path })
-    const error = unionError(entry['failure'] as Union, { path: source.path })
-    if (!error.tags.includes('too_many_write_operations') || attempt >= THROTTLE_RETRIES) throw error
-    await api.pause(backoff(attempt), signal)
+  const call = { signal, pauseSignal, path: source.path, once: true }
+  const request = async (): Promise<Metadata> => {
+    if (!isFolder(source)) return (await api.rpc<{ metadata: Metadata }>(`files/${kind}_v2`, { ...paths, ...flags }, call)).metadata
+    // Large folders take longer than a request may last; the batch endpoints run in the background.
+    for (let attempt = 0; ; attempt++) {
+      const { entries: [entry] } = await api.job<{ entries: Union[] }>(`files/${kind}_batch_v2`, { entries: [paths], ...flags }, call)
+      if (entry?.['.tag'] === 'success') return entry['success'] as Metadata
+      if (!entry?.['failure']) throw new BackendError('interoperability', 'Dropbox returned no result', { path: source.path })
+      const error = unionError(entry['failure'] as Union, { path: source.path })
+      if (!error.tags.includes('too_many_write_operations') || attempt >= THROTTLE_RETRIES) throw error
+      await api.pause(backoff(attempt), pauseSignal)
+    }
   }
+  if (!isResult) return request()
+  return runOnce(request, async () => {
+    const found = await lookUp(api, target, signal)
+    return isResult(toItem(found, target)) ? found : undefined
+  }, { retries: api.retries, ...(signal && { signal }) })
 }
+
+function lookUp(api: DropboxApi, path: string, signal?: AbortSignal): Promise<Metadata> { return api.rpc<Metadata>('files/get_metadata', { path }, { signal, path }) }
+
+/** Items keep their id when they are moved. */
+const withId = (id: string | undefined) => id === undefined ? undefined : (found: RemoteItem) => found.fileId === id
 
 /** Type of the item that occupies the target path; undefined for other failures, e.g. a file in place of a parent folder. */
 function occupant(e: unknown): 'file' | 'directory' | undefined {
@@ -112,60 +125,64 @@ function notFoundAsUndefined(e: unknown): undefined {
   if (!(e instanceof BackendError) || e.code !== 'not-found') throw e
 }
 
-/** Moves the contents of `aside` back to `path` and reports why they had to be moved away. */
-async function putBack(api: DropboxApi, aside: PathRef, path: string, reason: unknown): Promise<never> {
+/** An item under a temporary name. Its id is not used to address it, because that also leads to it when it was not moved. */
+interface Aside { ref: PathRef; id: string | undefined }
+
+/** Gives `aside` the name `path` back and rejects with `reason`. */
+async function putBack(api: DropboxApi, { ref, id }: Aside, path: string, reason: unknown): Promise<never> {
   try {
-    await relocateOnce(api, 'move', aside, path)
+    await relocateOnce(api, 'move', ref, path, withId(id), {})
   } catch (e) {
     // Nothing there: the item is still in its place, or it has reached the target.
     if (!(e instanceof BackendError) || e.code !== 'not-found') {
-      throw new BackendError('conflict', `The operation failed, and ${path} could not be put back. Its previous contents are in “${aside.path}”`, { path, cause: reason })
+      throw new BackendError('conflict', `The operation failed, and ${path} could not be put back. Its previous contents are in “${ref.path}”`, { path, cause: reason })
     }
   }
   throw reason
 }
 
 /**
- * Moves an item out of the way. This cannot be cancelled: the server would finish the move nevertheless, and nobody
- * would give the item its name back.
+ * Gives an item a temporary name based on `path`. The request cannot be cancelled: the server would finish the move
+ * nevertheless, and nobody would give the item its name back.
  */
-async function stepAside(api: DropboxApi, item: PathRef, path: string): Promise<PathRef> {
+async function stepAside(api: DropboxApi, item: PathRef, path: string, signal?: AbortSignal): Promise<Aside> {
   // Names have at most 255 characters.
   const name = `${basename(path).slice(0, 240).toWellFormed()}.${randomBytes(4).toString('hex')}`
-  const aside: PathRef = { path: joinPath(dirname(path), name), type: item.type }
+  const ref: PathRef = { path: joinPath(dirname(path), name), type: item.type }
   try {
-    await relocateOnce(api, 'move', item, aside.path)
-    return aside
+    // Nobody else uses this name.
+    const moved = await relocateOnce(api, 'move', item, ref.path, () => true, { pauseSignal: signal })
+    return { ref, id: toItem(moved, ref.path).fileId }
   } catch (e) {
     // The server has refused, so that nothing was moved.
-    if (e instanceof DropboxError && !e.retriable) throw e
-    return putBack(api, aside, item.path, e)
+    if (isCanceled(e) || (e instanceof DropboxError && !e.retriable)) throw e
+    return putBack(api, { ref, id: item.fileId }, item.path, e)
   }
 }
 
 /** Dropbox does not rename when only the case changes, so this takes a detour over a temporary name. */
 async function changeCase(api: DropboxApi, source: PathRef, target: string, signal?: AbortSignal): Promise<Metadata> {
-  const aside = await stepAside(api, source, target)
+  const aside = await stepAside(api, source, target, signal)
   try {
-    return await relocateOnce(api, 'move', aside, target, signal)
+    return await relocateOnce(api, 'move', aside.ref, target, withId(aside.id), { signal })
   } catch (e) {
     return putBack(api, aside, source.path, e)
   }
 }
 
 /** Dropbox never replaces. The existing item steps aside and is deleted only after the new one is in place. */
-async function replace(api: DropboxApi, kind: Relocation, source: PathRef, existing: PathRef, signal?: AbortSignal): Promise<Metadata> {
-  const aside = await stepAside(api, existing, existing.path)
+async function replace(api: DropboxApi, existing: PathRef, attempt: () => Promise<Metadata>, signal?: AbortSignal): Promise<Metadata> {
+  const { path } = existing
+  const aside = await stepAside(api, existing, path, signal)
   let result: Metadata
   try {
-    result = await relocateOnce(api, kind, source, existing.path, signal)
+    result = await attempt()
   } catch (e) {
-    return putBack(api, aside, existing.path, e)
+    return putBack(api, aside, path, e)
   }
-  await remove(api, [aside]).catch((e: unknown) => {
-    if (e instanceof BackendError && e.code === 'not-found') return
+  await remove(api, [aside.ref]).catch((e: unknown) => {
     // Not the original error, which may ask for a repetition of the complete operation.
-    throw new BackendError('conflict', `${existing.path} was replaced, but its previous contents could not be deleted. They are in “${aside.path}”`, { path: existing.path, cause: e })
+    throw new BackendError('conflict', `${path} was replaced, but its previous contents could not be deleted. They are in “${aside.ref.path}”`, { path, cause: e })
   })
   return result
 }
@@ -179,12 +196,13 @@ export async function relocate(api: DropboxApi, kind: Relocation, source: PathRe
     if (source.path === path) return stat(api, source, options)
     return toItem(await changeCase(api, source, path, signal), path)
   }
+  const attempt = () => relocateOnce(api, kind, source, path, kind === 'move' ? withId(source.fileId) : undefined, { signal })
   try {
-    return toItem(await relocateOnce(api, kind, source, path, signal), path)
+    return toItem(await attempt(), path)
   } catch (e) {
     const type = occupant(e)
     if (!type && !(e instanceof DropboxError && e.tags.includes('duplicated_or_nested_paths'))) throw e
-    // The id of the source leads to the target when an earlier attempt succeeded and its reply was lost.
+    // The id of the source leads to the target when the caller repeats a move that has succeeded.
     if (source.fileId !== undefined) {
       const existing = await stat(api, { path, type: source.type }, options).catch(notFoundAsUndefined)
       if (existing?.fileId === source.fileId) {
@@ -194,7 +212,7 @@ export async function relocate(api: DropboxApi, kind: Relocation, source: PathRe
     }
     // Replacing a parent folder of the source would delete the source as well.
     if (!type || !options.overwrite || isDescendant(from, to)) throw e
-    return toItem(await replace(api, kind, source, { path, type }, signal), path)
+    return toItem(await replace(api, { path, type }, attempt, signal), path)
   }
 }
 
@@ -214,16 +232,26 @@ function topLevel(items: PathRef[]): PathRef[] {
 
 async function removeBatch(api: DropboxApi, items: PathRef[], done: (item: PathRef) => void, signal?: AbortSignal): Promise<void> {
   let pending = items
+  // Whatever cannot be found any more after a lost reply was deleted by that request.
+  let lost = false
   for (let attempt = 0; pending.length; attempt++) {
     if (attempt > 0) await api.pause(backoff(attempt), signal)
-    const { entries } = await api.job<{ entries: Union[] }>('files/delete_batch', { entries: pending.map(i => ({ path: pathArgument(i) })) }, { signal })
+    let entries: Union[]
+    try {
+      ({ entries } = await api.job<{ entries: Union[] }>('files/delete_batch', { entries: pending.map(i => ({ path: pathArgument(i) })) }, { signal, once: true }))
+    } catch (e) {
+      if (!(e instanceof BackendError) || !e.retriable || attempt >= api.retries) throw e
+      lost = true
+      continue
+    }
     const busy: PathRef[] = []
     let failure: BackendError | undefined
     for (const [i, item] of pending.entries()) {
       const entry = entries[i]
       if (entry?.['.tag'] === 'success') { done(item); continue }
       const error = entry?.['failure'] ? unionError(entry['failure'] as Union, { path: item.path }) : new BackendError('interoperability', 'Dropbox returned no result', { path: item.path })
-      if (error.retriable && attempt < THROTTLE_RETRIES) busy.push(item)
+      if (lost && error.code === 'not-found') done(item)
+      else if (error.retriable && attempt < THROTTLE_RETRIES) busy.push(item)
       else failure ??= error
     }
     if (failure) throw failure
@@ -242,7 +270,10 @@ export async function remove(api: DropboxApi, items: PathRef[], options: Paramet
   const [first] = roots
   // Deleting a folder may take longer than a request; the batch runs in the background.
   if (first && roots.length === 1 && !isFolder(first)) {
-    await api.rpc('files/delete_v2', { path: pathArgument(first) }, { signal, path: first.path })
+    const path = pathArgument(first)
+    await runOnce(() => api.rpc<unknown>('files/delete_v2', { path }, { signal, path: first.path, once: true }),
+      () => lookUp(api, path, signal).then(() => undefined, (e: unknown) => e instanceof BackendError && e.code === 'not-found' ? true : undefined),
+      { retries: api.retries, ...(signal && { signal }) })
     return done(first)
   }
   for (let i = 0; i < roots.length; i += DELETE_LIMIT) await removeBatch(api, roots.slice(i, i + DELETE_LIMIT), done, signal)

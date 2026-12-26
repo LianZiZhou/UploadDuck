@@ -1,5 +1,4 @@
-import type { Readable } from 'node:stream'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import type { Checksum, MkdirOptions, OpOptions, PathRef, ReadOptions, RemoteItem, WriteAttributes, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
@@ -46,7 +45,9 @@ export async function stat(s: S3Session, ref: PathRef, options: OpOptions = {}):
   }
   rejectPending(ref)
   const extra = ref.versionId === undefined ? {} : { versionId: ref.versionId }
-  const response = await head(s, objectOf(ref), { version: ref, checksums: true, allow: [404, 405], ...(signal && { signal }) })
+  const look = (checksums: boolean) => head(s, objectOf(ref), { version: ref, checksums, allow: [404, 405], ...(signal && { signal }) })
+  // The checksum of a file encrypted with KMS is only for those who may use the key; everything else about it is not.
+  const response = await look(true).catch(e => { if (!s.aws || !(e instanceof S3Error) || e.status !== 403) throw e; return look(false) })
   if (response.status === 405 && response.header('x-amz-delete-marker') === 'true') {
     const modified = Date.parse(response.header('last-modified') ?? '')
     return makeItem(ref.path, ref.type, { previousVersion: true, deleteMarker: true, ...(Number.isFinite(modified) && { modified }) }, extra)
@@ -79,11 +80,24 @@ export async function read(s: S3Session, file: PathRef, options: ReadOptions = {
     if (range && e instanceof S3Error && e.status === 416) return emptyStream()
     throw e
   }
-  if (offset > 0 && response.status !== 206) {
+  const served = response.status === 206 ? /^bytes (\d+)-/.exec(response.header('content-range') ?? '')?.[1] : '0'
+  if (range && Number(served ?? offset) !== offset) {
     response.body.destroy()
-    throw new BackendError('interoperability', 'Server does not support reading a part of the file', { path: file.path })
+    // The first code makes the caller start over with the whole file.
+    throw new BackendError(response.status === 206 ? 'interoperability' : 'unsupported', 'Server does not support reading a part of the file', { path: file.path })
   }
-  return contentOf(response, signal)
+  const content = contentOf(response, signal)
+  return length !== undefined && response.status !== 206 ? Readable.from(beginning(content, length), { objectMode: false }) : content
+}
+
+/** For servers that send the whole file although only its beginning was asked for. */
+async function* beginning(content: Readable, length: number): AsyncGenerator<Buffer> {
+  let left = length
+  for await (const chunk of content as AsyncIterable<Buffer>) {
+    yield chunk.subarray(0, left)
+    left -= chunk.length
+    if (left <= 0) return
+  }
 }
 
 /** Response body whose errors are BackendErrors. */
@@ -115,21 +129,34 @@ export interface UploadBody {
   request: Partial<S3Request>
   /** Checksum of the bytes that were sent. */
   sent(): Checksum | undefined
+  /** Their MD5, unless the server verifies another checksum. */
+  md5(): Checksum | undefined
+}
+
+/** Checksum of the caller in a form that S3 verifies. */
+function usableChecksum({ checksum, required }: { checksum?: Checksum; required?: S3Checksum }): Checksum | undefined {
+  return checksum && (checksum.algorithm === 'md5' || asS3Checksum(checksum.algorithm)) && (!required || checksum.algorithm === required) ? checksum : undefined
+}
+
+/** Request fields for content in memory, which can be signed and sent again. */
+export function memoryBody(s: S3Session, data: Buffer, options: { checksum?: Checksum; required?: S3Checksum }): UploadBody {
+  const sent = usableChecksum(options) ?? checksumOf(options.required ?? storedChecksum(s) ?? 'md5', data)
+  // Compatible stores may know no other checksum.
+  const md5 = sent.algorithm === 'md5' ? sent : s.aws ? undefined : checksumOf('md5', data)
+  return { request: { body: data, headers: { ...(md5 && checksumHeader(md5)), ...((s.aws || options.required) && checksumHeader(sent)) } }, sent: () => sent, md5: () => md5 }
 }
 
 /** Request fields that send `size` bytes of `source` so that the server detects damaged content. `required` names the algorithm the upload was created with. */
 export async function uploadBody(s: S3Session, source: Readable, size: number, options: { checksum?: Checksum; required?: S3Checksum }): Promise<UploadBody> {
-  const { checksum } = options
-  const required = options.required ?? storedChecksum(s)
-  const usable = checksum && (checksum.algorithm === 'md5' || asS3Checksum(checksum.algorithm)) && (!options.required || checksum.algorithm === options.required) ? checksum : undefined
   if (size <= SMALL) {
     const data = await readAll(source)
     if (data.length !== size) throw new BackendError('invalid-argument', `Expected ${size} bytes, got ${data.length}`)
-    // Elsewhere the signature covers the hash of the content.
-    const sent = usable ?? checksumOf(required ?? 'md5', data)
-    return { request: { body: data, headers: s.aws || s.legacySignature ? checksumHeader(sent) : {} }, sent: () => sent }
+    return memoryBody(s, data, options)
   }
-  const meter = new ChecksumStream(usable ? undefined : required ?? 'md5', size)
+  const required = options.required ?? storedChecksum(s)
+  const usable = usableChecksum(options)
+  // Compatible stores do not verify every checksum, so their ETag is compared in any case.
+  const meter = new ChecksumStream(usable?.algorithm === 'md5' || (usable && s.aws) ? undefined : required ?? 'md5', size)
   const request: Partial<S3Request> = {
     once: true, contentLength: size, expectContinue: s.options.getBoolean('s3.upload.expect-continue', true),
     body: () => {
@@ -144,13 +171,13 @@ export async function uploadBody(s: S3Session, source: Readable, size: number, o
     request.headers = announce(required)
     request.trailer = { name: 'x-amz-checksum-' + required, valueLength: encodedLength(required), value: () => hexToBase64(meter.checksum!.hash) }
   }
-  return { request, sent: () => usable ?? meter.checksum }
+  return { request, sent: () => usable ?? meter.checksum, md5: () => [usable, meter.checksum].find(c => c?.algorithm === 'md5') }
 }
 
-/** Compatible stores do not verify every checksum, but their ETag tells what they received. */
-export function verifyReceived(s: S3Session, path: string, response: HttpResponse, sent: Checksum | undefined): void {
+/** The ETag tells what the server has received. */
+export function verifyReceived(path: string, response: HttpResponse, sent: Checksum | undefined): void {
   const received = md5FromEtag(unquote(response.header('etag')))
-  if (!s.aws && sent?.algorithm === 'md5' && received && etagIsMd5(response) && received.hash !== sent.hash) throw new BackendError('checksum-mismatch', undefined, { path })
+  if (sent && received && etagIsMd5(response) && received.hash !== sent.hash) throw new BackendError('checksum-mismatch', undefined, { path })
 }
 
 /** Runs an upload; its source is released when it fails or is canceled, even while waiting for data. */
@@ -176,7 +203,7 @@ export function write(s: S3Session, file: PathRef, source: Readable, options: Wr
     const headers = uploadHeaders(s, file.path, options)
     const body = await uploadBody(s, source, size, options)
     const response = await s.send({ method: 'PUT', ...id, accelerate: true, ...body.request, headers: { ...headers, ...body.request.headers }, ...(signal && { signal }) })
-    verifyReceived(s, file.path, response, body.sent())
+    verifyReceived(file.path, response, body.md5())
     return written(file, size, options, response, body.sent(), unquote(response.header('etag')))
   })
 }

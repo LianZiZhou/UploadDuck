@@ -1,4 +1,5 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import type { KeyboardEvent } from 'react'
 import type { PromptRequest } from '../../../shared/api.ts'
 import { t } from '../../../shared/i18n.ts'
 import { showDialog } from '../../kit/index.ts'
@@ -24,6 +25,20 @@ export function PromptDialog({ request, onAnswer }: { request: PromptRequest; on
   }
 }
 
+/** Time in which keys still belong to what the user was doing when the question appeared, ms. */
+const SURPRISE = 500
+
+/** Questions appear at any time. An Enter on its way to the window must not accept a host key or replace a file. */
+function Unexpected({ children }: { children: React.ReactNode }) {
+  const [since] = useState(() => performance.now())
+  const onKeyDown = (e: KeyboardEvent) => {
+    // Keys that can press a button. Outside of text boxes a letter does so without Alt.
+    const press = e.key === 'Enter' || (e.key.length === 1 && (e.key === ' ' ? e.target instanceof HTMLButtonElement : e.altKey || !(e.target instanceof HTMLInputElement)))
+    if (press && performance.now() - since < SURPRISE) { e.preventDefault(); e.stopPropagation() }
+  }
+  return <div style={{ display: 'contents' }} onKeyDownCapture={onKeyDown}>{children}</div>
+}
+
 function Dismissable({ signal, onDismiss, children }: { signal: AbortSignal; onDismiss: () => void; children: React.ReactNode }) {
   useEffect(() => {
     if (signal.aborted) return onDismiss()
@@ -42,7 +57,7 @@ export function usePrompts(browserId?: string): void {
     const { engine } = window.duck
     const queue = createPromptQueue(
       (request, signal) => showDialog<PromptAnswer | undefined>(close => (
-        <Dismissable signal={signal} onDismiss={() => close(undefined)}><PromptDialog request={request} onAnswer={close} /></Dismissable>
+        <Dismissable signal={signal} onDismiss={() => close(undefined)}><Unexpected><PromptDialog request={request} onAnswer={close} /></Unexpected></Dismissable>
       )),
       // The prompt may have been withdrawn in the meantime; there is nothing left to do then.
       (id, answer) => { engine.call('prompt.respond', id, answer).catch(() => {}) },

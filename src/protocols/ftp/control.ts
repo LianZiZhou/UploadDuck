@@ -6,7 +6,9 @@ import { ReplyParser } from './reply.ts'
 import type { Argument, NameCodec } from './names.ts'
 import type { Reply } from './reply.ts'
 
-const MAX_LINE = 1024 * 1024
+export const MAX_LINE = 1024 * 1024
+/** Replies nobody has asked for. */
+const MAX_QUEUED = 100
 
 export interface ControlOptions {
   codec: NameCodec
@@ -29,6 +31,8 @@ export class ControlConnection {
   #partialSize = 0
   #greeted = false
   #replies: Reply[] = []
+  /** Argument of the last command when it must not be shown. */
+  #secret: string | undefined
   #waiter: { final: boolean; resolve(r: Reply): void; reject(e: BackendError): void } | undefined
   #timer: NodeJS.Timeout | undefined
   #error: BackendError | undefined
@@ -53,13 +57,15 @@ export class ControlConnection {
 
   /** Sends one command line. `shown` replaces a secret argument in the transcript. */
   send(command: string, argument?: Argument, shown?: string): void {
-    if (/[\r\n\0]/.test(command + (argument?.text ?? ''))) throw new BackendError('invalid-argument', 'Line breaks are not allowed in commands and file names')
+    const head = this.#options.codec.encode(argument ? command + ' ' : command)
+    const line = Buffer.concat([head, argument?.bytes ?? Buffer.alloc(0)])
+    if ([10, 13, 0].some(b => line.includes(b))) throw new BackendError('invalid-argument', 'Line breaks are not allowed in commands and file names')
     if (this.#error) throw this.#error
+    this.#secret = shown === undefined ? undefined : argument?.text
     // Whatever is left over does not belong to this command.
     this.#replies = []
     this.#options.transcript('request', argument ? `${command} ${shown ?? argument.text}` : command)
-    const head = this.#options.codec.encode(argument ? command + ' ' : command)
-    this.#socket.write(Buffer.concat([head, argument?.bytes ?? Buffer.alloc(0), Buffer.from('\r\n')]))
+    this.#socket.write(Buffer.concat([line, Buffer.from('\r\n')]))
   }
 
   /** Next reply, `final` skips preliminary ones. A timeout closes the connection because replies can no longer be assigned; 0 waits forever. */
@@ -139,7 +145,9 @@ export class ControlConnection {
   }
 
   #line(bytes: Buffer): void {
-    const { text, raw } = this.#options.codec.decode(bytes)
+    const { text: received, raw } = this.#options.codec.decode(bytes)
+    // Some servers repeat what they do not understand.
+    const text = this.#secret ? received.slice(0, 4) + received.slice(4).replaceAll(this.#secret, '********') : received
     this.#options.transcript('response', text)
     let reply: Reply | null | undefined
     try { reply = this.#parser.push(text, raw !== undefined) } catch (e) { return this.destroy(toBackendError(e)) }
@@ -151,7 +159,10 @@ export class ControlConnection {
     if (!reply) return
     if (reply.code === 421) return this.destroy(new BackendError('connection-lost', reply.text, { status: 421 }))
     const waiter = this.#waiter
-    if (!waiter) { this.#replies.push(reply); return }
+    if (!waiter) {
+      if (this.#replies.push(reply) > MAX_QUEUED) this.destroy(new BackendError('interoperability', 'The server sends replies without commands'))
+      return
+    }
     if (waiter.final && reply.code < 200) return
     this.#waiter = undefined
     clearTimeout(this.#timer)

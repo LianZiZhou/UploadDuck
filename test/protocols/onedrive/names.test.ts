@@ -22,8 +22,8 @@ describe('names', () => {
   it('separates equal names independent of their order', () => {
     const entries = [{ n: 'Docs', h: 'a/b' }, { n: 'docs', h: 'c' }, { n: 'R&D/Lab', h: '' }]
     expect([...uniqueSegments(entries, e => e.n, e => e.h).keys()]).toEqual(['Docs (a∕b)', 'docs (c)', 'R&D∕Lab'])
-    const files = [{ n: 'r.docx', h: 'Ann' }, { n: 'r.docx', h: 'Ann' }, { n: 'r.docx', h: 'Bob' }]
-    expect([...uniqueSegments(files, e => e.n, e => e.h, () => true).keys()]).toEqual(['r (Ann).docx', 'r (Ann) 2.docx', 'r (Bob).docx'])
+    const teams = [{ n: 'Team', h: 'x' }, { n: 'Team', h: 'x' }, { n: 'Team', h: 'y' }]
+    expect([...uniqueSegments(teams, e => e.n, e => e.h).keys()]).toEqual(['Team (x)', 'Team (x) 2', 'Team (y)'])
   })
 })
 

@@ -12,7 +12,7 @@ const windows = process.platform === 'win32'
 
 export interface LocalPath {
   path: string
-  /** Ends with a separator. */
+  /** Ends with a separator, or is `.` or `..`: the contents of the folder are meant. */
   folder: boolean
 }
 
@@ -23,7 +23,7 @@ export function parseLocal(input: string, profiles: ProfileRegistry): LocalPath 
   // The shell turns a quoted "C:\\my folder\\" into C:\\my folder".
   const path = (windows ? input.replace(/"$/, '\\') : input).replace(/^~(?=$|[\\/])/, homedir())
   if (!path) throw new UsageError('A local path is empty')
-  return { path, folder: (windows ? /[\\/]$/ : /\/$/).test(path) }
+  return { path, folder: (windows ? /[\\/]$|(^|[\\/])\.{1,2}$/ : /\/$|(^|\/)\.{1,2}$/).test(path) }
 }
 
 export interface LocalItem extends LocalPath { isFolder: boolean }
@@ -58,5 +58,5 @@ async function matchLocal(pattern: string): Promise<string[]> {
   return found.filter(path => statSync(path, { throwIfNoEntry: false }))
 }
 
-/** Name of a local file or folder; `.` stands for the current folder. */
+/** Name of a local file or folder. */
 export function localName(path: string): string { return resolve(path).split(sep).pop()!.normalize(process.platform === 'darwin' ? 'NFC' : undefined) }

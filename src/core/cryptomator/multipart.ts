@@ -2,9 +2,10 @@ import type { Readable } from 'node:stream'
 import type { PathRef } from '../contracts/item.ts'
 import type { MultipartFeature, MultipartUpload, OpOptions, PartOptions, UploadedPart, WriteOptions, WriteResult } from '../contracts/session.ts'
 import { BackendError } from '../errors.ts'
+import { dirname } from '../util/paths.ts'
 import { sealedSize } from './content.ts'
 import type { ContentCipher } from './content.ts'
-import { encryptedOptions, located, target, writeResult } from './operations.ts'
+import { encryptedOptions, target, within, writeResult } from './operations.ts'
 import { vaultFailure } from './primitives.ts'
 import { encryptStream } from './streams.ts'
 import { signalOf } from './vault.ts'
@@ -41,14 +42,18 @@ function unwrap(upload: MultipartUpload): { inner: MultipartUpload; header: Buff
 export function createUpload(vault: Vault, io: Io, file: PathRef, options: WriteOptions): Promise<MultipartUpload> {
   const multipart = io.features.multipart!
   const cipher = vault.layout.content
-  return located(file.path, async () => {
+  return within(vault, file.path, async () => {
     if (options.size === undefined && cipher.terminated) throw new BackendError('unsupported', 'The size of the file has to be known in advance.')
-    const { content } = await target(vault, io, file, options)
-    const upload = await multipart.create(content, encryptedOptions(vault, options))
-    if (upload.partSize !== undefined) {
-      await multipart.abort(upload, signalOf(options)).catch(() => undefined)
-      throw new BackendError('unsupported', 'The server demands a part size that encrypted files cannot have.')
-    }
+    vault.renew()
+    const { upload, slot } = await target(vault, io, file, options, async (content, slot) => {
+      const upload = await multipart.create(content, encryptedOptions(vault, options))
+      if (upload.partSize !== undefined) {
+        await multipart.abort(upload, signalOf(options)).catch(() => undefined)
+        throw new BackendError('unsupported', 'The server demands a part size that encrypted files cannot have.')
+      }
+      return { upload, slot }
+    })
+    if (slot.container) vault.filling.add(slot.container)
     return {
       ...upload,
       file: { path: file.path, type: 'file' },
@@ -74,7 +79,7 @@ function clearPart(cipher: ContentCipher, size: number, first: boolean): number 
 
 export function uploadPart(vault: Vault, io: Io, upload: MultipartUpload, number: number, source: Readable, part: PartOptions): Promise<UploadedPart> {
   const cipher = vault.layout.content
-  return located(upload.file.path, async () => {
+  return within(vault, upload.file.path, async () => {
     const { inner, header, total } = unwrap(upload)
     const { offset, size } = part
     const last = total !== undefined && offset + size === total
@@ -95,7 +100,7 @@ export function uploadPart(vault: Vault, io: Io, upload: MultipartUpload, number
 }
 
 export function listParts(vault: Vault, io: Io, upload: MultipartUpload, options?: OpOptions): Promise<UploadedPart[]> {
-  return located(upload.file.path, async () => {
+  return within(vault, upload.file.path, async () => {
     const parts = await io.features.multipart!.listParts!(unwrap(upload).inner, options)
     return parts.map(p => ({ ...p, size: clearPart(vault.layout.content, p.size, p.number === 1) }))
   })
@@ -103,17 +108,26 @@ export function listParts(vault: Vault, io: Io, upload: MultipartUpload, options
 
 export function completeUpload(vault: Vault, io: Io, upload: MultipartUpload, parts: UploadedPart[], options?: OpOptions): Promise<WriteResult> {
   const cipher = vault.layout.content
-  return located(upload.file.path, async () => {
+  return within(vault, upload.file.path, async () => {
     const size = parts.reduce((n, p) => n + p.size, 0)
     const { inner, total } = unwrap(upload)
     if (total !== undefined && size !== total) throw new BackendError('interoperability', `Expected ${total} bytes but the parts have ${size}`)
     const last = Math.max(...parts.map(p => p.number))
     const result = await io.features.multipart!.complete(inner, parts.map(p => ({ ...p, size: sealedPart(cipher, p.size, p.number === 1, p.number === last) })), options)
     const slot = await vault.slot(io, upload.file.path, 'file', options)
+    if (slot.container) vault.filling.delete(slot.container)
+    // The place was chosen when the upload began.
+    await vault.confirm(io, upload.file.path, slot.container ? { path: inner.file.path, container: dirname(inner.file.path) } : { path: inner.file.path }, options)
     return writeResult(vault, upload.file.path, slot, result, size)
   })
 }
 
-export function abortUpload(io: Io, upload: MultipartUpload, options?: OpOptions): Promise<void> {
-  return io.features.multipart!.abort(unwrap(upload).inner, options)
+/** Possible without the keys, since nothing is written. With them, the place that was prepared for the file is removed. */
+export async function abortUpload(vault: Vault | undefined, io: Io, upload: MultipartUpload, options?: OpOptions): Promise<void> {
+  await io.features.multipart!.abort(unwrap(upload).inner, options)
+  if (!vault) return
+  const slot = await within(vault, upload.file.path, () => vault.slot(io, upload.file.path, 'file', options)).catch(() => undefined)
+  if (!slot?.container) return
+  vault.filling.delete(slot.container)
+  await vault.tidy(io, slot)
 }

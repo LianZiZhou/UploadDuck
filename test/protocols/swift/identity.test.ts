@@ -97,6 +97,13 @@ describe('other identity services', () => {
     expect(mock.identityLog.at(-1)!.path).toBe('GET /auth/v1.0')
     for (const { session } of [v3, v2, v1]) await session.close()
   })
+  // The example of https://docs.openstack.org/api-ref/identity/v3/#show-v3-api-details has the media types before the id.
+  it('recognises the version document whatever the order of its fields', async () => {
+    mock.versionDocument = id => ({ version: { status: 'stable', updated: '2013-03-06T00:00:00Z', 'media-types': [{ base: 'application/json', type: 'application/vnd.openstack.identity-v3+json' }], id, links: [] } })
+    const { session } = await open(mock, { context: undefined })
+    expect(mock.identityLog.at(-1)!.path).toBe('POST /v3/auth/tokens')
+    await session.close()
+  })
 })
 
 describe('regions', () => {

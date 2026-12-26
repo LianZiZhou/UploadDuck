@@ -32,7 +32,11 @@ export async function writeAcl(s: S3Session, item: PathRef, acl: Acl, options: O
   const request = { method: 'PUT', ...target, query: { acl: '', ...versionQuery(item) }, ...(options.signal && { signal: options.signal }) }
   if (acl.canned) { await s.send({ ...request, headers: { 'x-amz-acl': acl.canned } }); return }
   // The document must name the owner, who cannot be changed.
-  const { owner } = await getAcl(s, target.bucket, 'key' in target ? target.key : undefined, item, options.signal)
+  let owner: string
+  try { ({ owner } = await getAcl(s, target.bucket, 'key' in target ? target.key : undefined, item, options.signal)) } catch (e) {
+    if (hasCode(e, 'NoSuchKey') && item.type === 'directory') return
+    throw e
+  }
   await s.send({ ...request, ...xmlBody(buildAcl(acl, owner)) })
 }
 

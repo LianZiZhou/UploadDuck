@@ -3,10 +3,13 @@ import { DEFAULTS } from '../../../../shared/defaults.ts'
 import { t } from '../../../../shared/i18n.ts'
 import { Button, CheckBox, ComboBox, Dialog, Field, ListView, TextBox, showContextMenu, showDialog } from '../../../kit/index.ts'
 import type { Column } from '../../../kit/index.ts'
-import { ENUMS, describeKey, isSecret, kindOf, validatorOf } from '../catalogue.ts'
+import { AUTOMATIC, ENUMS, describeKey, isSecret, kindOf, validatorOf } from '../catalogue.ts'
 import { Hint, Problem } from '../controls.tsx'
 import { usePrefs } from '../store.ts'
 import type { PrefStore } from '../store.ts'
+
+/** Text for a missing value. */
+const nothing = (key: string) => AUTOMATIC.includes(key) ? t('(automatic)') : t('(empty)')
 
 /** Searches keys, values and descriptions. Secrets are only found by their key. */
 export function filterKeys(store: Pick<PrefStore, 'keys' | 'get' | 'modified'>, query: string, modifiedOnly: boolean): string[] {
@@ -34,11 +37,11 @@ function EditDialog({ name, value, onClose }: { name?: string; value: string; on
       <div className="pref-group">
         <Field label={t('Key:')} labelWidth={60}><TextBox value={key} onChange={setKey} readOnly={name !== undefined} autoFocus={name === undefined} width="100%" /></Field>
         <Field label={t('Value:')} labelWidth={60}>
-          {values ? <ComboBox value={text} items={values.map(v => ({ value: v, label: v || t('(empty)') }))} onChange={setText} width={200} />
+          {values ? <ComboBox value={text} items={values.map(v => ({ value: v, label: v || nothing(key) }))} onChange={setText} width={200} />
             : <TextBox value={text} onChange={setText} autoFocus={name !== undefined} selectOnFocus width="100%" password={isSecret(key)} />}
         </Field>
         <Hint>{describeKey(key)}</Hint>
-        {name !== undefined && DEFAULTS[name] !== undefined && <Hint>{t('Default: {0}', DEFAULTS[name] || t('(empty)'))}</Hint>}
+        {name !== undefined && (DEFAULTS[name] !== undefined || AUTOMATIC.includes(name)) && <Hint>{t('Default: {0}', DEFAULTS[name] || nothing(name))}</Hint>}
         <Problem text={error} />
       </div>
     </Dialog>
@@ -69,8 +72,8 @@ export function AdvancedPage() {
   const reset = () => prefs.reset(resettable)
   const columns: Column<string>[] = [
     { id: 'key', label: t('Key'), width: 250, render: k => prefs.modified(k) ? <b>{k}</b> : k },
-    { id: 'value', label: t('Value'), width: 150, render: k => isSecret(k) && prefs.get(k) ? '••••••' : prefs.get(k) },
-    { id: 'state', label: t('Status'), width: 80, render: k => prefs.modified(k) ? t('Modified') : t('Default') },
+    { id: 'value', label: t('Value'), width: 150, render: k => isSecret(k) && prefs.get(k) ? '••••••' : prefs.get(k) || (AUTOMATIC.includes(k) ? <span className="pref-nothing">{nothing(k)}</span> : '') },
+    { id: 'state', label: t('Status'), width: 80, render: k => prefs.modified(k) ? t('Changed') : t('Default') },
   ]
   return (
     <div className="pref-list-page">

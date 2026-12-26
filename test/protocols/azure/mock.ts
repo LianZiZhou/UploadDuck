@@ -20,7 +20,7 @@ const VERSION = '2023-11-03'
 
 interface Node {
   directory: boolean; data: Buffer; content: Record<string, string>; metadata: Record<string, string>; owner: string; group: string; acl: string
-  etag: string; modified: Date; created: Date; type: string; md5?: string; copy?: { id: string; status: string; polls: number; data: Buffer; description?: string }
+  etag: string; modified: Date; created: Date; type: string; md5?: string; tags?: string; /** Written with the Data Lake Storage API, which hides the blocks from the Blob API. */ dfs?: boolean; copy?: { id: string; status: string; polls: number; data: Buffer; description?: string }
 }
 interface Deleted { container: string; path: string; id: string; node: Node }
 interface Reply { status: number; headers?: Record<string, string | number | undefined>; body?: string | Buffer }
@@ -37,6 +37,7 @@ const OPERATIONS: Record<string, { query: string[]; headers?: string[]; metadata
   'GET containers': { query: ['comp', 'include', 'marker', 'maxresults', 'prefix'] },
   'PUT container': { query: ['restype'], headers: ['x-ms-blob-public-access'], metadata: true },
   'HEAD container': { query: ['restype'] },
+  'GET tags': { query: ['comp'] },
   'DELETE container': { query: ['restype'] },
   'GET list': { query: ['restype', 'comp', 'prefix', 'delimiter', 'marker', 'maxresults', 'include', 'showonly'] },
   'POST batch': { query: ['restype', 'comp'] },
@@ -47,7 +48,7 @@ const OPERATIONS: Record<string, { query: string[]; headers?: string[]; metadata
   'PUT metadata': { query: ['comp'], metadata: true },
   'PUT properties': { query: ['comp'], headers: STORED },
   'PUT undelete': { query: ['comp'], headers: ['x-ms-undelete-source'] },
-  'PUT copy': { query: [], headers: ['x-ms-copy-source', 'x-ms-copy-source-authorization', 'x-ms-requires-sync', 'x-ms-access-tier'], metadata: true },
+  'PUT copy': { query: [], headers: ['x-ms-copy-source', 'x-ms-copy-source-authorization', 'x-ms-requires-sync', 'x-ms-access-tier', 'x-ms-tags'], metadata: true },
   'PUT copy abort': { query: ['comp', 'copyid'], headers: ['x-ms-copy-action'] },
   'PUT block': { query: ['comp', 'blockid'], headers: ['x-ms-content-crc64'] },
   'GET blocklist': { query: ['comp', 'blocklisttype'] },
@@ -76,7 +77,15 @@ export class MockAzure {
   hosts = new Set<string>()
   /** Deviations that a test asks for. */
   denyAccountInfo = false
+  /** Error code with which service signatures are refused for account information. */
+  refuseAccountInfo: string | undefined
+  /** Repeats the first page of listings forever. */
+  sameMarker = false
+  /** Service signatures do not cover the properties of containers. */
+  denyContainerInfo = false
   denySyncCopy = false
+  /** Rejects tokens. */
+  revoked = false
   denyBatch = false
   busy = new Set<string>()
   copyPolls = 0
@@ -84,6 +93,10 @@ export class MockAzure {
   /** Portions in which folders are renamed and deleted. */
   portions = 1
   corruptRange = false
+  /** Address that every request except for the login is redirected to. */
+  redirect: string | undefined
+  /** Called with every operation after it was executed; true cuts the connection instead of answering. */
+  lose: ((operation: string) => boolean) | undefined
   /** Bytes of a download that are sent before the server falls silent. */
   stallAfter: number | undefined
   challenge = 'https://login.microsoftonline.us/11111111-2222-3333-4444-555555555555/oauth2/authorize'
@@ -147,8 +160,12 @@ export class MockAzure {
 
   async #serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const chunks: Buffer[] = []
-    for await (const c of req) chunks.push(c as Buffer)
+    // Clients that cancel close the connection.
+    try { for await (const c of req) chunks.push(c as Buffer) } catch { return }
+    const seen = this.log.length
+    if (this.redirect) { res.writeHead(307, { location: this.redirect }).end(); return }
     const reply = await this.#answer(req.method!, req.headers.host!, req.url!, req.headers, req.rawHeaders, Buffer.concat(chunks))
+    if (this.lose?.(this.log[seen] ?? '')) { req.socket.destroy(); return }
     const body = reply.body ?? ''
     res.writeHead(reply.status, { 'x-ms-version': VERSION, ...Object.fromEntries(Object.entries(reply.headers ?? {}).filter(([, v]) => v !== undefined)), ...(req.method !== 'HEAD' && { 'content-length': Buffer.byteLength(body as string) }) } as http.OutgoingHttpHeaders)
     if (this.stallAfter !== undefined && req.method === 'GET' && !req.url!.includes('?')) { res.write(body.slice(0, this.stallAfter)); return }
@@ -197,7 +214,7 @@ export class MockAzure {
     if (authorization === undefined) throw new Failure(401, 'NoAuthenticationInformation', 'Server failed to authenticate the request. Please refer to the information in the www-authenticate header.')
     if (Math.abs(Date.parse(headers['x-ms-date'] as string) - Date.now()) > 15 * 60_000) throw new Failure(403, 'AuthenticationFailed', 'Request date header too old')
     if (authorization.startsWith('Bearer ')) {
-      if (authorization !== `Bearer ${MOCK_TOKEN}`) throw new Failure(401, 'InvalidAuthenticationInfo', 'Lifetime validation failed. The token is expired.')
+      if (this.revoked || authorization !== `Bearer ${MOCK_TOKEN}`) throw new Failure(401, 'InvalidAuthenticationInfo', 'Lifetime validation failed. The token is expired.')
       return
     }
     const canonical = Object.keys(headers).filter(k => k.startsWith('x-ms-')).sort().map(k => `${k}:${headers[k]}\n`).join('')
@@ -244,6 +261,7 @@ export class MockAzure {
     return Object.fromEntries(STORED.filter(k => k !== 'x-ms-blob-content-md5' && r.headers[k] !== undefined).map(k => [k.slice('x-ms-blob-'.length), r.headers[k] as string]))
   }
   #guard(r: Request): void { if (r.headers['if-none-match'] === '*' && this.node(r.container, r.key)) throw new Failure(409, r.dfs ? 'PathAlreadyExists' : 'BlobAlreadyExists', 'The specified blob already exists.') }
+  #unchanged(r: Request, n: Node): void { if (r.headers['if-match'] !== undefined && r.headers['if-match'] !== n.etag) throw new Failure(412, 'ConditionNotMet', 'The condition specified using HTTP conditional header(s) is not met.') }
   #blockKey(r: Request): string { return `${r.container}/${r.key}` }
 
   /** Properties as response headers. */
@@ -252,7 +270,7 @@ export class MockAzure {
     return {
       ...n.content, ...Object.fromEntries(Object.entries(n.metadata).map(([k, v]) => [`x-ms-meta-${k}`, v])), etag: n.etag, 'last-modified': n.modified.toUTCString(), 'x-ms-creation-time': n.created.toUTCString(),
       'x-ms-blob-type': n.type, 'x-ms-resource-type': n.directory ? 'directory' : 'file', 'x-ms-owner': n.owner, 'x-ms-group': n.group, 'x-ms-permissions': mode, 'x-ms-acl': n.acl, 'x-ms-server-encrypted': 'true',
-      'x-ms-access-tier': 'Hot', 'x-ms-access-tier-inferred': 'true', 'content-md5': n.md5, 'content-length': n.data.length,
+      'x-ms-access-tier': 'Hot', 'x-ms-access-tier-inferred': 'true', 'content-md5': n.md5, 'content-length': n.data.length, 'x-ms-tag-count': n.tags && [...new URLSearchParams(n.tags)].length,
       ...(n.copy && { 'x-ms-copy-id': n.copy.id, 'x-ms-copy-status': n.copy.status, 'x-ms-copy-status-description': n.copy.description }),
     }
   }
@@ -275,6 +293,7 @@ export class MockAzure {
     const { operation, container, key, headers, body } = r, q = r.url.searchParams
     switch (operation) {
       case 'GET account':
+        if (this.refuseAccountInfo && q.has('sig')) throw new Failure(403, this.refuseAccountInfo, 'Server failed to authenticate the request.')
         if (this.denyAccountInfo) throw new Failure(403, 'AuthorizationPermissionMismatch', 'This request is not authorized to perform this operation using this permission.')
         return { status: 200, headers: { 'x-ms-sku-name': 'Standard_LRS', 'x-ms-account-kind': 'StorageV2', 'x-ms-is-hns-enabled': 'true' } }
       case 'GET containers':
@@ -283,10 +302,11 @@ export class MockAzure {
         if (this.containers.has(container)) throw new Failure(409, 'ContainerAlreadyExists')
         this.containers.set(container, new Map())
         return { status: 201 }
-      case 'HEAD container': this.#container(container); return { status: 200, headers: { etag: '"0x1"', 'last-modified': new Date().toUTCString() } }
+      case 'HEAD container': this.#container(container); if (this.denyContainerInfo) throw new Failure(403, 'AuthorizationPermissionMismatch'); return { status: 200, headers: { etag: '"0x1"', 'last-modified': new Date().toUTCString() } }
+      case 'GET tags': return { status: 200, body: `<?xml version="1.0" encoding="utf-8"?><Tags><TagSet>${[...new URLSearchParams(this.#path(r).tags ?? '')].map(([k, v]) => `<Tag>${el('Key', k)}${el('Value', v)}</Tag>`).join('')}</TagSet></Tags>` }
       case 'DELETE container': this.#container(container); this.containers.delete(container); return { status: 202 }
-      case 'HEAD filesystem': this.#container(container); return { status: 200, headers: { 'x-ms-namespace-enabled': 'true' } }
-      case 'GET list': return { status: 200, headers: { 'content-type': 'application/xml' }, body: this.#list(r) }
+      case 'HEAD filesystem': this.#container(container); if (this.denyContainerInfo) throw new Failure(403, 'AuthorizationPermissionMismatch'); return { status: 200, headers: { 'x-ms-namespace-enabled': 'true' } }
+      case 'GET list': if (q.has('sig') && !q.get('sp')!.includes('l')) throw new Failure(403, 'AuthorizationPermissionMismatch'); return { status: 200, headers: { 'content-type': 'application/xml' }, body: this.#list(r) }
       case 'PUT blob': {
         this.#container(container)
         this.#guard(r)
@@ -299,6 +319,7 @@ export class MockAzure {
         return { status: 201, headers: { etag: node.etag, 'last-modified': node.modified.toUTCString(), 'content-md5': checksum } }
       }
       case 'HEAD blob': {
+        if (q.has('sig') && !q.get('sp')!.includes('r')) throw new Failure(403, 'AuthorizationPermissionMismatch')
         const n = this.#path(r)
         if (n.copy?.status === 'pending' && --n.copy.polls <= 0) { n.copy.status = this.failCopy ? 'failed' : 'success'; if (this.failCopy) n.copy.description = this.failCopy; else { n.data = n.copy.data; n.md5 = md5(n.data) } }
         return { status: 200, headers: this.#describe(n) }
@@ -332,12 +353,16 @@ export class MockAzure {
       }
       case 'PUT metadata': {
         const n = this.#path(r), metadata = this.#metadata(r)
+        this.#unchanged(r, n)
+        n.etag = `"0x${++this.#counter}"`
         if (n.directory && metadata.hdi_isfolder !== 'true') throw new Failure(400, 'InvalidMetadata', 'The folder marker was dropped')
         n.metadata = metadata
         return { status: 200 }
       }
-      case 'PUT properties': { const n = this.#path(r); n.content = this.#content(r); const sum = headers['x-ms-blob-content-md5'] as string | undefined; if (sum) n.md5 = sum; else delete n.md5; return { status: 200 } }
+      case 'PUT properties': { const n = this.#path(r); this.#unchanged(r, n); n.etag = `"0x${++this.#counter}"`; n.content = this.#content(r); const sum = headers['x-ms-blob-content-md5'] as string | undefined; if (sum) n.md5 = sum; else delete n.md5; return { status: 200, headers: { etag: n.etag } } }
       case 'PUT block': {
+        const existing = this.node(container, key)
+        if (existing && (existing.dfs || existing.type !== 'BlockBlob')) throw new Failure(409, 'InvalidBlobType', 'The blob type is invalid for this operation.')
         const id = q.get('blockid')!, blocks = this.#blocks.get(this.#blockKey(r)) ?? new Map<string, Buffer>()
         if (Buffer.from(id, 'base64').length > 64 || [...blocks.keys()].some(k => k.length !== id.length)) throw new Failure(400, 'InvalidBlobOrBlock', 'The specified blob or block content is invalid.')
         if (headers['content-md5'] !== undefined && headers['content-md5'] !== md5(body)) throw new Failure(400, 'Md5Mismatch')
@@ -347,7 +372,7 @@ export class MockAzure {
       case 'GET blocklist': {
         const blocks = this.#blocks.get(this.#blockKey(r))
         this.#container(container)
-        if (!blocks) this.#path(r)
+        if (!blocks && this.#path(r).type !== 'BlockBlob') throw new Failure(409, 'InvalidBlobType', 'The blob type is invalid for this operation.')
         return { status: 200, body: `<?xml version="1.0" encoding="utf-8"?><BlockList><CommittedBlocks />${`<UncommittedBlocks>${[...blocks ?? []].map(([id, d]) => `<Block>${el('Name', id)}${el('Size', d.length)}</Block>`).join('')}</UncommittedBlocks>`}</BlockList>` }
       }
       case 'PUT blocklist': {
@@ -433,8 +458,10 @@ export class MockAzure {
     const [, container, ...rest] = decodeURIComponent(url.pathname).split('/')
     const source = this.node(container!, rest.join('/'))
     if (!source) throw new Failure(404, 'CannotVerifyCopySource', 'The specified resource does not exist.')
-    const id = `copy-${++this.#counter}`, pending = !sync && this.copyPolls > 0
-    const node = this.#node(pending ? Buffer.alloc(0) : source.data, { content: { ...source.content }, metadata: { ...source.metadata }, copy: { id, status: pending ? 'pending' : 'success', polls: this.copyPolls, data: source.data } })
+    const existing = this.node(r.container, r.key)
+    if (existing && existing.type !== source.type) throw new Failure(409, 'InvalidBlobType', 'The blob type is invalid for this operation.')
+    const id = `copy-${++this.#counter}`, pending = !sync && this.copyPolls > 0, tags = r.headers['x-ms-tags'] as string | undefined
+    const node = this.#node(pending ? Buffer.alloc(0) : source.data, { type: source.type, content: { ...source.content }, metadata: { ...source.metadata }, ...(tags && { tags }), copy: { id, status: pending ? 'pending' : 'success', polls: this.copyPolls, data: source.data } })
     this.#store(r.container, r.key, node)
     return { status: 202, headers: { 'x-ms-copy-id': id, 'x-ms-copy-status': node.copy!.status, etag: node.etag } }
   }
@@ -488,8 +515,8 @@ export class MockAzure {
       }
       return [`<Blob>${el('Name', name)}${id ? `<Deleted>true</Deleted>${el('DeletionId', id)}` : ''}${properties}${metadata}</Blob>`]
     })
-    const size = Math.min(Number(q.get('maxresults') ?? 5000), 5), start = Number(q.get('marker') ?? 0)
+    const size = Math.min(Number(q.get('maxresults') ?? 5000), 5), start = this.sameMarker ? 0 : Number(q.get('marker') ?? 0)
     const next = start + size < entries.length ? String(start + size) : ''
-    return `<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="${r.container}"><Blobs>${entries.slice(start, start + size).join('')}</Blobs>${next ? el('NextMarker', next) : '<NextMarker />'}</EnumerationResults>`
+    return `<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="${r.container}"><Blobs>${entries.slice(start, start + size).join('')}</Blobs>${this.sameMarker ? el('NextMarker', 'same') : next ? el('NextMarker', next) : '<NextMarker />'}</EnumerationResults>`
   }
 }

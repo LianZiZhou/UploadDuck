@@ -6,17 +6,27 @@ import { showError } from '../shared/errors.ts'
 import { CERTIFICATE_FILTERS, KEY_FILTERS, keyTexts, PathField } from '../shared/PathField.tsx'
 import { protocolItems, protocolKey } from '../shared/protocols.ts'
 import { ENCODINGS, oauthHint, parseLabels, problemOf } from './draft.ts'
-import { useHostUrl, useReachability, type HostDraft } from './useHostDraft.ts'
+import { useHostUrl, useReachability, type HostDraft, type SuggestedField } from './useHostDraft.ts'
 
 const LABEL = 112
+const DOTS = '\u2022'.repeat(8)
+
+export interface StoredPassword {
+  /** Undefined until it is known. */
+  exists: boolean | undefined
+  /** The last password was not accepted by the credential store. */
+  refused: boolean
+  commit(): void
+  forget(): void
+}
 
 /** All settings of a host, shown as far as its protocol descriptor allows them to be configured. */
-export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSubmit }: {
+export function HostForm({ draft, nickname, stored, onSubmit }: {
   draft: HostDraft
   /** Shows the settings that only bookmarks have. */
   nickname?: boolean
-  onPasswordCommit?: () => void
-  passwordHint?: string
+  /** Password in the credential store. Without it the password is only used for one connection. */
+  stored?: StoredPassword
   /** Enter in the server field, which would only apply the URL otherwise. */
   onSubmit?: () => void
 }) {
@@ -31,7 +41,8 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
   if (!host || !d) return null
 
   const toggle = () => { setMore(!more); window.duck.engine.call('prefs.set', 'bookmark.toggle.options', String(!more)).catch(showError) }
-  const problem = problemOf(host, d)
+  // An empty form is not a mistake yet.
+  const problem = draft.touched || host.nickname || host.hostname ? problemOf(host, d) : undefined
   const alert = problem ? t(problem) : reachability.state === 'unreachable' ? reachability.reason ? t(reachability.reason) : t('The server cannot be reached.') : undefined
   const explain = () => void showMessageBox({
     caption: t('Reachability'), icon: 'warning', message: alert ?? '', ...(!problem && { detail: t('Check the server name, the port, and your network connection.') }),
@@ -41,6 +52,7 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
   const key = keyTexts(d.category)
   const hint = oauthHint(d)
   const byDefault = { value: '', label: t('Default') }
+  const suggestion = (field: SuggestedField) => draft.suggested.has(field) && 'ud-suggested'
 
   return (
     <div className="ud-stack">
@@ -51,10 +63,10 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
         <div className="ud-row">
           <div className="ud-grow">
             <TextBox width="100%" value={draft.server} disabled={!d.hostnameConfigurable} placeholder={d.hostnamePlaceholder ?? d.defaultHostname} autoFocus={!nickname && d.hostnameConfigurable}
-              onChange={draft.setServer} onCommit={() => void draft.settle()} onKeyDown={e => { if (onSubmit && e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); onSubmit() } }} />
+              onChange={draft.setServer} onCommit={() => void draft.settle().then(draft.suggest)} onKeyDown={e => { if (onSubmit && e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); onSubmit() } }} />
           </div>
           <span>{t('Port:')}</span>
-          <TextBox width={48} value={host.port > 0 ? String(host.port) : ''} disabled={!d.portConfigurable} onChange={v => { if (/^\d*$/.test(v)) change({ port: Number(v) }) }} />
+          <TextBox className={`ud-port ${suggestion('port') || ''}`} width={48} value={host.port > 0 ? String(host.port) : ''} disabled={!d.portConfigurable} onChange={v => { if (/^\d*$/.test(v)) change({ port: Number(v) }) }} />
         </div>
       </Field>
       <Field label={t('URL:')} labelWidth={LABEL}>
@@ -65,14 +77,19 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
       </Field>
       {d.usernameConfigurable && (
         <Field label={t('&Username:')} labelWidth={LABEL}>
-          <TextBox width="100%" value={anonymous ? 'anonymous' : host.username ?? ''} disabled={anonymous} placeholder={d.usernamePlaceholder && t(d.usernamePlaceholder)} onChange={v => change({ username: v })} />
+          <TextBox className={suggestion('username') || undefined} width="100%" value={anonymous ? 'anonymous' : host.username ?? ''} disabled={anonymous} placeholder={d.usernamePlaceholder && t(d.usernamePlaceholder)} onChange={v => change({ username: v })} />
         </Field>
       )}
       {d.passwordConfigurable && (
         <Field label={t('&Password:')} labelWidth={LABEL}>
-          <TextBox width="100%" password value={anonymous ? '' : draft.password} disabled={anonymous} placeholder={passwordHint ?? (d.passwordPlaceholder && t(d.passwordPlaceholder))} onChange={draft.setPassword} onCommit={onPasswordCommit} />
+          <div className="ud-row">
+            <div className="ud-grow"><TextBox width="100%" password value={anonymous ? '' : draft.password} disabled={anonymous} placeholder={stored ? stored.exists ? DOTS : stored.exists === false ? t('Not saved') : '' : d.passwordPlaceholder && t(d.passwordPlaceholder)} onChange={draft.setPassword} onCommit={stored?.commit} /></div>
+            {stored && <Button label={t('Forget')} title={t('Delete the saved password')} disabled={anonymous || !stored.exists} onClick={stored.forget} />}
+          </div>
         </Field>
       )}
+      {stored?.refused && <Field label="" labelWidth={LABEL}><span role="alert">{t('The password was not saved. Saving passwords may be switched off in the preferences.')}</span></Field>}
+      {draft.suggested.size > 0 && <Field label="" labelWidth={LABEL}><span>{host.protocol.startsWith('s3') ? t('Suggested by the configuration of the AWS CLI.') : t('Suggested by the configuration of OpenSSH.')}</span></Field>}
       {d.anonymousConfigurable && (
         <Field label="" labelWidth={LABEL}>
           <CheckBox label={t('&Anonymous Login')} checked={anonymous} onChange={on => change({ anonymous: on || undefined, username: on ? 'anonymous' : undefined })} />
@@ -84,7 +101,7 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
         <>
           {d.identityConfigurable && (
             <Field label={key.label} labelWidth={LABEL}>
-              <PathField title={key.title} filters={KEY_FILTERS} value={host.identityFile ?? ''} onChange={v => change({ identityFile: v })} />
+              <PathField className={suggestion('identityFile') || undefined} title={key.title} filters={KEY_FILTERS} value={host.identityFile ?? ''} onChange={v => change({ identityFile: v })} />
             </Field>
           )}
           {d.certificateConfigurable && (
@@ -122,6 +139,7 @@ export function HostForm({ draft, nickname, onPasswordCommit, passwordHint, onSu
               <ComboBox width="100%" value={host.region ?? ''} items={[byDefault, ...d.regions.map(r => ({ value: r, label: r }))]} onChange={v => change({ region: v })} />
             </Field>
           )}
+          {d.regionLabel && !d.regions?.length && <Field label={`${t(d.regionLabel)}:`} labelWidth={LABEL}><TextBox width="100%" value={host.region ?? ''} placeholder={d.region ?? t('Default')} onChange={v => change({ region: v.trim() })} /></Field>}
           {d.roleConfigurable && <Field label={t('Role ARN:')} labelWidth={LABEL}><TextBox width="100%" value={host.role ?? ''} placeholder="arn:aws:iam::123456789012:role/name" onChange={v => change({ role: v })} /></Field>}
           {d.kerberosConfigurable && <Field label={t('Kerberos Realm:')} labelWidth={LABEL}><TextBox width="100%" value={host.kerberosRealm ?? ''} placeholder="EXAMPLE.NET" onChange={v => change({ kerberosRealm: v })} /></Field>}
           {nickname && (

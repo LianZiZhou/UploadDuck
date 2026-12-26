@@ -35,9 +35,10 @@ export async function read(client: B2Client, files: Files, ref: PathRef, options
     return emptyStream()
   }
   // B2 ignores ranges that lie outside of the file and sends all of it.
-  if (response.status === 200 && offset > 0) {
+  const size = Number(response.header('content-length'))
+  if (response.status === 200 && (offset > 0 || (length !== undefined && !(size <= length)))) {
     response.body.destroy()
-    if (offset >= Number(response.header('content-length'))) return emptyStream()
+    if (offset >= size) return emptyStream()
     throw new BackendError('interoperability', 'Server ignored the requested range', { path: ref.path })
   }
   return content(response.body, signal)

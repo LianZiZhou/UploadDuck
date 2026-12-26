@@ -42,6 +42,8 @@ export class Uploader {
       } catch (e) {
         // Upload tokens are rejected with all kinds of 401 codes; asking for a new URL either helps or explains the problem.
         const reason = toBackendError(e)
+        // The other addresses are not younger. Streams get only one attempt, which must not be wasted on them.
+        this.forget(id)
         const error = reason.status === 401 ? new BackendError('retriable', reason.message, { status: 401, cause: e }) : reason
         if (!(content instanceof Uint8Array) || !error.retriable || attempt === ATTEMPTS) throw error
         await sleep(error.retryAfter ?? (attempt - 1) * 500, signal)
@@ -49,8 +51,8 @@ export class Uploader {
     }
   }
 
-  /** Drops the URLs of a large file that is finished or canceled. */
-  forget(fileId: string): void { this.#idle.delete(fileId) }
+  /** Drops the URLs of a bucket, or of a large file that is finished or canceled. */
+  forget(id: string): void { this.#idle.delete(id) }
 
   async #post<T>(target: Target, { content, size, sha1, headers, signal }: UploadRequest): Promise<T> {
     const digest = sha1 ?? (content instanceof Uint8Array ? createHash('sha1').update(content).digest('hex') : undefined)

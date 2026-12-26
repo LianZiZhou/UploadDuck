@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises'
 import { dirname as localDirname, join, relative, resolve, sep } from 'node:path'
-import type { PathRef, RemoteItem, Session } from '../contracts/index.ts'
+import type { ListOptions, PathRef, RemoteItem, Session } from '../contracts/index.ts'
+import { BackendError } from '../errors.ts'
 import { dirname, isDescendant, isFolder, joinPath, normalizePath, refOf } from '../util/paths.ts'
 import type { Connection } from './connections.ts'
 import { isMissing } from './errors.ts'
@@ -43,15 +44,15 @@ export class LocalNames {
   }
 }
 
-/** Remote names that the target server can tell apart. */
+/** Distinct names on the target server, even if the source has several files with the same one. */
 class RemoteNames {
   readonly #used = new DigestSet()
   readonly #sensitive: boolean
   constructor(connection: Connection) { this.#sensitive = connection.pool.descriptor.caseSensitive }
   choose(name: string): string {
-    if (this.#sensitive) return name
+    const key = (choice: string) => this.#sensitive ? choice : choice.normalize('NFC').toLowerCase()
     let choice = name
-    for (let n = 2; !this.#used.add(choice.normalize('NFC').toLowerCase()); n++) choice = numbered(name, n)
+    for (let n = 2; !this.#used.add(key(choice)); n++) choice = numbered(name, n)
     return choice
   }
 }
@@ -64,13 +65,14 @@ export function remoteName(local: string): string { return process.platform === 
 /**
  * All current files of a remote folder with an identifier that is unique in it. A repeated listing after a failure does
  * not repeat files. Some providers allow several files with the same name. Links come last, since looking at their
- * targets needs the session.
+ * targets needs the session. Without `onUnreadable` the listing fails when the folder contains files that cannot be shown.
  */
-export async function listRemote(run: Run, connection: Connection, directory: PathRef, onItem: (item: RemoteItem, key: string, session: Session) => void | Promise<void>): Promise<void> {
+export async function listRemote(run: Run, connection: Connection, directory: PathRef, onItem: (item: RemoteItem, key: string, session: Session) => void | Promise<void>, onUnreadable?: ListOptions['onUnreadable']): Promise<void> {
   const seen = new DigestSet()
+  const unreadable = onUnreadable && { onUnreadable: (entry: { path: string; reason: string }) => { if (seen.add('/unreadable ' + entry.path)) onUnreadable(entry) } }
   await attempt(run, () => connection.use(run.signal, async session => {
     const links: RemoteItem[] = []
-    for await (const chunk of session.features.list(directory, { signal: run.signal })) {
+    for await (const chunk of session.features.list(directory, { signal: run.signal, ...unreadable })) {
       for (const item of chunk) {
         const { previousVersion, deleteMarker, incompleteUpload, trashed } = item.attributes
         if (previousVersion || deleteMarker || incompleteUpload || trashed || item.name === '') continue
@@ -92,7 +94,7 @@ export async function listRemote(run: Run, connection: Connection, directory: Pa
 }
 
 export interface RemoteEntry { ref: PathRef; facts: Facts }
-export function entryOf(item: RemoteItem): RemoteEntry {
+function entryOf(item: RemoteItem): RemoteEntry {
   return { ref: refOf(item), facts: factsOf(item, isFolder(item) || item.linkTargetType === 'directory') }
 }
 
@@ -133,7 +135,7 @@ function follow(folder: Unit, parent: string, real: string, isAbove: (child: str
   return trail.some(t => t === real || isAbove(t, real)) ? undefined : { folder: true, real, trail }
 }
 
-export async function resolveRemoteLink(run: Run, session: Session, folder: Unit, item: RemoteItem): Promise<Resolved> {
+async function resolveRemoteLink(run: Run, session: Session, folder: Unit, item: RemoteItem): Promise<Resolved> {
   const parent = folder.real ?? folder.remote.path
   const real = normalizePath(item.linkTarget?.startsWith('/') ? item.linkTarget : `${parent}/${item.linkTarget ?? item.name}`)
   let type = item.linkTargetType
@@ -201,6 +203,11 @@ function inherit(folder: Unit, name: string, append: (parent: string, name: stri
   return folder.real === undefined ? {} : { real: append(folder.real, name), trail: folder.trail ?? [] }
 }
 
+/** A file that exists, but whose name cannot be decrypted. */
+function countUnreadable(run: Run): ListOptions['onUnreadable'] {
+  return ({ path, reason }) => { run.progress.failed(); run.report(new BackendError('vault-failure', reason, { path })) }
+}
+
 // ---- directions
 
 async function walkDownload(run: Run, folder: Unit, emit: Emit): Promise<void> {
@@ -220,7 +227,7 @@ async function walkDownload(run: Run, folder: Unit, emit: Emit): Promise<void> {
       else if (link.followed.folder && !link.followed.real) return skipLink(run, item.path)
     }
     emit(unit)
-  })
+  }, countUnreadable(run))
 }
 
 async function walkUpload(run: Run, folder: Unit, emit: Emit): Promise<void> {
@@ -264,5 +271,5 @@ async function walkCopy(run: Run, folder: Unit, emit: Emit): Promise<void> {
       if (root?.target && 'link' in link) unit.link = relativeLink(path, normalizePath(root.target.path + '/' + link.link.slice(root.remote.path.length)))
     }
     emit(unit)
-  })
+  }, countUnreadable(run))
 }

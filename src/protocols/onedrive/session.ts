@@ -16,6 +16,10 @@ const EXPIRY_MARGIN = 60_000
 /** Answers of the provider to a login that asks for a permission it does not grant. */
 const NOT_GRANTED = new Set<unknown>(['access_denied', 'consent_required', 'invalid_scope'])
 
+/** When a repeated login has not brought the permission, by host. Not every connection of a pool should ask for it again. */
+const declined = new Map<string, number>()
+const ASK_AGAIN = 5 * 60_000
+
 export class OneDriveSession extends BaseSession {
   readonly #graph: GraphClient
   readonly #tree: Tree
@@ -58,7 +62,10 @@ export class OneDriveSession extends BaseSession {
       personal = drive.driveType === 'personal'
     } else if (this.descriptor.id === 'sharepoint') {
       // A login from before the groups were enabled does not include the permission.
-      if (this.#groups) await this.#tree.groups(signal).catch(e => { if (!isDenied(e)) throw e; return this.#login({ ...abort, force: true }) })
+      if (this.#groups && !await this.#canReadGroups(signal) && Date.now() - (declined.get(this.host.uuid) ?? 0) > ASK_AGAIN) {
+        await this.#login({ ...abort, force: true })
+        if (!await this.#canReadGroups(signal)) declined.set(this.host.uuid, Date.now())
+      }
       // Not everybody may open the root site.
       await this.#graph.json({ url: '/sites/root', query: { $select: 'id' }, ...abort }).catch(e => { if (!isDenied(e)) throw e })
     } else {
@@ -77,6 +84,10 @@ export class OneDriveSession extends BaseSession {
 
   async ping(signal?: AbortSignal): Promise<void> {
     await this.#graph.json({ url: '/me', query: { $select: 'id' }, ...(signal && { signal }) })
+  }
+
+  #canReadGroups(signal?: AbortSignal): Promise<boolean> {
+    return this.#tree.groups(signal).then(() => true, e => { if (!isDenied(e)) throw e; return false })
   }
 
   async #login(options: { signal?: AbortSignal; force?: boolean }): Promise<void> {

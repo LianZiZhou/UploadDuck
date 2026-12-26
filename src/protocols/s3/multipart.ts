@@ -1,15 +1,17 @@
 import type { Readable } from 'node:stream'
+import { createHash } from 'node:crypto'
 import type { MultipartFeature, MultipartUpload, OpOptions, PartOptions, PathRef, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { childrenOf, escapeXml, textOf } from '../../core/net/xml.ts'
-import { bufferStream, chunked } from '../../core/util/streams.ts'
-import { asS3Checksum, checksumFrom, hexToBase64, unquote } from './checksum.ts'
+import { chunked } from '../../core/util/streams.ts'
+import { asS3Checksum, checksumFrom, hexToBase64, md5FromEtag, unquote } from './checksum.ts'
 import type { S3Checksum } from './checksum.ts'
 import { hasCode } from './errors.ts'
-import { consuming, head, storedChecksum, uploadBody, verifyReceived, written } from './files.ts'
+import { consuming, head, MAX_PUT_SIZE, memoryBody, storedChecksum, uploadBody, verifyReceived, written } from './files.ts'
+import type { UploadBody } from './files.ts'
 import { pendingUploads } from './listing.ts'
-import { LONG_TIMEOUT, objectOf, uploadHeaders } from './objects.ts'
+import { etagIsMd5, LONG_TIMEOUT, objectOf, uploadHeaders } from './objects.ts'
 import type { S3Session } from './session.ts'
 import type { S3Request } from './types.ts'
 
@@ -18,16 +20,21 @@ const MIB = 1024 * 1024
 /** Cloudflare R2, MEGA S4 and Outscale document that all parts but the last must have the same size. */
 const EQUAL_PARTS = /\.(r2\.cloudflarestorage\.com|s4\.mega\.io|outscale\.com)$/
 
+const equalParts = (s: S3Session): boolean => EQUAL_PARTS.test(s.endpoint.hostname)
+
 function maxParts(s: S3Session): number {
   // Scaleway documents a lower limit than the 10,000 parts of Amazon.
   return s.options.getNumber('s3.upload.multipart.parts', s.endpoint.hostname.endsWith('.scw.cloud') ? 1000 : 10_000)
 }
 function partSize(s: S3Session, size: number): number {
   const needed = Math.ceil(size / maxParts(s) / MIB) * MIB
+  if (needed > MAX_PUT_SIZE) throw new BackendError('invalid-argument', 'The file is larger than the server accepts')
   return Math.max(MIN_PART, s.options.getNumber('s3.upload.multipart.size', 10 * MIB), needed)
 }
 
 export async function createUpload(s: S3Session, file: PathRef, options: WriteOptions): Promise<MultipartUpload> {
+  // Reports files that are too large before anything is sent.
+  partSize(s, options.size ?? 0)
   return startUpload(s, file, uploadHeaders(s, file.path, options), storedChecksum(s), options)
 }
 
@@ -35,23 +42,28 @@ export async function createUpload(s: S3Session, file: PathRef, options: WriteOp
 export async function startUpload(s: S3Session, file: PathRef, headers: Record<string, string>, checksum: S3Checksum | undefined, options: OpOptions): Promise<MultipartUpload> {
   // One checksum of the whole object can be verified after a download, one of all part checksums cannot.
   const checksums = checksum ? { 'x-amz-checksum-algorithm': checksum.toUpperCase(), ...(checksum.startsWith('crc') && { 'x-amz-checksum-type': 'FULL_OBJECT' }) } : {}
-  const root = await s.xml({ method: 'POST', ...objectOf(file), query: { uploads: '' }, headers: { ...headers, ...checksums }, ...(options.signal && { signal: options.signal }) })
+  const { root, response } = await s.document({ method: 'POST', ...objectOf(file), query: { uploads: '' }, headers: { ...headers, ...checksums }, ...(options.signal && { signal: options.signal }) })
   const id = textOf(root, 'UploadId')
   if (!id) throw new BackendError('interoperability', 'Server did not return an upload id', { path: file.path })
-  return { id, file: { path: file.path, type: file.type }, createdAt: Date.now(), ...(checksum && { state: { checksum } }) }
+  const time = Date.parse(response.header('date') ?? '')
+  const state = { ...(checksum && { checksum }), ...(!etagIsMd5(response) && { encrypted: 'true' }) }
+  // The clock of the server, because the date is compared with that of the finished file.
+  return { id, file: { path: file.path, type: file.type }, createdAt: Number.isFinite(time) ? time : s.now().getTime(), ...(Object.keys(state).length > 0 && { state }) }
 }
 
+function requiredChecksum(upload: MultipartUpload): { required?: S3Checksum } {
+  const required = asS3Checksum(upload.state?.checksum)
+  return required ? { required } : {}
+}
 function uploadPart(s: S3Session, upload: MultipartUpload, number: number, source: Readable, part: PartOptions): Promise<UploadedPart> {
-  const { signal } = part
-  return consuming(source, signal, async () => {
-    const required = asS3Checksum(upload.state?.checksum)
-    const body = await uploadBody(s, source, part.size, { ...part, ...(required && { required }) })
-    const response = await s.send({ method: 'PUT', ...objectOf(upload.file), query: { partNumber: number, uploadId: upload.id }, accelerate: true, ...body.request, ...(signal && { signal }) })
-    const checksum = body.sent()
-    verifyReceived(s, upload.file.path, response, checksum)
-    const etag = unquote(response.header('etag'))
-    return { number, size: part.size, ...(etag && { etag }), ...(checksum && { checksum }) }
-  })
+  return consuming(source, part.signal, async () => sendPart(s, upload, number, part.size, await uploadBody(s, source, part.size, { ...part, ...requiredChecksum(upload) }), part))
+}
+async function sendPart(s: S3Session, upload: MultipartUpload, number: number, size: number, body: UploadBody, { signal }: OpOptions): Promise<UploadedPart> {
+  const response = await s.send({ method: 'PUT', ...objectOf(upload.file), query: { partNumber: number, uploadId: upload.id }, accelerate: true, ...body.request, ...(signal && { signal }) })
+  const checksum = body.sent()
+  verifyReceived(upload.file.path, response, body.md5())
+  const etag = unquote(response.header('etag'))
+  return { number, size, ...(etag && { etag }), ...(checksum && { checksum }) }
 }
 
 async function listParts(s: S3Session, upload: MultipartUpload, options: OpOptions = {}): Promise<UploadedPart[]> {
@@ -61,13 +73,32 @@ async function listParts(s: S3Session, upload: MultipartUpload, options: OpOptio
     const root = await s.xml({ ...objectOf(upload.file), query: { uploadId: upload.id, 'part-number-marker': marker }, ...(options.signal && { signal: options.signal }) })
     for (const node of childrenOf(root, 'Part')) {
       const etag = unquote(textOf(node, 'ETag'))
-      const checksum = checksumFrom(a => textOf(node, 'Checksum' + a.toUpperCase()))
+      // Without a checksum nobody could tell the parts of another version of the file. A wrong one only starts the upload anew.
+      const checksum = checksumFrom(a => textOf(node, 'Checksum' + a.toUpperCase())) ?? (upload.state?.encrypted ? undefined : md5FromEtag(etag))
       parts.push({ number: Number(textOf(node, 'PartNumber')), size: Number(textOf(node, 'Size')), ...(etag && { etag }), ...(checksum && { checksum }) })
     }
     const next = textOf(root, 'NextPartNumberMarker')
     if (textOf(root, 'IsTruncated') !== 'true' || !next || next === marker) return parts
     marker = next
   }
+}
+
+/** ETag that S3 gives to a file whose parts have these ETags; undefined when they are no MD5 checksums. */
+function combinedEtag(parts: UploadedPart[]): string | undefined {
+  const hash = createHash('md5')
+  for (const { etag } of parts) { const md5 = md5FromEtag(etag); if (!md5) return undefined; hash.update(Buffer.from(md5.hash, 'hex')) }
+  return `${hash.digest('hex')}-${parts.length}`
+}
+
+/** The object that `upload` has become. An older file with the same name may have the same size and number of parts. */
+async function findCompleted(s: S3Session, upload: MultipartUpload, parts: UploadedPart[], size: number, options: OpOptions): Promise<HttpResponse | undefined> {
+  const found = await head(s, objectOf(upload.file), options).catch(() => undefined)
+  const etag = unquote(found?.header('etag'))
+  if (!found || !etag || Number(found.header('content-length')) !== size) return undefined
+  if (etag === combinedEtag(parts)) return found
+  const created = Date.parse(found.header('last-modified') ?? '')
+  // S3 dates the object back to the begin of the upload, cut to seconds.
+  return etag.endsWith('-' + parts.length) && upload.createdAt !== undefined && created + 5000 > upload.createdAt ? found : undefined
 }
 
 export async function completeUpload(s: S3Session, upload: MultipartUpload, parts: UploadedPart[], options: OpOptions = {}): Promise<WriteResult> {
@@ -77,10 +108,9 @@ export async function completeUpload(s: S3Session, upload: MultipartUpload, part
     const name = p.checksum && p.checksum.algorithm === algorithm ? 'Checksum' + algorithm!.toUpperCase() : undefined
     return `<Part><PartNumber>${p.number}</PartNumber><ETag>"${escapeXml(p.etag ?? '')}"</ETag>${name ? `<${name}>${hexToBase64(p.checksum!.hash)}</${name}>` : ''}</Part>`
   }).join('') + '</CompleteMultipartUpload>'
-  const id = objectOf(upload.file)
   const size = parts.reduce((sum, p) => sum + p.size, 0)
   const request: S3Request = {
-    method: 'POST', ...id, query: { uploadId: upload.id }, body, timeout: LONG_TIMEOUT,
+    method: 'POST', ...objectOf(upload.file), query: { uploadId: upload.id }, body, timeout: LONG_TIMEOUT,
     headers: { 'content-type': 'application/xml', ...(s.aws && !s.legacySignature && { 'x-amz-mp-object-size': size }) }, ...(options.signal && { signal: options.signal }),
   }
   let response: HttpResponse
@@ -91,11 +121,10 @@ export async function completeUpload(s: S3Session, upload: MultipartUpload, part
     etag = unquote(textOf(answer.root, 'ETag'))
   } catch (e) {
     // The first attempt may have succeeded although its answer got lost.
-    if (!hasCode(e, 'NoSuchUpload')) throw e
-    const found = await head(s, id, options).catch(() => undefined)
-    etag = unquote(found?.header('etag'))
-    if (!found || !etag?.endsWith('-' + sorted.length) || Number(found.header('content-length')) !== size) throw e
+    const found = hasCode(e, 'NoSuchUpload') ? await findCompleted(s, upload, sorted, size, options) : undefined
+    if (!found) throw e
     response = found
+    etag = unquote(found.header('etag'))
   }
   return written(upload.file, size, {}, response, undefined, etag)
 }
@@ -115,26 +144,41 @@ async function pending(s: S3Session, file: PathRef, options: OpOptions = {}): Pr
   })
 }
 
+/** Removes an upload after a failure or cancellation, without the signal of the operation. */
+export async function discardUpload(s: S3Session, upload: MultipartUpload): Promise<void> {
+  await abortUpload(s, upload, { signal: AbortSignal.timeout(15_000) }).catch(() => s.context.log.warn('Cannot remove an incomplete upload', { path: upload.file.path }))
+}
+
 /** Uploads a stream of unknown or excessive size; keeps one part in memory. */
 export async function uploadStream(s: S3Session, file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
   const size = options.size === undefined ? partSize(s, 0) : partSize(s, options.size)
   let upload: MultipartUpload | undefined
   const parts: UploadedPart[] = []
   let total = 0
+  // The size of ten thousand equal parts limits a stream of unknown length, so later parts get larger where that is possible.
+  const growing = options.size === undefined && !equalParts(s)
+  const pieces = () => growing ? 2 ** Math.floor(parts.length / Math.ceil(maxParts(s) / 10)) : 1
+  let waiting: Buffer[] = []
+  const send = async () => {
+    if (parts.length === maxParts(s)) throw new BackendError('invalid-argument', 'The file is too large for an upload of unknown size', { path: file.path })
+    const data = Buffer.concat(waiting)
+    waiting = []
+    parts.push(await sendPart(s, upload!, parts.length + 1, data.length, memoryBody(s, data, requiredChecksum(upload!)), options))
+    total += data.length
+  }
   try {
     upload = await createUpload(s, file, options)
     for await (const data of chunked(source, size)) {
-      if (parts.length === maxParts(s)) throw new BackendError('invalid-argument', 'The file is too large for an upload of unknown size', { path: file.path })
-      parts.push(await uploadPart(s, upload, parts.length + 1, bufferStream(data), { offset: total, size: data.length, ...(options.signal && { signal: options.signal }) }))
-      total += data.length
+      waiting.push(data)
+      if (waiting.length >= pieces()) await send()
     }
-    if (options.size !== undefined && total !== options.size) throw new BackendError('invalid-argument', `Expected ${options.size} bytes, got ${total}`)
     // Completing an upload needs at least one part, which may be empty.
-    if (!parts.length) parts.push(await uploadPart(s, upload, 1, bufferStream(new Uint8Array(0)), { offset: 0, size: 0, ...(options.signal && { signal: options.signal }) }))
+    if (waiting.length || !parts.length) await send()
+    if (options.size !== undefined && total !== options.size) throw new BackendError('invalid-argument', `Expected ${options.size} bytes, got ${total}`)
     const { ref, attributes } = await completeUpload(s, upload, parts, options)
     return { ref, attributes: { ...attributes, ...(options.modified !== undefined && { modified: options.modified }) } }
   } catch (e) {
-    if (upload) await abortUpload(s, upload).catch(() => s.context.log.warn('Cannot remove the incomplete upload', { path: file.path }))
+    if (upload) await discardUpload(s, upload)
     throw e
   }
 }
@@ -144,7 +188,7 @@ export function multipartFeature(s: S3Session): MultipartFeature {
     threshold: Math.max(MIN_PART, s.options.getNumber('s3.upload.multipart.threshold', 100 * MIB)),
     minPartSize: MIN_PART, maxParts: maxParts(s), parallel: true,
     partSize: size => partSize(s, size),
-    ...(EQUAL_PARTS.test(s.endpoint.hostname) && { partMultiple: 'equal' as const }),
+    ...(equalParts(s) && { partMultiple: 'equal' as const }),
     create: (file, options) => createUpload(s, file, options),
     pending: (file, options) => pending(s, file, options),
     uploadPart: (upload, number, source, part) => uploadPart(s, upload, number, source, part),

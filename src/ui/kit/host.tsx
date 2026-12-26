@@ -6,6 +6,7 @@ import { Dialog } from './dialog.tsx'
 import { plain } from './dom.ts'
 import { MenuTree } from './menu.tsx'
 import { createStore } from './runtime.ts'
+import { visibleLines } from './text.ts'
 import type { MessageBoxOptions, ShowContextMenu, ShowDialog, ShowMessageBox } from './types.ts'
 
 const entries = createStore<{ id: number; node: ReactNode }[]>([])
@@ -64,8 +65,8 @@ function MessageBox({ options: o, close }: { options: MessageBoxOptions; close: 
     <div className="k-message" role="alert">
       {o.icon && <Icon name={o.icon} size={32} />}
       <div>
-        <div className="k-selectable">{o.message}</div>
-        {o.detail && <div className="k-message-detail k-selectable">{o.detail}</div>}
+        <div className="k-selectable">{visibleLines(o.message)}</div>
+        {o.detail && <div className="k-message-detail k-selectable">{visibleLines(o.detail)}</div>}
         {o.checkbox && <CheckBox label={o.checkbox.label} checked={checked} onChange={setChecked} />}
       </div>
     </div>

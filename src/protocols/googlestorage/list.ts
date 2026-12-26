@@ -1,11 +1,12 @@
 import type { ListOptions, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { globToRegExp } from '../../core/util/glob.ts'
-import { isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
+import { basename, isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
 import { isDenied } from './acl.ts'
 import { BUCKETS, bucketUrl, locate, objectUrl, withSignal } from './api.ts'
 import type { StorageApi } from './api.ts'
 import { FOLDER_TYPE, bucketItem, objectItem } from './items.ts'
+import { pathOfKey } from './names.ts'
 import { BUCKET_FIELDS, OBJECT_FIELDS } from './types.ts'
 import type { BucketList, BucketResource, ObjectResource } from './types.ts'
 
@@ -18,7 +19,7 @@ export async function getObject(api: StorageApi, bucket: string, key: string, ge
   return api.json<ObjectResource>({ url: objectUrl({ bucket, key }), query: { generation, fields: OBJECT_FIELDS }, buckets: [bucket], ...withSignal(signal) })
 }
 
-async function optional<T>(result: Promise<T>): Promise<T | undefined> {
+export async function optional<T>(result: Promise<T>): Promise<T | undefined> {
   try { return await result } catch (e) { if (toBackendError(e).code === 'not-found') return undefined; throw e }
 }
 export async function plainPlaceholder(api: StorageApi, bucket: string, folderKey: string, signal?: AbortSignal): Promise<ObjectResource | undefined> {
@@ -57,7 +58,11 @@ export async function* list(api: StorageApi, directory: PathRef, options: ListOp
     found ||= Boolean(page.items?.length || page.prefixes?.length)
     // Placeholders come first, since they know more than the name of the folder.
     for (const o of page.items ?? []) {
-      if (o.name === prefix) continue
+      if (o.name === prefix) {
+        // The placeholder of this folder. Some programs give it content, which is a file without a name.
+        if (Number(o.size ?? 0) > 0) items.push(objectItem(bucket, o, false))
+        continue
+      }
       const item = isPlainPlaceholder(o) ? objectItem(bucket, { ...o, name: o.name + '/' }) : objectItem(bucket, o)
       if (item.type === 'directory') {
         // With versions, the placeholder of a deleted folder is no reason to show it.
@@ -67,15 +72,12 @@ export async function* list(api: StorageApi, directory: PathRef, options: ListOp
       items.push(item)
     }
     for (const p of page.prefixes ?? []) {
-      const path = joinPath(directory.path, p.slice(prefix.length, -1))
+      const path = joinPath(directory.path, pathOfKey(p.slice(prefix.length, -1)))
       if (folders.has(path)) continue
       folders.add(path)
       items.push(makeItem(path, 'directory'))
     }
-    // Consecutive slashes in object names would make folders without a name, which paths cannot express.
-    const named = items.filter(i => i.name !== '')
-    if (named.length < items.length) api.context.log.warn('Skipped folders without a name', { directory: directory.path })
-    if (named.length) yield named
+    if (items.length) yield items
   }
   if (!found && !(await plainPlaceholder(api, bucket, prefix, signal))) throw new BackendError('not-found', `The folder ${directory.path} does not exist`, { path: directory.path })
 }
@@ -98,7 +100,7 @@ export async function stat(api: StorageApi, ref: PathRef, { signal }: OpOptions 
     if (!key) return await statBucket(api, bucket, signal)
     if (ref.type !== 'directory') {
       const object = await getObject(api, bucket, key, ref.versionId, signal)
-      return objectItem(bucket, isPlainPlaceholder(object) ? { ...object, name: key + '/' } : object)
+      return isPlainPlaceholder(object) ? objectItem(bucket, { ...object, name: key + '/' }) : objectItem(bucket, object, false)
     }
     // The placeholder is the first result, if there is one. Otherwise any file proves that the folder exists.
     const { items = [] } = await api.json<{ items?: ObjectResource[] }>({
@@ -124,7 +126,7 @@ export async function versions(api: StorageApi, file: PathRef, { signal }: OpOpt
     // Results are sorted by name, so all versions precede other names that begin with the same characters.
     if (same.length < items.length) break
   }
-  return out.sort((a, b) => Number(BigInt(b.generation ?? 0) - BigInt(a.generation ?? 0))).map(o => objectItem(bucket, o))
+  return out.sort((a, b) => Number(BigInt(b.generation ?? 0) - BigInt(a.generation ?? 0))).map(o => objectItem(bucket, o, false))
 }
 
 /** Finds files and folders by name below a folder with one flat listing per bucket. */
@@ -143,8 +145,8 @@ export async function* search(api: StorageApi, directory: PathRef, text: string,
       const name = names.pop()!
       let path = directory.path
       for (const n of names) {
-        path = joinPath(path, n)
-        if (n && !folders.has(path) && pattern.test(n)) { folders.add(path); matches.push(makeItem(path, 'directory')) }
+        path = joinPath(path, pathOfKey(n))
+        if (!folders.has(path) && pattern.test(basename(path))) { folders.add(path); matches.push(makeItem(path, 'directory')) }
       }
       if (name && pattern.test(name)) matches.push(objectItem(bucket, o))
     }

@@ -15,7 +15,7 @@ What each protocol can do, and how far that has been tested. The tables follow t
 | **Stand-in, API description** | The same, and every request is also checked against the machine-readable API description of the vendor. |
 | **Vectors** | Published examples with known results, for signatures and encryption. |
 
-Every protocol also runs a common test of about the basics: listing, reading, writing, renaming and deleting files and folders, with unusual names, empty files, missing files and cancellation.
+Every protocol also runs a common test of the basics: listing, reading, writing, renaming and deleting files and folders, with unusual names, empty files, missing files and cancellation.
 
 The tests in `test/interop` connect to real server programs. They are started separately, and their results are not included here yet.
 

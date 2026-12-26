@@ -1,6 +1,6 @@
 import { createDecipheriv } from 'node:crypto'
 import { below, filesBelow, firstExisting, readEach, readText, type ImporterDefinition } from './definition.ts'
-import { createSite, protocolByPort, toPort, type ImportedSite, type ImportProtocol } from './site.ts'
+import { createSite, protocolByPort, toPort, type ImportedSite, type ImportProtocol, type Skip } from './site.ts'
 import { decodeAnsi, hexBytes, parseIni, plausible, type IniSection } from './text.ts'
 
 const KEY = Buffer.from('e1f0c3d2a5b4879669784b5a2d3c0f1e34127856ab90efcd', 'hex')
@@ -35,23 +35,22 @@ function protocolOf(section: IniSection): ImportProtocol {
   }
 }
 
-function read(section: IniSection, folders: string[]): ImportedSite | undefined {
-  const hostname = section.get('host')
+function read(section: IniSection, folders: string[], skip: Skip): ImportedSite | undefined {
   const mode = section.get('pasvmode')
-  return section.name.toLowerCase() !== '_config_' && hostname ? createSite({
-    protocol: protocolOf(section), hostname, port: section.get('port'), nickname: section.name, labels: folders,
+  return section.name.toLowerCase() === '_config_' ? undefined : createSite({
+    protocol: protocolOf(section), hostname: section.get('host'), port: section.get('port'), nickname: section.name, labels: folders,
     username: section.get('uid'), password: revealPassword(section.get('pwd') ?? ''),
     defaultPath: section.get('dir'), downloadFolder: section.get('locdir'), comment: section.get('comment'),
     ftpConnectMode: mode === '1' ? 'passive' : mode === '0' ? 'active' : undefined,
-  }) : undefined
+  }, skip)
 }
 
 export const wsftp: ImporterDefinition = {
   id: 'wsftp',
   name: 'WS_FTP',
   locate: env => firstExisting(...['WS_FTP', 'WS_FTP Professional', 'WS_FTP Home'].map(name => below(env.appData, 'Ipswitch', name, 'Sites'))),
-  async read(path) {
-    return await readEach(await filesBelow(path, /\.ini$/i), async file =>
-      parseIni(await readText(file.path)).map(section => read(section, file.folders)).filter(site => site !== undefined))
+  async read(path, _env, skip) {
+    return await readEach(await filesBelow(path, /\.ini$/i, skip), skip, async file =>
+      parseIni(await readText(file.path)).map(section => read(section, file.folders, skip)).filter(site => site !== undefined))
   },
 }

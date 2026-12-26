@@ -348,6 +348,97 @@ describe.skipIf(!available)('restricted SFTP servers', () => {
       expect((await listAll(s, folder('/'))).filter(i => i.name.includes('.bin')).map(i => i.name)).toEqual(['OLD.bin'])
     })
   })
+  it('renames and deletes files whose names are not valid in the character set', async () => {
+    // Latin-1 names on a server for UTF-8: "caf\xe9", and two that only differ in the invalid byte.
+    const stored = join(temporary.path, 'raw')
+    mkdirSync(join(stored, 'd=FCr'), { recursive: true })
+    for (const name of ['caf=E9.txt', 'x=E4', 'x=F6', 'd=FCr/inner']) writeFileSync(join(stored, name), name)
+    await withServer({ raw: true }, async s => {
+      const { read, move, delete: del, mkdir } = s.features
+      const items = await listAll(s, folder('/raw'))
+      expect(new Set(items.map(i => i.name)).size).toBe(4)
+      const find = (start: string) => items.filter(i => i.name.startsWith(start))
+      expect((await readAll(await read(find('caf')[0]!))).toString()).toBe('caf=E9.txt')
+      // The address survives what happens to paths on the way: JSON, URLs, structured clones.
+      for (const { path } of items) expect(decodeURIComponent(encodeURIComponent(JSON.parse(JSON.stringify(path)) as string))).toBe(path)
+      const [a, b] = find('x').sort((p, q) => p.name < q.name ? -1 : 1)
+      expect([(await readAll(await read(a!))).toString(), (await readAll(await read(b!))).toString()]).toEqual(['x=E4', 'x=F6'])
+      expect(await move!.run(find('caf')[0]!, file('/raw/café.txt'))).toMatchObject({ name: 'café.txt' })
+      expect(existsSync(join(stored, 'caf=C3=A9.txt'))).toBe(true)
+      await del!.run([a!])
+      expect([existsSync(join(stored, 'x=E4')), existsSync(join(stored, 'x=F6'))]).toEqual([false, true])
+      const directory = find('d')[0]!
+      const [inner] = await listAll(s, directory)
+      await mkdir!(folder(`${directory.path}/new`))
+      expect(existsSync(join(stored, 'd=FCr/new'))).toBe(true)
+      await del!.run([inner!, folder(`${directory.path}/new`), directory])
+      expect(existsSync(join(stored, 'd=FCr'))).toBe(false)
+    })
+  })
+  it('does not show names that would lead to another folder', async () => {
+    mkdirSync(join(temporary.path, 'names'))
+    writeFileSync(join(temporary.path, 'names/good'), '')
+    await withServer({ names: ['../../evil', 'a/b', '/etc/passwd', ''] }, async s => {
+      const hidden: string[] = []
+      const items = []
+      for await (const chunk of s.features.list(folder('/names'), { onUnreadable: e => hidden.push(e.path) })) items.push(...chunk)
+      expect(items.map(i => i.path)).toEqual(['/names/good'])
+      expect(hidden).toHaveLength(4)
+    })
+  })
+  it('leaves no gaps after a failed or cancelled upload', async () => {
+    const data = randomBytes(2_000_000)
+    await withServer({ failWrite: 98304 }, async s => {
+      const { write, read } = s.features
+      const stored = async (path: string) => readAll(await read(file(path)))
+      await expect(write!(file('/gap.bin'), bufferStream(data), { size: data.length })).rejects.toMatchObject({ name: 'BackendError' })
+      // The writes after the failed one have succeeded.
+      expect((await stored('/gap.bin')).length).toBe(98304)
+      expect((await stored('/gap.bin')).equals(data.subarray(0, 98304))).toBe(true)
+      const controller = new AbortController()
+      const slow = Readable.from((async function* () { for (let i = 0; i < data.length; i += 100_000) { if (i === 1_000_000) controller.abort(); yield data.subarray(i, i + 100_000) } })(), { objectMode: false })
+      await expect(write!(file('/stopped.bin'), slow, { size: data.length, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+      const rest = await stored('/stopped.bin')
+      expect(rest.equals(data.subarray(0, rest.length))).toBe(true)
+    })
+  })
+  it('does not continue behind the end of a file', async () => {
+    await withServer({}, async s => {
+      const { write, read } = s.features
+      await write!(file('/shrunk.bin'), bufferStream('0123'), { size: 4 })
+      // The status tells the transfer where it can go on.
+      await expect(write!(file('/shrunk.bin'), bufferStream('89'), { append: true, offset: 8, size: 2 })).rejects.toMatchObject({ code: 'conflict', status: 'resume:4' })
+      expect((await readAll(await read(file('/shrunk.bin')))).toString()).toBe('0123')
+    })
+  })
+  it('does not lose the old file when a replacement is cancelled', async () => {
+    await withServer({ extensions: [], renameDelay: 0.3 }, async s => {
+      const { write, move, read } = s.features
+      mkdirSync(join(temporary.path, 'replace'))
+      for (const delay of [100, 450]) {
+        await write!(file('/replace/old'), bufferStream('old'), { size: 3 })
+        await write!(file('/replace/new'), bufferStream('new'), { size: 3 })
+        await move!.run(file('/replace/new'), file('/replace/old'), { overwrite: true, signal: AbortSignal.timeout(delay) }).catch(() => {})
+        const names = (await listAll(s, folder('/replace'))).map(i => i.name).sort()
+        expect(names.filter(n => n.endsWith('.tmp'))).toEqual([])
+        expect((await readAll(await read(file('/replace/old')))).toString()).toBe(names.includes('new') ? 'old' : 'new')
+      }
+    })
+  })
+  it('reads complete files whatever the options say', async () => {
+    const server = await startServer({ root: temporary.path })
+    const { session } = await connect(server.port, user, { options: { 'sftp.read.maxunconfirmed': '0', 'sftp.write.maxunconfirmed': '0' } })
+    const data = randomBytes(1_000_000)
+    await session.features.write!(file('/options.bin'), bufferStream(data), { size: data.length })
+    expect(md5(await readAll(await session.features.read(file('/options.bin'))))).toBe(md5(data))
+    await session.close(); await server.stop()
+  })
+  it('is not connected any more when the server ends only SFTP', async () => {
+    await withServer({}, async s => {
+      await expect(s.features.stat(file('/close-channel'))).rejects.toMatchObject({ code: 'connection-lost' })
+      expect(s.connected).toBe(false)
+    })
+  })
   it('copies with the copy-file extension', async () => {
     await withServer({ extensions: ['copy-file'] }, async (s, server) => {
       await s.features.write!(file('/a.txt'), bufferStream('copied'), { size: 6 })

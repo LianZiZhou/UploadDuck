@@ -145,21 +145,18 @@ describe('upload in parts', () => {
     expect(await mp().complete(simple.upload, simple.parts)).toMatchObject({ attributes: { metadata: { color: 'red' } } })
     expect(server.live('b', 'simple.bin')!.acl).toEqual([{ entity: 'user-a@example.com', role: 'READER' }])
   })
-  it('finds pending uploads and their parts', async () => {
+  it('continues with the parts that the server has', async () => {
     server.pageSize = 1
-    const first = await send('/b/big', [5 * MIB, 5 * MIB, 3])
-    await send('/b/bigger', [10])
+    const { upload, data } = await send('/b/big', [5 * MIB, 5 * MIB, 3])
     const second = await mp().create(file('/b/big'), {})
-    server.uploads.get(first.upload.id)!.initiated = '2020-01-01T00:00:00.000Z'
-    const pending = await mp().pending!(file('/b/big'))
-    expect(pending.map(u => u.id)).toEqual([second.id, first.upload.id])
-    const parts = await mp().listParts!(pending[1]!)
+    const parts = await mp().listParts!(structuredClone(upload))
     expect(parts.map(p => [p.number, p.size])).toEqual([[1, 5 * MIB], [2, 5 * MIB], [3, 3]])
-    await mp().complete(pending[1]!, parts)
-    expect(server.live('b', 'big')!.data.equals(first.data)).toBe(true)
+    await mp().complete(upload, parts)
+    expect(server.live('b', 'big')!.data.equals(data)).toBe(true)
     await mp().abort(second)
     await mp().abort(second)
-    expect((await mp().pending!(file('/b/big'))).length).toBe(0)
+    expect(server.uploads.size).toBe(0)
+    await expect(mp().listParts!(second)).rejects.toMatchObject({ code: 'not-found' })
   })
   it('detects damaged parts and changed files', async () => {
     const upload = await mp().create(file('/b/x'), {})

@@ -63,6 +63,8 @@ export interface S3Request {
   region?: string
   /** Use the transfer acceleration endpoint when the bucket has it enabled. */
   accelerate?: boolean
+  /** Automatic repetitions after retriable failures; default is the preference `connection.retry`. */
+  retries?: number
 }
 
 /** Signed access to the S3 API for features outside of the session, e.g. CloudFront distributions. */
@@ -73,7 +75,7 @@ export interface S3Access {
   readonly region: string
   /** True when connected to Amazon Web Services and not to a compatible store. */
   readonly aws: boolean
-  /** DNS suffix of the AWS partition: `amazonaws.com` or `amazonaws.com.cn`. */
+  /** DNS suffix of the AWS partition: `amazonaws.com`, `amazonaws.com.cn` or `amazonaws.eu`. */
   readonly dnsSuffix: string
   /** Rejects with `S3Error`. The caller must consume or discard the body. */
   request(request: S3Request): Promise<HttpResponse>

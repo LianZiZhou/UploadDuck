@@ -7,6 +7,7 @@ import { emptyStream } from '../../core/util/streams.ts'
 import { locateObject, objectUrl, withSignal } from './api.ts'
 import type { StorageApi } from './api.ts'
 import { toBase64 } from './items.ts'
+import { getObject } from './list.ts'
 
 export async function read(api: StorageApi, file: PathRef, { offset = 0, length, signal }: ReadOptions = {}): Promise<Readable> {
   const target = locateObject(file)
@@ -17,7 +18,12 @@ export async function read(api: StorageApi, file: PathRef, { offset = 0, length,
     // Otherwise the server unpacks files stored with `Content-Encoding: gzip`, and ignores the range.
     headers: { range, 'accept-encoding': 'gzip' }, allow: [416],
   })
-  if (response.status === 416) { await response.discard(); return emptyStream() }
+  if (response.status === 416) {
+    await response.discard()
+    const size = Number((await getObject(api, target.bucket, target.key, file.versionId, signal)).size)
+    if (offset <= size) return emptyStream()
+    throw new BackendError('invalid-argument', `The file has only ${size} bytes`, { path: file.path, status: 416 })
+  }
   if (range && response.status !== 206) {
     response.body.destroy()
     throw new BackendError('interoperability', 'The server ignored the requested range', { path: file.path })

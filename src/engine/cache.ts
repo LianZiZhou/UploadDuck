@@ -1,41 +1,42 @@
-import type { RemoteItem } from '../core/contracts/index.ts'
+import type { PathRef, RemoteItem } from '../core/contracts/index.ts'
 import { isDescendant } from '../core/util/paths.ts'
 
 const MAX_FOLDERS = 1000
+type Folder = Pick<PathRef, 'path' | 'fileId'>
 
 /** Folder listings of one connection; the folders used least recently are dropped first. */
 export class ListingCache {
-  readonly #folders = new Map<string, RemoteItem[]>()
+  readonly #folders = new Map<string, { path: string; items: RemoteItem[] }>()
   /** Counts invalidations, so that a listing that was overtaken by a change is not stored. */
   #generation = 0
 
-  #key(path: string, versions: boolean): string { return (versions ? 'v' : 'c') + path }
+  /** Some providers allow several folders with the same path, which differ by id. */
+  key({ path, fileId }: Folder, versions: boolean): string { return JSON.stringify([versions, path, fileId]) }
 
   get generation(): number { return this.#generation }
 
-  get(path: string, versions = false): RemoteItem[] | undefined {
-    const key = this.#key(path, versions)
-    const items = this.#folders.get(key)
-    if (items) { this.#folders.delete(key); this.#folders.set(key, items) }
-    return items
+  get(folder: Folder, versions = false): RemoteItem[] | undefined {
+    const key = this.key(folder, versions)
+    const known = this.#folders.get(key)
+    if (known) { this.#folders.delete(key); this.#folders.set(key, known) }
+    return known?.items
   }
+  /** Everything listed at a path, whatever the id of the folder. */
+  at(path: string): RemoteItem[] { return [...this.#folders.values()].filter(f => f.path === path).flatMap(f => f.items) }
 
-  set(path: string, versions: boolean, items: RemoteItem[], generation = this.#generation): void {
+  set(folder: Folder, versions: boolean, items: RemoteItem[], generation = this.#generation): void {
     if (generation !== this.#generation) return
-    this.#folders.set(this.#key(path, versions), items)
+    this.#folders.set(this.key(folder, versions), { path: folder.path, items })
     if (this.#folders.size > MAX_FOLDERS) this.#folders.delete(this.#folders.keys().next().value!)
   }
 
+  #drop(matches: (path: string) => boolean): void {
+    this.#generation++
+    for (const [key, { path }] of [...this.#folders]) if (matches(path)) this.#folders.delete(key)
+  }
   /** Drops the listings of `path` and everything below it. */
-  invalidate(path: string): void {
-    this.#generation++
-    for (const key of [...this.#folders.keys()]) { const p = key.slice(1); if (p === path || isDescendant(p, path)) this.#folders.delete(key) }
-  }
+  invalidate(path: string): void { this.#drop(p => p === path || isDescendant(p, path)) }
   /** Drops only the listing of the folder itself. */
-  invalidateFolder(path: string): void {
-    this.#generation++
-    this.#folders.delete(this.#key(path, true))
-    this.#folders.delete(this.#key(path, false))
-  }
-  clear(): void { this.#generation++; this.#folders.clear() }
+  invalidateFolder(path: string): void { this.#drop(p => p === path) }
+  clear(): void { this.#drop(() => true) }
 }

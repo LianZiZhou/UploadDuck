@@ -55,6 +55,12 @@ export class DracoonServer {
   violations: string[] = []
   /** Answers instead of the server when it returns something. */
   intercept: ((request: Seen) => Reply | undefined) | undefined
+  /** Requests that are executed, but whose answer gets lost. */
+  drop: ((request: Seen) => boolean) | undefined
+  /** The total of missing file keys only tells whether there are more. */
+  vagueTotals = false
+  /** Requests that are never answered. */
+  stall: ((request: Seen) => boolean) | undefined
   readonly #api = http.createServer((q, s) => void this.#serve(q, s, seen => this.#handle(seen.request, seen.data)))
   readonly #storage = http.createServer((q, s) => void this.#serve(q, s, seen => this.#store(seen.request, seen.data)))
   #next = 100
@@ -80,6 +86,7 @@ export class DracoonServer {
     this.users.push(user)
     return user
   }
+  addFile(parentId: number, name: string, content: Buffer, keys: Node['keys']): Node { return this.#add({ type: 'file', name, parentId, content, keys }) }
   find(path: string): Node | undefined { return [...this.nodes.values()].find(n => !n.deleted && this.path(n) === path) }
   path(node: Node): string { return (node.parentId ? this.path(this.nodes.get(node.parentId)!) : '') + '/' + node.name }
   /** Reads an encrypted file like another client, with `node:crypto` only. */
@@ -182,8 +189,10 @@ export class DracoonServer {
         body: type.startsWith('application/json') ? JSON.parse(data.toString()) : type.startsWith('application/x-www-form-urlencoded') ? Object.fromEntries(new URLSearchParams(data.toString())) : undefined,
       }
       this.seen.push(request)
+      if (this.stall?.(request)) return
       let reply: Reply
       try { reply = this.intercept?.(request) ?? handle({ request, data }) } catch (e) { if (!(e instanceof ApiFailure)) throw e; reply = e.reply }
+      if (this.drop?.(request)) return void s.destroy()
       const body = reply.raw ?? (reply.body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(reply.body)))
       s.writeHead(reply.status, { ...(body.length && !reply.raw && { 'content-type': 'application/json' }), 'content-length': body.length, ...reply.headers }).end(body)
     } catch (e) { if (!q.destroyed || q.complete) this.violations.push(String((e as Error).stack)); s.destroy() }
@@ -544,6 +553,7 @@ export class DracoonServer {
       .filter(p => userId !== this.me.id && !n.keys.some(k => k.userId === userId && k.key.version === fileKey(p))).map(pair => ({ userId, fileId: n.id, pair }))))
     if (Number(query.limit) > 100) this.violations.push('missingFileKeys is limited to 100 items')
     const { range, items } = this.#page(missing, query)
+    if (this.vagueTotals) range.total = Math.min(range.total, 101)
     return {
       status: 200, body: {
         range, items: items.map(({ userId, fileId }) => ({ userId, fileId })),

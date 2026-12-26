@@ -31,6 +31,8 @@ export const COMMANDS: CommandSpec[] = [
   c('file.newDownload', 'New Do&wnload...', { key: 'Alt+Down', icon: 'download' }),
   c('file.newFolder', 'New &Folder...', { key: 'CmdOrCtrl+Shift+N', icon: 'folder-new', needs: CONN, capability: 'mkdir' }),
   c('file.newVault', 'New Encrypted &Vault...', { icon: 'vault', needs: CONN, capability: 'mkdir' }),
+  c('file.unlockVault', 'Unloc&k Vault...', { icon: 'unlock', needs: ['connection', 'single', 'folder'] }),
+  c('file.lockVault', 'Loc&k Vault', { icon: 'lock', needs: ['connection', 'single', 'folder'] }),
   c('file.newFile', 'New F&ile...', { key: 'CmdOrCtrl+Shift+F', macKey: 'Cmd+Shift+F', icon: 'file-new', needs: CONN, capability: 'touch' }),
   c('file.newSymlink', 'New Symbolic &Link...', { icon: 'symlink', needs: ONE, capability: 'symlink' }),
   c('file.rename', '&Rename...', { key: 'F2', needs: ONE, capability: 'move' }),
@@ -109,7 +111,7 @@ export const COMMANDS: CommandSpec[] = [
 ]
 
 export const MENUS: MenuSpec[] = [
-  { id: 'file', label: '&File', items: ['file.newBrowser', 'file.openConnection', 'file.newDownload', '-', 'file.newFolder', 'file.newVault', 'file.newFile', 'file.newSymlink', 'file.rename', 'file.duplicate', '-', 'file.openUrl', 'file.edit', 'file.editWith', 'file.info', '-', 'file.download', 'file.downloadAs', 'file.downloadTo', 'file.upload', 'file.synchronize', '-', 'file.share', 'file.requestFiles', '-', 'file.delete', 'file.revert', 'file.restore', 'file.createArchive', 'file.expandArchive', '-', 'file.print', 'file.close', 'app.quit'] },
+  { id: 'file', label: '&File', items: ['file.newBrowser', 'file.openConnection', 'file.newDownload', '-', 'file.newFolder', 'file.newVault', 'file.newFile', 'file.newSymlink', 'file.rename', 'file.duplicate', '-', 'file.unlockVault', 'file.lockVault', '-', 'file.openUrl', 'file.edit', 'file.editWith', 'file.info', '-', 'file.download', 'file.downloadAs', 'file.downloadTo', 'file.upload', 'file.synchronize', '-', 'file.share', 'file.requestFiles', '-', 'file.delete', 'file.revert', 'file.restore', 'file.createArchive', 'file.expandArchive', '-', 'file.print', 'file.close', 'app.quit'] },
   { id: 'edit', label: '&Edit', items: ['edit.undo', 'edit.redo', '-', 'edit.cut', 'edit.copy', 'edit.copyUrl', 'edit.paste', 'edit.selectAll', '-', 'edit.find', '-', 'edit.preferences'] },
   { id: 'view', label: '&View', items: ['view.toggleToolbar', 'view.customizeToolbar', 'view.columns', '-', 'view.list', 'view.outline', '-', 'view.hidden', 'view.encoding', '-', 'view.logDrawer'] },
   { id: 'go', label: '&Go', items: ['go.refresh', 'go.folder', '-', 'go.back', 'go.forward', 'go.up', 'go.inside', '-', 'go.quickConnect', 'go.search', 'go.sendCommand', 'go.terminal', '-', 'go.stop', 'go.disconnect'] },

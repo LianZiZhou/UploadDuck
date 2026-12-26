@@ -228,6 +228,13 @@ describe('deepbox', () => {
       for (const n of ['a.txt', 'b.txt']) await expect(s.features.read(file(`${DOCS}/${n}`))).rejects.toMatchObject({ code: 'access-denied', message: expect.stringContaining('virus') as string })
     })
 
+    it('end when the server holds the address back', async () => {
+      deny(add('a.txt'), 'canDirectDownload')
+      server.issue = { level: 'error', messageId: 'avScan.failed', info: 'The scan failed' }
+      await expect(s.features.read(file(`${DOCS}/a.txt`))).rejects.toMatchObject({ code: 'access-denied', message: expect.stringContaining('The scan failed') as string })
+      expect(server.requests('downloadStatus').length).toBeLessThan(4)
+    })
+
     it('are refused without permission', async () => {
       deny(add('a.txt'), 'canDirectDownload', 'canDownload')
       await expect(s.features.read(file(`${DOCS}/a.txt`))).rejects.toMatchObject({ code: 'access-denied', path: `${DOCS}/a.txt` })
@@ -319,6 +326,13 @@ describe('deepbox', () => {
       expect(server.children(box.roots.trash.nodeId)).toEqual([b])
     })
 
+    it('brings a replaced file back when nobody knows whether it went to the trash', async () => {
+      const [a, b] = [add('a.txt'), add('b.txt')]
+      server.drop = call => call.id === 'deletePurgeNode'
+      await expect(s.features.move!.run(file(`${DOCS}/a.txt`), file(`${DOCS}/b.txt`), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
+      expect(server.children(box.roots.files.nodeId)).toEqual([a, b])
+    })
+
     it('checks the rights first', async () => {
       const other = server.addBox(section, 'Other')
       const node = add('a.txt')
@@ -345,6 +359,49 @@ describe('deepbox', () => {
       await expect(s.features.copy!.run(file(`${DOCS}/a.txt`), file(`${DOCS}/a.txt`), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
       expect((await s.features.copy!.run(file(`${DOCS}/a.txt`), file(`${DOCS}/b.txt`))).path).toBe(`${DOCS}/b.txt`)
       expect(server.children(box.roots.files.nodeId).map(n => n.name)).toEqual(['a.txt', 'b.txt'])
+    })
+  })
+
+  describe('when others change folders', () => {
+    let d: Node
+    const toTrash = (node: Node) => { Object.assign(node, { deletedFrom: node.parent, parent: box.roots.trash.nodeId }) }
+    beforeEach(async () => {
+      d = server.nodes.get((await s.features.mkdir!(folder(`${DOCS}/d`))).fileId!)!
+      await put(`${DOCS}/d/a.txt`, 'old')
+      await s.features.mkdir!(folder(`${DOCS}/d/sub`))
+      await put(`${DOCS}/d/sub/b.txt`, 'old')
+    })
+    it('stores nothing in a folder that has another name now', async () => {
+      d.name = 'renamed'
+      await expect(put(`${DOCS}/d/a.txt`, 'x')).rejects.toMatchObject({ code: 'not-found' })
+      await expect(put(`${DOCS}/d/sub/b.txt`, 'x')).rejects.toMatchObject({ code: 'not-found' })
+      await expect(s.features.mkdir!(folder(`${DOCS}/d/new`))).rejects.toMatchObject({ code: 'not-found' })
+      await expect(listAll(s, folder(`${DOCS}/d`))).rejects.toMatchObject({ code: 'not-found' })
+      const next = server.add(box.roots.files.nodeId, 'd', true)
+      await put(`${DOCS}/d/a.txt`, 'new')
+      expect(server.children(next.nodeId).map(n => n.data.toString())).toEqual(['new'])
+      expect(server.children(d.nodeId).map(n => n.name)).toEqual(['a.txt', 'sub'])
+      expect(server.named(d.nodeId, 'a.txt')[0]!.data.toString()).toBe('old')
+    })
+    it('stores nothing in a folder that is in the trash', async () => {
+      toTrash(d)
+      for (const path of [`${DOCS}/d/new.txt`, `${DOCS}/d/a.txt`, `${DOCS}/d/sub/new.txt`]) await expect(put(path, 'x')).rejects.toMatchObject({ code: 'not-found' })
+      expect([...server.nodes.values()].filter(n => n.data.toString() === 'x')).toEqual([])
+    })
+    it('does not touch a file that was moved elsewhere', async () => {
+      const item = await s.features.stat(file(`${DOCS}/d/a.txt`))
+      const node = server.nodes.get(item.fileId!)!
+      node.parent = server.add(box.roots.files.nodeId, 'other', true).nodeId
+      for (const ref of [item, file(item.path)]) await expect(s.features.delete!.run([ref])).rejects.toMatchObject({ code: 'not-found' })
+      await s.features.write!(item, bufferStream('new'), { size: 3, exists: true })
+      expect(node.data.toString()).toBe('old')
+      expect(server.named(d.nodeId, 'a.txt').map(n => n.data.toString())).toEqual(['new'])
+    })
+    it('finds a folder that is newer than the known listing', async () => {
+      await listAll(s, folder(DOCS))
+      const next = server.add(box.roots.files.nodeId, 'new', true)
+      await put(`${DOCS}/new/a.txt`, 'a')
+      expect(server.children(next.nodeId)).toHaveLength(1)
     })
   })
 

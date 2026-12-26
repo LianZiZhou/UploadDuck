@@ -31,7 +31,8 @@ export function metadataFeature(s: S3Session): MetadataFeature {
 
 export function storageClassFeature(s: S3Session): StorageClassFeature {
   return {
-    options: () => storageClassChoices(s.storageClasses),
+    // Buckets have none.
+    options: item => item && isBucket(item) ? [] : storageClassChoices(s.storageClasses),
     async get(item, options) {
       const response = await headOf(s, item, options)
       return response && (response.header('x-amz-storage-class') ?? 'STANDARD')
@@ -71,7 +72,6 @@ export function encryptionFeature(s: S3Session): EncryptionFeature {
     },
     async set(item, setting, options) {
       if (!isBucket(item)) return rewrite(s, item, { encryption: setting }, options)
-      s.forgetEncryption(bucketOf(item))
       const target = { bucket: bucketOf(item), query: { encryption: '' }, ...(options?.signal && { signal: options.signal }) }
       if (setting.algorithm === 'none') { await s.send({ ...target, method: 'DELETE' }); return }
       const key = setting.key ? `<KMSMasterKeyID>${escapeXml(setting.key)}</KMSMasterKeyID>` : ''
@@ -98,10 +98,13 @@ export function versioningFeature(s: S3Session): VersioningFeature {
 
 export function restoreFeature(s: S3Session): RestoreFeature {
   return {
-    supported: item => item.type === 'file' && !item.attributes.deleteMarker && ARCHIVED.has(item.attributes.storageClass ?? ''),
+    supported: item => item.type === 'file' && !item.attributes.deleteMarker && (ARCHIVED.has(item.attributes.storageClass ?? '') || item.attributes.custom?.['s3.archive'] !== undefined),
     async restore(item, days, options) {
       const tier = s.options.getString('s3.glacier.restore.tier', 'Standard')
-      const body = xmlBody(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Days>${Math.max(1, Math.round(days))}</Days><GlacierJobParameters><Tier>${escapeXml(tier)}</Tier></GlacierJobParameters></RestoreRequest>`)
+      const archived = await head(s, objectOf(item), { version: item, ...(options?.signal && { signal: options.signal }) })
+      // Files of this class move back to the frequent access tier for good.
+      const duration = archived.header('x-amz-storage-class') === 'INTELLIGENT_TIERING' ? '' : `<Days>${Math.max(1, Math.round(days))}</Days>`
+      const body = xmlBody(`<RestoreRequest xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${duration}<GlacierJobParameters><Tier>${escapeXml(tier)}</Tier></GlacierJobParameters></RestoreRequest>`)
       try {
         await s.send({ method: 'POST', ...objectOf(item), query: { restore: '', ...versionQuery(item) }, ...body, ...(options?.signal && { signal: options.signal }) })
       } catch (e) { if (!hasCode(e, 'RestoreAlreadyInProgress')) throw e }

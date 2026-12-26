@@ -1,14 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { mkdir, rm, stat } from 'node:fs/promises'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import type { Readable } from 'node:stream'
-import type { PathRef, RemoteItem, Session, UploadedPart, WriteOptions } from '../core/contracts/index.ts'
+import type { ListOptions, PathRef, RemoteItem, Session, WriteOptions } from '../core/contracts/index.ts'
+import { privateFolder } from '../core/editor/private-folder.ts'
+import { currentRef } from '../core/editor/replace.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
+import { Slots } from '../core/transfer/slots.ts'
 import { mapLimit, throwIfAborted } from '../core/util/async.ts'
+import { numbered } from '../core/transfer/names.ts'
 import { basename, isFolder, joinPath, refOf } from '../core/util/paths.ts'
-import { bufferStream, chunked } from '../core/util/streams.ts'
+import { CountingStream } from '../core/util/streams.ts'
 
 /** Access to a server for one task. Every step borrows a connection of its own, so that other tasks can go on in between. */
 export interface Remote {
@@ -23,47 +27,94 @@ export interface Remote {
 }
 
 const DELETE_BATCH = 1000
+/** Files in the temporary folder start with this and the id of the process they belong to. */
+export const COPY_PREFIX = 'copy-'
 
-export function statItem(remote: Remote, ref: PathRef): Promise<RemoteItem> {
-  return remote.use(s => s.features.stat(ref, { signal: remote.signal }))
-}
+const codeOf = (e: unknown) => toBackendError(e).code
+/** Without the ids of the file that is there now. */
+const placeOf = ({ path, type, region }: PathRef): PathRef => ({ path, type, ...(region !== undefined && { region }) })
 
-export async function findItem(remote: Remote, ref: PathRef): Promise<RemoteItem | undefined> {
-  try { return await statItem(remote, ref) } catch (e) {
-    if (toBackendError(e).code === 'not-found') return undefined
+async function find(session: Session, ref: PathRef, signal: AbortSignal): Promise<RemoteItem | undefined> {
+  try { return await session.features.stat(ref, { signal }) } catch (e) {
+    if (codeOf(e) === 'not-found') return undefined
     throw e
   }
 }
+export function statItem(remote: Remote, ref: PathRef): Promise<RemoteItem> {
+  return remote.use(s => s.features.stat(ref, { signal: remote.signal }))
+}
+export function findItem(remote: Remote, ref: PathRef): Promise<RemoteItem | undefined> {
+  return remote.use(s => find(s, ref, remote.signal))
+}
 
-export function listFolder(remote: Remote, folder: PathRef, options: { versions?: boolean; onChunk?: (items: RemoteItem[]) => void } = {}): Promise<RemoteItem[]> {
+/** Rejects when entries of a vault cannot be read, unless `onUnreadable` takes note of them. Whoever deletes afterwards has to rely on that. */
+export function listFolder(remote: Remote, folder: PathRef, options: Pick<ListOptions, 'versions' | 'onUnreadable'> & { onChunk?: (items: RemoteItem[]) => void } = {}): Promise<RemoteItem[]> {
+  const { versions, onUnreadable, onChunk } = options
   return remote.use(async s => {
     const items: RemoteItem[] = []
-    for await (const chunk of s.features.list(folder, { signal: remote.signal, ...(options.versions && { versions: true }) })) {
+    for await (const chunk of s.features.list(folder, { signal: remote.signal, ...(versions && { versions }), ...(onUnreadable && { onUnreadable }) })) {
       throwIfAborted(remote.signal)
       for (const item of chunk) items.push(item)
-      options.onChunk?.(chunk)
+      onChunk?.(chunk)
     }
     return items
   })
 }
 
+/**
+ * Keeps the steps of an operation on many files within the limit, however deep the folders are. After a failure no further
+ * step begins, and the failure is reported when those under way have ended.
+ */
+async function together<T>(remote: Remote, fn: (remote: Remote) => Promise<T>): Promise<T> {
+  const slots = new Slots(remote.parallel)
+  const running = new Set<Promise<unknown>>()
+  let failed = false
+  const step: Remote = {
+    ...remote,
+    use: (run, options) => {
+      const work = slots.use(remote.signal, () => { if (failed) throw new BackendError('canceled'); return remote.use(run, options) })
+      const ended = work.catch(() => undefined).finally(() => running.delete(ended))
+      running.add(ended)
+      return work
+    },
+  }
+  try { return await fn(step) } catch (e) {
+    failed = true
+    await Promise.all(running)
+    throw e
+  }
+}
+
+export interface WalkOptions {
+  /** Decides whether to go on without a folder that cannot be listed. */
+  skip?(folder: PathRef, error: BackendError): boolean
+  /** See `ListOptions`. */
+  onUnreadable?: ListOptions['onUnreadable']
+}
 /** Passes everything below `folders` to `visit`, one listing at a time, in no particular order. Links are not followed. */
-export async function walk(remote: Remote, folders: PathRef[], visit: (items: RemoteItem[], folder: PathRef) => void | Promise<void>): Promise<void> {
-  const queue = [...folders]
+export async function walk(remote: Remote, folders: PathRef[], visit: (items: RemoteItem[], folder: PathRef) => void | Promise<void>, options: WalkOptions = {}): Promise<void> {
+  const { skip, onUnreadable } = options
+  let queue = [...folders], next = 0
   const running = new Set<Promise<void>>()
   const step = async (folder: PathRef) => {
-    const items = await listFolder(remote, folder)
+    let items: RemoteItem[]
+    try { items = await listFolder(remote, folder, onUnreadable && { onUnreadable }) } catch (e) {
+      if (!remote.signal.aborted && skip?.(folder, toBackendError(e))) return
+      throw e
+    }
     for (const item of items) if (isFolder(item)) queue.push(refOf(item))
     await visit(items, folder)
   }
   try {
-    while (queue.length || running.size) {
+    while (next < queue.length || running.size) {
       throwIfAborted(remote.signal)
-      while (queue.length && running.size < remote.parallel) {
-        const task = step(queue.shift()!)
+      while (next < queue.length && running.size < remote.parallel) {
+        const task = step(queue[next++]!)
         running.add(task)
         task.then(() => running.delete(task), () => undefined)
       }
+      // Removing the first of many elements one by one would be slow.
+      if (next > 1000) { queue = queue.slice(next); next = 0 }
       await Promise.race(running)
     }
   } catch (e) {
@@ -78,150 +129,261 @@ export async function forEach(remote: Remote, items: RemoteItem[], recursive: bo
   if (recursive) await walk(remote, items.filter(isFolder), async found => { await mapLimit(found.filter(i => i.type !== 'symlink'), remote.parallel, fn) })
 }
 
+// ---- single steps that can be repeated
+
+/**
+ * Runs a change that must not happen twice. When the connection breaks before the answer arrives, nobody knows whether the
+ * server has done the work: the repetition asks `done` first, and its result, if any, counts.
+ */
+export function change<T>(remote: Remote, run: (session: Session, repeated: boolean) => Promise<T>, done?: (session: Session) => Promise<T | undefined>): Promise<T> {
+  let repeated = false
+  return remote.use(async s => {
+    const result = repeated ? await done?.(s) : undefined
+    if (result !== undefined) return result
+    const again = repeated
+    repeated = true
+    return run(s, again)
+  })
+}
+
+/** Creates something that did not exist before. Finding it after a lost answer means that it was created. */
+export function create(remote: Remote, target: PathRef, run: (session: Session) => Promise<RemoteItem>): Promise<RemoteItem> {
+  return change(remote, run, async s => {
+    const item = await find(s, target, remote.signal)
+    if (!item || isFolder(item) !== isFolder(target)) return undefined
+    return target.type === 'file' && item.attributes.size ? undefined : item
+  })
+}
+
+async function removeBatch(remote: Remote, batch: PathRef[], trash = false): Promise<void> {
+  const gone = new Set<string>()
+  const key = (i: PathRef) => `${i.path}\n${i.versionId ?? ''}`
+  const onDeleted = (item: PathRef) => { gone.add(key(item)); remote.status(`Deleting ${basename(item.path)}`) }
+  let repeated = false
+  await remote.use(async s => {
+    const feature = s.features.delete
+    if (!feature) throw new BackendError('unsupported', 'Files cannot be deleted on this server')
+    const o = { signal: remote.signal, onDeleted }
+    const run = (items: PathRef[]) => trash && feature.trash ? feature.trash(items, o) : feature.run(items, o)
+    if (!repeated) { repeated = true; return run(batch) }
+    // What the lost attempt has deleted is missing now. One such file must not keep the others.
+    for (const item of batch) if (!gone.has(key(item))) await run([item]).catch(e => { if (codeOf(e) !== 'not-found') throw e })
+  })
+}
+
+// ---- deletion
+
+/** Children are named without their version: deleting it for good would bring the one before back. */
 async function* childrenFirst(remote: Remote, item: PathRef): AsyncGenerator<PathRef> {
-  if (isFolder(item) && !item.versionId) for (const child of await listFolder(remote, item)) yield* childrenFirst(remote, child)
+  if (isFolder(item) && !item.versionId) for (const child of await listFolder(remote, item)) yield* childrenFirst(remote, currentRef(child))
   yield refOf(item)
 }
 
 /** Deletes files and folders with their contents. */
 export async function deleteTree(remote: Remote, items: PathRef[], trash = false): Promise<void> {
-  const onDeleted = (item: PathRef) => remote.status(`Deleting ${basename(item.path)}`)
-  const run = (batch: PathRef[]) => remote.use(async s => {
-    const feature = s.features.delete
-    if (!feature) throw new BackendError('unsupported', 'Files cannot be deleted on this server')
-    const o = { signal: remote.signal, onDeleted }
-    await (trash && feature.trash ? feature.trash(batch, o) : feature.run(batch, o))
-  })
   const whole = await remote.use(async s => Boolean(s.features.delete?.recursive || (trash && s.features.delete?.trash)))
-  if (whole) return run(items)
+  if (whole) return removeBatch(remote, items, trash)
   let batch: PathRef[] = []
   for (const item of items) {
-    for await (const ref of childrenFirst(remote, item)) {
+    // Somebody may have put a link in place of the folder since it was listed. What it leads to must not be deleted.
+    const link = isFolder(item) && !item.versionId && (await findItem(remote, item))?.type === 'symlink'
+    for await (const ref of childrenFirst(remote, link ? { ...item, type: 'symlink' } : item)) {
       batch.push(ref)
-      if (batch.length === DELETE_BATCH) { await run(batch); batch = [] }
+      if (batch.length === DELETE_BATCH) { await removeBatch(remote, batch); batch = [] }
     }
   }
-  if (batch.length) await run(batch)
+  if (batch.length) await removeBatch(remote, batch)
 }
 
-async function ensureFolder(remote: Remote, target: PathRef): Promise<void> {
+/** Deletes a folder whose contents were moved, unless something has arrived in the meantime. */
+async function removeEmptied(remote: Remote, folder: PathRef, kept: string[]): Promise<void> {
+  try {
+    if ((await listFolder(remote, folder)).length) { kept.push(folder.path); return }
+    await removeBatch(remote, [currentRef(folder)])
+  } catch (e) {
+    // Object stores have folders that exist only because of the files in them.
+    if (codeOf(e) !== 'not-found') throw e
+  }
+}
+function reportKept(kept: string[]): void {
+  if (kept.length) throw new BackendError('conflict', `New files have appeared in ${basename(kept[0]!)} while it was being moved. They are still there`, { path: kept[0]! })
+}
+
+// ---- copies
+
+/** Whether the folder was there already, as far as the server tells. */
+async function ensureFolder(remote: Remote, target: PathRef): Promise<boolean> {
   try {
     await remote.use(async s => {
       if (!s.features.mkdir) throw new BackendError('unsupported', 'Folders cannot be created on this server')
       await s.features.mkdir(target, { signal: remote.signal })
     })
+    return false
   } catch (e) {
     const existing = await findItem(remote, target).catch(() => undefined)
     if (!existing || !isFolder(existing)) throw e
+    return true
   }
 }
 
-const childOf = (target: PathRef, child: RemoteItem): PathRef => ({ path: joinPath(target.path, child.name), type: child.type })
+interface Placed { child: RemoteItem; target: PathRef; overwrite: boolean }
+/**
+ * Creates the target folder and finds a place in it for every child of `source`. Only what was there before is replaced:
+ * children can have the same name, because some providers allow it or because the target ignores case.
+ */
+async function placeChildren(remote: Remote, source: PathRef, target: PathRef, overwrite: boolean): Promise<Placed[]> {
+  const existed = await ensureFolder(remote, target) || overwrite
+  const children = await listFolder(remote, source)
+  const caseSensitive = await remote.use(async s => s.descriptor.caseSensitive)
+  const key = (name: string) => caseSensitive ? name : name.normalize('NFC').toLowerCase()
+  const before = new Set(existed ? (await listFolder(remote, target, { onUnreadable: () => undefined })).map(i => key(i.name)) : [])
+  const used = new Set<string>()
+  return children.map(child => {
+    let name = child.name
+    for (let n = 2; used.has(key(name)) || (n > 2 && before.has(key(name))); n++) name = numbered(child.name, n)
+    used.add(key(name))
+    return { child, target: { path: joinPath(target.path, name), type: child.type }, overwrite: before.has(key(name)) }
+  })
+}
 
-/** Copies on the server when it can, otherwise through this computer. Existing files are replaced, folders are merged. */
-export async function copyTree(remote: Remote, source: RemoteItem, target: PathRef, overwrite = false): Promise<void> {
-  remote.status(`Copying ${source.name}`)
+/** `moved` collects what was copied, folders before their contents, for a move that deletes it afterwards. */
+async function copy(remote: Remote, source: RemoteItem, target: PathRef, overwrite: boolean, moved?: RemoteItem[]): Promise<void> {
+  remote.status(`${moved ? 'Moving' : 'Copying'} ${source.name}`)
   const folder = isFolder(source)
-  const done = await remote.use(async s => {
-    const { copy } = s.features
-    if (!copy?.supported(source, target) || (folder && !copy.recursive)) return false
-    await copy.run(source, target, { signal: remote.signal, overwrite })
+  const done = await change(remote, async (s, repeated) => {
+    const { copy: feature } = s.features
+    // Only files that are known to be copied may be deleted, therefore a folder is moved file by file.
+    if (!feature?.supported(source, target) || (folder && (moved || !feature.recursive))) return false
+    await feature.run(source, target, { signal: remote.signal, overwrite: overwrite || repeated })
     return true
   })
-  if (done) return
-  if (folder) {
-    await ensureFolder(remote, target)
-    await mapLimit(await listFolder(remote, source), remote.parallel, child => copyTree(remote, child, childOf(target, child), true))
-  } else if (source.type !== 'symlink' || !await copyLink(remote, source, target)) await streamFile(remote, source, target, overwrite)
+  if (folder && !done) {
+    const children = await placeChildren(remote, source, target, overwrite)
+    moved?.push(source)
+    await mapLimit(children, remote.parallel, c => copy(remote, c.child, c.target, c.overwrite, moved))
+    return
+  }
+  if (!done && !(source.type === 'symlink' && await copyLink(remote, source, target))) await streamFile(remote, source, target, overwrite, moved !== undefined)
+  moved?.push(source)
 }
 
 async function copyLink(remote: Remote, source: RemoteItem, target: PathRef): Promise<boolean> {
-  return remote.use(async s => {
-    if (!s.features.symlink || source.linkTarget === undefined) return false
-    await s.features.symlink(target, source.linkTarget, { signal: remote.signal })
-    return true
-  })
+  const { linkTarget } = source
+  if (linkTarget === undefined || !await remote.use(async s => s.features.symlink !== undefined)) return false
+  await create(remote, target, s => s.features.symlink!(target, linkTarget, { signal: remote.signal }))
+  return true
 }
 
-async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, exists: boolean): Promise<void> {
+/** Copies through this computer. `verify` asks the server afterwards whether everything has arrived. */
+async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, exists: boolean, verify: boolean): Promise<void> {
   const { signal } = remote
-  const { size, modified, mode, contentType, metadata } = source.attributes
-  const attributes: WriteOptions = {
-    exists, signal, ...(modified !== undefined && { modified }), ...(mode !== undefined && { mode }), ...(contentType !== undefined && { contentType }), ...(metadata && { metadata }),
+  const file: PathRef = { ...target, type: 'file' }
+  // Attributes of a link, such as its size, say nothing about the file it leads to.
+  const { size, modified, mode, contentType, metadata }: RemoteItem['attributes'] = source.type === 'symlink' ? {} : source.attributes
+  const attributes: WriteOptions = { signal, ...(modified !== undefined && { modified }), ...(mode !== undefined && { mode }), ...(contentType !== undefined && { contentType }), ...(metadata && { metadata }) }
+  const complete = (bytes: number) => {
+    if (size !== undefined && bytes !== size) throw new BackendError('interoperability', `Only ${bytes} of ${size} bytes of ${source.name} could be read`, { path: source.path })
   }
-  const direct = await remote.use(async s => {
+  /** Writes to `target`, which a lost attempt may have left behind incomplete. */
+  const write = async (s: Session, repeated: boolean, content: Readable, length: number | undefined): Promise<void> => {
+    const counter = new CountingStream()
+    // A failure reaches the writer through `counter`.
+    pipeline(content, counter, { signal }).catch(() => undefined)
+    try {
+      await s.features.write!(file, counter, { ...attributes, exists: exists || repeated, ...(length !== undefined && { size: length }) })
+    } finally { counter.destroy() }
+    complete(counter.bytes)
+    if (!verify) return
+    const stored = (await s.features.stat(file, { signal })).attributes.size
+    if (stored !== counter.bytes) throw new BackendError('interoperability', `The copy of ${source.name} has ${stored ?? 'an unknown number of'} instead of ${counter.bytes} bytes. The original was kept`, { path: source.path })
+  }
+  const direct = await change(remote, async (s, repeated) => {
     if (!s.features.write) throw new BackendError('unsupported', 'The connection is read-only')
     if (!s.concurrent) return false
-    const content = await s.features.read(source, { signal })
-    try { await writeStream(s, { ...target, type: 'file' }, content, { ...attributes, ...(size !== undefined && { size }) }) } finally { content.destroy() }
+    await write(s, repeated, await s.features.read(source, { signal }), size)
     return true
   })
   if (direct) return
   // One connection cannot read and write at the same time.
-  const file = join(remote.temp, `copy-${randomUUID()}`)
-  await mkdir(remote.temp, { recursive: true })
+  const local = join(await privateFolder(remote.temp), `${COPY_PREFIX}${process.pid}-${randomUUID()}`)
   try {
-    await remote.use(async s => pipeline(await s.features.read(source, { signal }), createWriteStream(file), { signal }))
-    const bytes = (await stat(file)).size
-    await remote.use(async s => {
-      const content = createReadStream(file)
-      try { await writeStream(s, { ...target, type: 'file' }, content, { ...attributes, size: bytes }) } finally { content.destroy() }
+    const bytes = await remote.use(async s => {
+      const output = createWriteStream(local, { mode: 0o600 })
+      await pipeline(await s.features.read(source, { signal }), output, { signal })
+      return output.bytesWritten
     })
+    complete(bytes)
+    await change(remote, (s, repeated) => write(s, repeated, createReadStream(local), bytes))
   } finally {
-    await rm(file, { force: true }).catch(() => undefined)
+    await rm(local, { force: true }).catch(() => undefined)
   }
 }
 
-/** Large files have to be sent in parts to many object stores. */
-async function writeStream(session: Session, target: PathRef, content: Readable, options: WriteOptions): Promise<void> {
-  const { multipart, write } = session.features
-  const { size, signal } = options
-  if (!multipart || size === undefined || size < multipart.threshold) return void await write!(target, content, options)
-  const o = signal ? { signal } : {}
-  const upload = await multipart.create(target, options)
-  try {
-    const parts: UploadedPart[] = []
-    let offset = 0
-    for await (const data of chunked(content, multipart.partSize(size))) {
-      parts.push(await multipart.uploadPart(upload, parts.length + 1, bufferStream(data), { offset, size: data.length, ...o }))
-      offset += data.length
-    }
-    await multipart.complete(upload, parts, o)
-  } catch (e) {
-    await multipart.abort(upload).catch(() => undefined)
-    throw e
-  }
+/** Copies on the server when it can, otherwise through this computer. Existing files are replaced, folders are merged. */
+export function copyTree(remote: Remote, source: RemoteItem, target: PathRef, overwrite = false): Promise<void> {
+  return together(remote, r => copy(r, source, target, overwrite))
 }
 
 /** Whether `moveTree` or `copyTree` hands the whole folder to the server instead of going through its files. */
 export function isServerSide(remote: Remote, how: 'move' | 'copy', source: PathRef, target: PathRef): Promise<boolean> {
   return remote.use(async s => {
-    const { move, copy } = s.features
-    if (how === 'move' && move?.supported(source, target)) return move.recursive
-    return copy?.supported(source, target) === true && copy.recursive
+    const feature = how === 'move' ? s.features.move : s.features.copy
+    return feature?.supported(source, target) === true && feature.recursive
   })
 }
 
-/** Moves on the server when it can, otherwise copies and deletes. */
-export async function moveTree(remote: Remote, source: RemoteItem, target: PathRef, overwrite = false): Promise<void> {
+// ---- moves
+
+export interface MoveOptions {
+  overwrite?: boolean
+  /** The server knows source and target as the same file, because it ignores case. */
+  same?: boolean
+}
+
+function moveOnServer(remote: Remote, source: RemoteItem, target: PathRef, { overwrite = false, same = false }: MoveOptions): Promise<RemoteItem> {
+  const o = { signal: remote.signal }
+  return change(remote, async (s, repeated) => {
+    // A folder at the target that was not there before holds a part of this one. Replacing it would destroy that part.
+    if (repeated && isFolder(source) && !overwrite && !same && await find(s, placeOf(target), remote.signal)) {
+      throw new BackendError('conflict', `The connection was lost while ${source.name} was being moved. Its contents may be in both places now`, { path: source.path })
+    }
+    return s.features.move!.run(source, target, { ...o, overwrite: overwrite || (repeated && !same && !isFolder(source)) })
+  }, async s => {
+    const there = await find(s, placeOf(target), remote.signal)
+    if (!there || same) return undefined
+    if (there.fileId !== undefined && there.fileId === source.fileId) return there
+    return await find(s, placeOf(source), remote.signal) ? undefined : there
+  })
+}
+
+/** Moves the contents one by one and collects the folders that could not be deleted. */
+async function move(remote: Remote, source: RemoteItem, target: PathRef, options: MoveOptions, kept: string[]): Promise<void> {
   remote.status(`Moving ${source.name}`)
   const folder = isFolder(source)
   const how = await remote.use(async s => {
-    const { move } = s.features
-    if (!move?.supported(source, target)) return 'copy'
-    if (folder && !move.recursive) return 'children'
-    await move.run(source, target, { signal: remote.signal, overwrite })
-    return 'done'
+    const { move: feature } = s.features
+    return !feature?.supported(source, target) ? 'copy' : folder && !feature.recursive ? 'children' : 'server'
   })
-  if (how === 'done') return
-  if (how === 'copy') {
-    await copyTree(remote, source, target, overwrite)
-    // Nothing is deleted unless everything has been copied.
-    return deleteTree(remote, [refOf(source)])
+  if (how === 'server') { await moveOnServer(remote, source, target, options); return }
+  if (options.same) throw new BackendError('unsupported', 'The server cannot change only the case of a name. Use a different name first', { path: source.path })
+  if (how === 'children') {
+    const children = await placeChildren(remote, source, target, options.overwrite ?? false)
+    await mapLimit(children, remote.parallel, c => move(remote, c.child, c.target, { overwrite: c.overwrite }, kept))
+    return removeEmptied(remote, source, kept)
   }
-  await ensureFolder(remote, target)
-  await mapLimit(await listFolder(remote, source), remote.parallel, child => moveTree(remote, child, childOf(target, child), true))
-  await deleteTree(remote, [refOf(source)])
+  const copied: RemoteItem[] = []
+  await copy(remote, source, target, options.overwrite ?? false, copied)
+  // Nothing is deleted unless everything has been copied, and nothing that has not.
+  const files = copied.filter(i => !isFolder(i)).map(currentRef)
+  for (let i = 0; i < files.length; i += DELETE_BATCH) await removeBatch(remote, files.slice(i, i + DELETE_BATCH))
+  for (const item of copied.reverse()) if (isFolder(item)) await removeEmptied(remote, item, kept)
+}
+
+/** Moves on the server when it can, otherwise copies and deletes. */
+export async function moveTree(remote: Remote, source: RemoteItem, target: PathRef, options: MoveOptions = {}): Promise<void> {
+  const kept: string[] = []
+  await together(remote, r => move(r, source, target, options, kept))
+  reportKept(kept)
 }
 
 /** Number of files and bytes, including the contents of folders. */

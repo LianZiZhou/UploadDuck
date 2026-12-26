@@ -7,7 +7,9 @@ export interface Capabilities {
   /** False when the provider hides the document. */
   known: boolean
   maxFileSize: number
+  /** Largest `limit` in listings of a container and of the account. */
   listingLimit?: number
+  accountLimit?: number
   policies: { name: string; default: boolean }[]
   /** Largest number of segments in one manifest and the smallest size of all but the last one. */
   slo?: { maxSegments: number; minSize: number }
@@ -32,7 +34,7 @@ export const UNKNOWN: Capabilities = {
 }
 
 interface Info {
-  swift?: { version?: string; max_file_size?: number; container_listing_limit?: number; policies?: { name: string; default?: boolean }[] }
+  swift?: { version?: string; max_file_size?: number; container_listing_limit?: number; account_listing_limit?: number; policies?: { name: string; default?: boolean }[] }
   slo?: { max_manifest_segments?: number; min_segment_size?: number }
   bulk_delete?: { max_deletes_per_request?: number }
   tempurl?: { allowed_digests?: string[] }
@@ -49,6 +51,7 @@ export function parseInfo(info: Info): Capabilities {
     known: true,
     maxFileSize: Math.min(swift.max_file_size ?? MAX_FILE_SIZE, MAX_FILE_SIZE),
     ...(swift.container_listing_limit && { listingLimit: swift.container_listing_limit }),
+    ...(swift.account_listing_limit && { accountLimit: swift.account_listing_limit }),
     policies: (swift.policies ?? []).map(p => ({ name: p.name, default: p.default === true })),
     ...(info.slo && { slo: { maxSegments: info.slo.max_manifest_segments ?? 1000, minSize: Math.max(info.slo.min_segment_size ?? 1, 1) } }),
     sloEtag: major > 2 || major === 2 && minor >= 19,

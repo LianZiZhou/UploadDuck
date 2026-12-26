@@ -1,3 +1,7 @@
+import { fork } from 'node:child_process'
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { builtinDescriptors } from '../../../src/protocols/index.ts'
 import { importers } from '../../../src/core/importers/index.ts'
@@ -11,7 +15,7 @@ describe('importers', () => {
   it('covers all applications with unique ids', () => {
     const ids = importers.map(i => i.id)
     expect(new Set(ids).size).toBe(ids.length)
-    expect(ids.sort()).toEqual(['cloudberry-azure', 'cloudberry-google', 'cloudberry-s3', 'cloudmounter', 'crossftp', 'cyberduck', 'expandrive', 'fetch', 'filezilla', 'fireftp', 'flashfxp', 'flow', 'interarchy', 'openssh', 'putty', 's3browser', 'smartftp', 'totalcommander', 'transmit', 'winscp', 'wsftp'])
+    expect(ids.sort()).toEqual(['cloudberry-azure', 'cloudberry-google', 'cloudberry-s3', 'cloudmounter', 'crossftp', 'cyberduck', 'expandrive', 'fetch', 'filezilla', 'fireftp', 'flashfxp', 'flow', 'interarchy', 'openssh', 'putty', 'smartftp', 'totalcommander', 'transmit', 'winscp', 'wsftp'])
   })
   it('finds nothing on an empty machine and says so', async () => {
     const machine = await fakeMachine()
@@ -32,6 +36,31 @@ describe('importers', () => {
         if (!Array.isArray(result)) expect(result).toMatchObject({ name: 'BackendError', path })
       }
     }
+  })
+  it('rejects every truncated XML file', async () => {
+    const machine = await fakeMachine()
+    const complete = '<?xml version="1.0"?><FileZilla3><Servers><Server><Host>a.example</Host><Port>21</Port></Server><Server><Host>b.example</Host></Server></Servers></FileZilla3>'
+    const path = await machine.file('sitemanager.xml', complete)
+    expect(await machine.importer('filezilla').read(path)).toHaveLength(2)
+    const accepted: number[] = []
+    for (let length = 1; length < complete.length; length++) {
+      await machine.file('sitemanager.xml', complete.slice(0, length))
+      await machine.importer('filezilla').read(path).then(() => accepted.push(length), () => undefined)
+    }
+    expect(accepted).toEqual([])
+  })
+  it('never changes a file of the other application', async () => {
+    const machine = await fakeMachine()
+    const files = {
+      'home/.config/filezilla/sitemanager.xml': '<FileZilla3><Servers><Server><Host>a</Host></Server></Servers></FileZilla3>', 'AppData/Roaming/WinSCP.ini': '[Sessions\\a]\nHostName=a\n',
+      'AppData/Roaming/GHISLER/wcx_ftp.ini': '[a]\nhost=a\n', 'home/.ssh/config': 'Host a\n', 'home/.crossftp/sites.xml': '<sites><site hName="a" ptcl="1"/></sites>',
+      'AppData/Roaming/Cyberduck/Bookmarks/a.duck': 'broken',
+    }
+    for (const [name, content] of Object.entries(files)) { const path = await machine.file(name, content); chmodSync(path, 0o444) }
+    const state = () => readdirSync(machine.root, { recursive: true, encoding: 'utf8' }).sort().map(name => { const info = statSync(join(machine.root, name)); return [name, info.size, info.mtimeMs] })
+    const before = state()
+    for (const { id } of importers) await machine.importer(id).read().catch(() => undefined)
+    expect(state()).toEqual(before)
   })
   it('uses protocol ids, ports and hosts of the application', () => {
     const mismatches = Object.entries(PROTOCOLS).flatMap(([id, defaults]) => {
@@ -113,5 +142,15 @@ describe('text formats', () => {
     const key = await queryRegistry('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\GPExtensions')
     expect(key?.keys.size).toBeGreaterThan(0)
     expect(await queryRegistry('HKEY_CURRENT_USER\\Software\\UploadDuck Missing Key')).toBeUndefined()
+  })
+  it.runIf(process.platform === 'win32')('does not start a program of the current folder', async () => {
+    const { root } = await fakeMachine()
+    copyFileSync(join(process.env.SystemRoot!, 'System32/whoami.exe'), join(root, 'reg.exe'))
+    const script = join(root, 'child.mjs')
+    const module = pathToFileURL(join(import.meta.dirname, '../../../src/core/importers/registry.ts')).href
+    writeFileSync(script, `import { queryRegistry } from ${JSON.stringify(module)}\nprocess.exit(await queryRegistry('HKEY_LOCAL_MACHINE\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Winlogon\\\\GPExtensions') ? 0 : 1)`)
+    mkdirSync(join(root, 'empty'))
+    const run = (cwd: string) => new Promise(done => fork(script, [], { cwd, execArgv: [] }).once('exit', done))
+    expect([await run(join(root, 'empty')), await run(root)]).toEqual([0, 0])
   })
 })

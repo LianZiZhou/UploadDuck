@@ -137,6 +137,41 @@ describe('createProxyConnector', () => {
     expect(asked).toEqual([])
     expect(lookups).toEqual([])
   })
+  it('does not connect directly when a proxy address in the environment is not valid', async () => {
+    const { connector } = setup({}, { environment: { all_proxy: 'http://joe:hunter2@proxy:99999' } })
+    const error = await connector.connect({ host: 'files.test', port: 22 }).catch((e: unknown) => e)
+    expect(error).toMatchObject({ code: 'proxy-failure', message: 'The proxy address in the environment is not valid' })
+  })
+  it('remembers a login although the proxy cannot reach the first target', async () => {
+    const seen: string[] = []
+    const port = await listen(net.createServer(s => { s.on('data', d => {
+      const text = d.toString()
+      seen.push(/authorization/i.test(text) ? 'login' : 'anonymous')
+      s.write(!/authorization/i.test(text) ? 'HTTP/1.1 407 x\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n' : /down/.test(text) ? 'HTTP/1.1 502 x\r\nContent-Length: 0\r\n\r\n' : 'HTTP/1.1 200 OK\r\n\r\n')
+    }) }))
+    const { connector, asked } = setup({ 'connection.proxy.url': `127.0.0.1:${port}` }, { answers: [{ username: 'joe', password: 'x' }] })
+    await expect(connector.connect({ host: 'down.test', port: 22 })).rejects.toMatchObject({ code: 'proxy-failure', message: expect.stringContaining('502') })
+    ;(await connector.connect({ host: 'files.test', port: 22 })).destroy()
+    expect(asked).toHaveLength(1)
+  })
+  it('keeps and saves a login when TLS with the target fails behind the tunnel', async () => {
+    const proxy = await httpProxy(await echoServer(), 'joe:x')
+    const { connector, asked, credentials } = setup({ 'connection.proxy.url': `127.0.0.1:${proxy.port}` }, { answers: [{ username: 'joe', password: 'x', save: true }] })
+    const [secure, plain] = await Promise.allSettled([connector.connect({ host: 'files.test', port: 443, tls: {} }), roundTrip(connector, 'files.test', 22)])
+    expect(secure).toMatchObject({ status: 'rejected', reason: { code: 'ssl-failure' } })
+    expect(plain).toMatchObject({ status: 'fulfilled', value: 'hello' })
+    expect(asked).toHaveLength(1)
+    expect(credentials.secrets.size).toBe(1)
+  })
+  it('leaves the question about the proxy password to the window when the caller cannot cancel', async () => {
+    const proxy = await httpProxy(await echoServer(), 'joe:x')
+    const signals: unknown[] = []
+    const { connector } = setup({ 'connection.proxy.url': `127.0.0.1:${proxy.port}` }, { prompt: async (_p, signal) => { signals.push(signal !== undefined); return { username: 'joe', password: 'x' } } })
+    expect(await roundTrip(connector, 'files.test', 22)).toBe('hello')
+    const other = setup({ 'connection.proxy.url': `127.0.0.1:${proxy.port}` }, { prompt: async (_p, signal) => { signals.push(signal !== undefined); return { username: 'joe', password: 'x' } } })
+    ;(await other.connector.connect({ host: 'files.test', port: 22, signal: new AbortController().signal })).destroy()
+    expect(signals).toEqual([false, true])
+  })
   it('keeps the password of an unreachable proxy out of the error', async () => {
     const { connector, log } = setup({ 'connection.proxy.url': `http://joe:hunter2@127.0.0.1:${await deadPort()}` })
     const error = await connector.connect({ host: 'files.test', port: 22 }).catch((e: unknown) => e)

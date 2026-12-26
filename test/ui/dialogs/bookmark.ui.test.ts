@@ -64,6 +64,61 @@ describe.concurrent('connection dialog', () => {
     expect(result.text).toContain('Leave the username empty to log in with your web browser.')
     expect(result.placeholders).toEqual(expect.arrayContaining(['host', 'Tenant']))
   })
+  it('lets the user type a region that has a name of its own', async () => {
+    const result = await onPage('connection', 'zone', async () => {
+      const irods = (region?: string) => ({ id: 'irods', name: 'iRODS', description: 'iRODS', schemes: ['irods'], category: 'server', secure: false, defaultPort: 1247, hostnameConfigurable: true, usernameConfigurable: true, regionLabel: 'Zone', ...(region && { region }) })
+      const zone = () => { const field = [...document.querySelectorAll<HTMLElement>('.k-field')].find(f => f.textContent!.startsWith('Zone:')); return field?.querySelector('input') }
+      ui.handlers['protocols.list'] = async () => [irods()]
+      ui.emit('protocols.changed', null)
+      await ui.wait(150)
+      await ui.press('More Options >>')
+      const plain = zone()!.placeholder
+      ui.handlers['protocols.list'] = async () => [irods('profileZone')]
+      ui.emit('protocols.changed', null)
+      await ui.wait(150)
+      const profile = [zone()!.placeholder, zone()!.value]
+      await ui.type('Zone:', 'tempZone:demoResc')
+      await ui.press('Connect')
+      return { plain, profile, ...JSON.parse(document.getElementById('result')!.textContent!) }
+    }, { size: '480x700', params: { host: { uuid: 'u', protocol: 'irods', hostname: 'h', port: 1247 } } })
+    expect(result).toMatchObject({ plain: 'Default', profile: ['profileZone', ''], host: { region: 'tempZone:demoResc' } })
+  })
+  it('is quiet about a missing server until something was entered', async () => {
+    const result = await onPage('connection', 'quiet', async () => {
+      const warning = () => document.querySelector('.ud-alert')?.getAttribute('aria-label') ?? null
+      const untouched = warning()
+      await ui.type('Username:', 'alice')
+      const touched = warning()
+      await ui.type('Server:', 'ftp.example.net')
+      return { untouched, touched, complete: warning() }
+    })
+    expect(result).toEqual({ untouched: null, touched: 'Enter the name of the server.', complete: null })
+  })
+  it('suggests settings of the server and gives way to the user', async () => {
+    const result = await onPage('connection', 'suggest', async () => {
+      const known: Record<string, unknown> = { one: { username: 'deploy', port: 2222, identityFile: 'C:\\keys\\one' }, two: { username: 'root' } }
+      ui.handlers['host.suggest'] = async (h: { hostname: string }) => known[h.hostname] ?? {}
+      const state = () => [ui.value('Username:'), (document.querySelector('.ud-port input') as HTMLInputElement).value, ui.text().includes('Suggested by')]
+      const combo = document.querySelector<HTMLElement>('[role=combobox]')!
+      combo.focus()
+      await ui.key('ArrowDown', combo)
+      await ui.wait(150)
+      await ui.type('Server:', 'one')
+      await ui.wait(150)
+      const first = state()
+      // Another server: what was suggested for the first one goes away again.
+      await ui.type('Server:', 'two')
+      await ui.wait(150)
+      const second = state()
+      await ui.type('Username:', 'alice')
+      await ui.type('Server:', 'one')
+      await ui.wait(150)
+      const third = state()
+      await ui.press('Connect')
+      return { first, second, third, ...JSON.parse(document.getElementById('result')!.textContent!) }
+    })
+    expect(result).toMatchObject({ first: ['deploy', '2222', true], second: ['root', '22', true], third: ['alice', '2222', true], host: { protocol: 'sftp', hostname: 'one', username: 'alice', port: 2222, identityFile: 'C:\\keys\\one' } })
+  })
   it('hides what an OAuth protocol does not need', async () => {
     const result = await onPage('connection', 'oauth-fields', async () => ({ labels: ui.labels(), text: ui.text(), ready: ui.enabled('Connect'), focus: document.activeElement?.textContent }),
       { params: { host: { uuid: 'u', protocol: 'dropbox', hostname: 'api.dropboxapi.com', port: 443 } } })
@@ -83,6 +138,7 @@ describe.concurrent('bookmark window', () => {
       await ui.type('Nickname:', 'Renamed', { commit: false })
       await ui.type('Password:', 'secret')
       await ui.wait(600)
+      await ui.wait(300)
       const saved = ui.called('bookmarks.save')
       return { nickname, saved, password: ui.called('bookmarks.setPassword'), title: ui.called('window.setTitle').at(-1) }
     }, { params: { bookmarkUuid: UUID } })
@@ -92,6 +148,47 @@ describe.concurrent('bookmark window', () => {
     expect(JSON.stringify(result.saved)).not.toContain('secret')
     expect(result.password).toEqual([[UUID, 'secret']])
     expect(result.title).toEqual(['Bookmark - Renamed'])
+  }, 30_000)
+  it('stores the password for the login that was just entered, then forgets it', async () => {
+    const result = await onPage('bookmark', 'password-order', async () => {
+      const order: string[] = []
+      let stored = false
+      ui.handlers['bookmarks.save'] = async h => { await ui.wait(80); order.push('save ' + h.username); return h }
+      ui.handlers['bookmarks.setPassword'] = async (_uuid, password) => { stored = password !== undefined; order.push(password === undefined ? 'delete' : 'password') }
+      ui.handlers['bookmarks.hasPassword'] = async () => stored
+      await ui.wait(200)
+      const placeholder = () => ([...document.querySelectorAll('input')].find(i => i.type === 'password')!).placeholder
+      const before = [placeholder(), ui.enabled('Forget')]
+      await ui.type('Username:', 'newuser', { commit: false })
+      await ui.type('Password:', 'secret')
+      await ui.wait(400)
+      const after = [ui.value('Password:'), placeholder(), ui.enabled('Forget')]
+      await ui.press('Forget')
+      await ui.wait(100)
+      return { before, after, forgotten: [placeholder(), ui.enabled('Forget')], order }
+    }, { params: { bookmarkUuid: UUID } })
+    expect(result.order).toEqual(['save newuser', 'password', 'delete'])
+    expect(result.before).toEqual(['Not saved', false])
+    expect(result.after).toEqual(['', '\u2022'.repeat(8), true])
+    expect(result.forgotten).toEqual(['Not saved', false])
+  }, 30_000)
+  it('writes a user name once, not with every letter', async () => {
+    const saved = await onPage('bookmark', 'one-save', async () => {
+      await ui.wait(200)
+      for (const name of ['a', 'al', 'ali', 'alic', 'alice']) await ui.type('Username:', name, { commit: false })
+      await ui.wait(700)
+      return ui.called('bookmarks.save').map(([h]) => (h as { username: string }).username)
+    }, { params: { bookmarkUuid: UUID } })
+    expect(saved).toEqual(['alice'])
+  }, 30_000)
+  it('tells when passwords are not saved at all', async () => {
+    const text = await onPage('bookmark', 'password-off', async () => {
+      await ui.wait(200)
+      await ui.type('Password:', 'secret')
+      await ui.wait(300)
+      return ui.text()
+    }, { params: { bookmarkUuid: UUID } })
+    expect(text).toContain('The password was not saved.')
   }, 30_000)
   it('never stores a URL that is being typed', async () => {
     const saved = await onPage('bookmark', 'typed-url', async () => {

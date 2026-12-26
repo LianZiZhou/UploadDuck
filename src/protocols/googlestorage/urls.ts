@@ -21,6 +21,10 @@ export function signUrl(account: ServiceAccount, url: URL, expires: number, opti
   })
 }
 
+/** `/<bucket>/<name of the object>` */
+function objectPath(item: PathRef): string { const { bucket, key } = locate(item); return key ? `/${bucket}/${key}` : `/${bucket}` }
+/** Browsers resolve `..` in an address, which would then lead to another file. */
+const isAddressable = (path: string): boolean => !path.split('/').some(s => s === '.' || s === '..')
 const publicUrl = (api: StorageApi, path: string): string => api.origin + encodePath(path)
 
 function lifetime(seconds: number): string {
@@ -28,10 +32,15 @@ function lifetime(seconds: number): string {
   return `${count} ${unit}${count === 1 ? '' : 's'}`
 }
 
+function requireAddress(item: PathRef): void {
+  if (!isAddressable(objectPath(item))) throw new BackendError('invalid-filename', 'There is no web address for names with segments that consist of dots', { path: item.path })
+}
+
 function signedEntry(api: StorageApi, account: ServiceAccount, item: PathRef, wanted: number): UrlEntry {
+  requireAddress(item)
   const seconds = Math.max(1, Math.min(MAX_PRESIGN_SECONDS, Math.floor(wanted)))
   const { bucket } = locateObject(item)
-  const url = new URL(publicUrl(api, item.path))
+  const url = new URL(publicUrl(api, objectPath(item)))
   const userProject = api.billedProject([bucket])
   if (item.versionId) url.searchParams.set('generation', item.versionId)
   if (userProject) url.searchParams.set('userProject', userProject)
@@ -42,13 +51,11 @@ function signedEntry(api: StorageApi, account: ServiceAccount, item: PathRef, wa
 export async function urls(api: StorageApi, item: RemoteItem, { signal }: OpOptions = {}): Promise<UrlEntry[]> {
   if (signal?.aborted) throw new BackendError('canceled')
   if (item.path === '/') return []
-  const path = item.type === 'directory' ? item.path + '/' : item.path
-  const { bucket } = locate(item)
+  const path = objectPath(item), { bucket } = locate(item)
   const { account } = api.tokens
-  const entries: UrlEntry[] = [
-    { kind: 'web', url: publicUrl(api, path), label: 'HTTPS URL' },
-    { kind: 'provider', url: `gs://${path.slice(1)}`, label: 'Google Storage URI' },
-  ]
+  const provider: UrlEntry = { kind: 'provider', url: `gs://${path.slice(1)}`, label: 'Google Storage URI' }
+  if (!isAddressable(path)) return [provider]
+  const entries: UrlEntry[] = [{ kind: 'web', url: publicUrl(api, path), label: 'HTTPS URL' }, provider]
   // Such buckets can be served as website at their own domain.
   if (bucket.includes('.')) entries.push({ kind: 'origin', url: `http://${encodePath(path.slice(1))}`, label: 'Website URL' })
   if (item.type !== 'file' || isBucket(item)) return entries
@@ -73,14 +80,15 @@ export function shareFeature(api: StorageApi): ShareFeature {
           if (!account) throw new BackendError('unsupported', 'Only a service account can create links that expire')
           return signedEntry(api, account, item, (expires - Date.now()) / 1000)
         }
-        const { bucket } = locateObject(item)
+        requireAddress(item)
+        const { bucket } = locateObject(item), path = objectPath(item)
         const grant = () => grantRead(api, item, recipient, signal)
         await api.withAcl(bucket, grant, async () => {
           throw new BackendError('unsupported', 'The bucket uses uniform bucket-level access, so single files cannot be shared. Change the permissions of the bucket, or use a signed URL of a service account.', { path: item.path })
         }).catch((e: unknown) => { throw toBackendError(e) })
         return recipient === AUTHENTICATED
-          ? { kind: 'authenticated', url: `https://storage.cloud.google.com${encodePath(item.path)}`, label: 'Authenticated URL' }
-          : { kind: 'share', url: publicUrl(api, item.path), label: 'Public URL' }
+          ? { kind: 'authenticated', url: `https://storage.cloud.google.com${encodePath(path)}`, label: 'Authenticated URL' }
+          : { kind: 'share', url: publicUrl(api, path), label: 'Public URL' }
       },
     },
     recipients: async () => [{ id: EVERYONE, label: 'Everyone' }, { id: AUTHENTICATED, label: 'Google Account Holders' }],

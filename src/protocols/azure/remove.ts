@@ -3,7 +3,7 @@ import type { DeleteFeature, PathRef } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { isFolder, isRoot } from '../../core/util/paths.ts'
-import { blobName, LONG_TIMEOUT, parseRevision, revisionQuery } from './client.ts'
+import { blobName, isAddressable, LONG_TIMEOUT, parseRevision, revisionQuery } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
 import { deleteDirectory } from './datalake.ts'
 import { azureCode, azureError, isCode } from './errors.ts'
@@ -14,20 +14,20 @@ const BATCH_SIZE = 256
 const PARALLEL = 8
 
 /** Deletes a blob including its snapshots, or one version or snapshot of it. */
-export async function deleteBlob(client: AzureClient, name: BlobName, signal?: AbortSignal): Promise<void> {
+export async function deleteBlob(client: AzureClient, name: BlobName, signal?: AbortSignal, snapshots: 'include' | undefined = 'include'): Promise<void> {
   const revision = name.versionId === undefined ? undefined : parseRevision(name.versionId)
   if (revision?.kind === 'deleted' || revision?.kind === 'deletion') throw new BackendError('unsupported', 'Deleted files are removed when their retention period ends', { path: `/${name.container}/${name.key}` })
   const request = {
-    method: 'DELETE', container: name.container, key: name.key, query: revisionQuery(name), timeout: LONG_TIMEOUT, ...(signal && { signal }),
-    headers: { 'x-ms-delete-snapshots': revision ? undefined : 'include' },
+    container: name.container, key: name.key, query: revisionQuery(name), timeout: LONG_TIMEOUT, ...(signal && { signal }),
+    headers: { 'x-ms-delete-snapshots': revision ? undefined : snapshots },
   }
   try {
-    await client.send(request)
+    await client.remove(request)
   } catch (e) {
     if (azureCode(e) !== 'OperationNotAllowedOnRootBlob') throw e
-    // The current version only becomes deletable after the blob itself was deleted.
-    await deleteBlob(client, { container: name.container, key: name.key }, signal)
-    await client.send(request)
+    // The current version only becomes deletable after the blob itself was deleted. Snapshots were not asked for.
+    await deleteBlob(client, { container: name.container, key: name.key }, signal, undefined)
+    await client.remove(request)
   }
 }
 
@@ -44,7 +44,7 @@ async function deleteBatch(client: AzureClient, container: string, keys: string[
     ].join('\r\n')
   }))
   const response = await client.open({
-    method: 'POST', container, query: { restype: 'container', comp: 'batch' }, timeout: LONG_TIMEOUT, ...(signal && { signal }),
+    method: 'POST', container, query: { restype: 'container', comp: 'batch' }, timeout: LONG_TIMEOUT, retries: 0, ...(signal && { signal }),
     headers: { 'content-type': `multipart/mixed; boundary=${boundary}` }, body: `${parts.join('')}--${boundary}--\r\n`,
   })
   const answers = (await response.text()).split(/^--batchresponse_[^\r\n]*\r?\n?/m)
@@ -66,24 +66,32 @@ export function deleteFeature(client: AzureClient, hierarchical: boolean): Delet
   /** Deletes many blobs; `done` is called for each. Rejects with the first failure after trying all. */
   const deleteAll = async (container: string, keys: string[], signal: AbortSignal | undefined, done: (key: string) => void, ignoreMissing = false) => {
     let failure: unknown
-    const settle = (key: string, error?: unknown) => { if (error && !(ignoreMissing && isCode(error, 'not-found'))) failure ??= error; else done(key) }
-    const single = (key: string) => deleteBlob(client, { container, key }, signal).then(() => settle(key), e => { if (isCode(e, 'canceled')) throw e; settle(key, e) })
-    for (let i = 0; i < keys.length; i += BATCH_SIZE) {
+    const settle = (key: string, error?: unknown, missing = ignoreMissing) => { if (error && !(missing && isCode(error, 'not-found'))) failure ??= error; else done(key) }
+    const single = (key: string, missing: boolean) => deleteBlob(client, { container, key }, signal).then(() => settle(key), e => { if (isCode(e, 'canceled')) throw e; settle(key, e, missing) })
+    const possible = keys.filter(key => {
+      if (isAddressable(key)) return true
+      settle(key, new BackendError('invalid-filename', 'Azure Storage cannot address names consisting of dots only', { path: `/${container}/${key}` }))
+      return false
+    })
+    for (let i = 0; i < possible.length; i += BATCH_SIZE) {
       throwIfAborted(signal)
-      const group = keys.slice(i, i + BATCH_SIZE)
+      const group = possible.slice(i, i + BATCH_SIZE)
       let results: (BackendError | undefined)[] | undefined
+      // Whether the server may have deleted something without telling.
+      let uncertain = false
       if (batches && group.length > 1) {
         try {
           results = await deleteBatch(client, container, group, signal)
         } catch (e) {
           // Batches are only faster, and not every server or signature supports them.
-          if (!isCode(e, 'access-denied', 'login-failure', 'invalid-argument', 'unsupported', 'interoperability') && (e as BackendError).status !== 500) throw e
-          batches = false
+          uncertain = isCode(e, 'retriable', 'connection-lost', 'connection-timeout')
+          if (!uncertain && !isCode(e, 'access-denied', 'login-failure', 'invalid-argument', 'unsupported', 'interoperability')) throw e
+          batches &&= uncertain
         }
       }
       const repeat: string[] = []
       group.forEach((key, n) => { if (!results || results[n]?.retriable) repeat.push(key); else settle(key, results[n]) })
-      await mapLimit(repeat, PARALLEL, single)
+      await mapLimit(repeat, PARALLEL, key => single(key, ignoreMissing || uncertain || results !== undefined))
     }
     if (failure) throw failure
   }
@@ -124,7 +132,9 @@ export function deleteFeature(client: AzureClient, hierarchical: boolean): Delet
       for (const item of others) {
         throwIfAborted(signal)
         const name = blobName(item)
-        if (!name.key) await client.send({ method: 'DELETE', container: name.container, query: { restype: 'container' }, ...(signal && { signal }) })
+        // The address of a deleted container leads to a new one with the same name.
+        if (name.root && item.versionId !== undefined) throw new BackendError('unsupported', 'Deleted containers are removed when their retention period ends', { path: item.path })
+        if (name.root) await client.remove({ container: name.container, query: { restype: 'container' }, ...(signal && { signal }) })
         else if (isFolder(item)) await deleteFolder(item, signal)
         else await deleteBlob(client, name, signal)
         onDeleted?.(item)

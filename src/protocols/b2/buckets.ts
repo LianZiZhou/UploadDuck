@@ -67,7 +67,7 @@ export class Buckets {
 
   async remove(name: string, signal?: AbortSignal): Promise<void> {
     const { accountId } = this.#client.authorization
-    await this.#client.call('b2_delete_bucket', { accountId, bucketId: await this.id(name, signal) }, { ...(signal && { signal }) })
+    await this.#client.call('b2_delete_bucket', { accountId, bucketId: await this.id(name, signal) }, { retries: 0, ...(signal && { signal }) })
     this.#known.delete(name)
   }
 

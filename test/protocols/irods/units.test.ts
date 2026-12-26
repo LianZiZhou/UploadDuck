@@ -65,6 +65,16 @@ describe('configuration', () => {
     expect(read(undefined).zone).toBeUndefined()
     expect(() => read('zone', { 'Client Server Negotiation': 'maybe' })).toThrow('Unknown Client Server Negotiation')
   })
+  it('takes the zone of the bookmark before the one of the profile, and the resource of the profile only for its own zone', () => {
+    const profile = { ...descriptor, region: 'zone:resc' }
+    const zoneOf = (region?: string) => { const { zone, resource } = readConfig(testHost(profile, region === undefined ? {} : { region }), profile, layeredOptions({})); return [zone, resource] }
+    expect(descriptor).toMatchObject({ regionLabel: 'Zone', defaultPort: 1247 })
+    expect(zoneOf()).toEqual(['zone', 'resc'])
+    expect(zoneOf('')).toEqual(['zone', 'resc'])
+    expect(zoneOf(' zone ')).toEqual(['zone', 'resc'])
+    expect(zoneOf('zone:own')).toEqual(['zone', 'own'])
+    expect(zoneOf('other')).toEqual(['other', undefined])
+  })
   it('reads user names and schemes', () => {
     expect(parseAccount('alice', undefined)).toEqual({ name: 'alice', scheme: 'native' })
     expect(parseAccount('alice#zone', 'standard')).toEqual({ name: 'alice', zone: 'zone', scheme: 'native' })

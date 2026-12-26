@@ -30,10 +30,16 @@ const SCHEMES: Record<string, Scheme> = {
   native: 'native', standard: 'native', pam: 'pam_password', pam_password: 'pam_password', pam_interactive: 'pam_interactive',
 }
 
+function parseRegion(region = ''): { zone: string | undefined; resource: string | undefined } {
+  const [zone, resource] = region.split(':').map(part => part.trim())
+  return { zone, resource }
+}
+
 export function readConfig(host: Host, descriptor: ProtocolDescriptor, options: OptionReader): Config {
   // `zone:resource` is the older notation; the property wins.
-  const [zone, regionResource] = (host.region ?? descriptor.region ?? '').split(':')
-  const resource = options.get('Destination Resource') || regionResource
+  const profile = parseRegion(descriptor.region)
+  const { zone, resource: ownResource } = host.region?.trim() ? parseRegion(host.region) : profile
+  const resource = options.get('Destination Resource') || ownResource || (zone === profile.zone ? profile.resource : undefined)
   const policy = options.get('Client Server Negotiation')?.trim().toUpperCase()
   if (policy && policy !== 'CS_NEG_REQUIRE' && policy !== 'CS_NEG_DONT_CARE' && policy !== 'CS_NEG_REFUSE') {
     throw new BackendError('invalid-argument', `Unknown Client Server Negotiation value ${policy}`)

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { t } from '../../../shared/i18n.ts'
-import { Button, Dialog, Icon } from '../../kit/index.ts'
+import { Button, Dialog, Icon, visibleLines, visibleText } from '../../kit/index.ts'
 import './dialogs.css'
 
 export interface PromptButton { label: string; onClick: () => void; default?: boolean; disabled?: boolean }
@@ -31,8 +31,8 @@ export function PromptFrame({ caption, icon, heading, message, children, buttons
       <div className="ud-prompt">
         <Icon name={icon} size={32} />
         <div className="ud-prompt-body">
-          {heading && <div className="ud-heading">{heading}</div>}
-          {message && <div className="ud-text">{message}</div>}
+          {heading && <div className="ud-heading">{visibleText(heading)}</div>}
+          {message && <div className="ud-text">{visibleLines(message)}</div>}
           {children}
         </div>
       </div>

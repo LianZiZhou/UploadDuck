@@ -117,6 +117,12 @@ export class B2Server {
   peak = 0
   /** Milliseconds to keep an upload URL busy after receiving the content. */
   latency = 0
+  /** Answers every download with the whole file. */
+  ignoreRanges = false
+  /** Sends half of a download and then falls silent. */
+  stallDownloads = false
+  /** Requests whose transfer has not ended. */
+  readonly open = new Set<IncomingMessage>()
   #uploading = 0
 
   get port(): number { return this.#ports.auth }
@@ -128,6 +134,8 @@ export class B2Server {
     const handlers = { auth: this.#authorize, api: this.#api, download: this.#download, upload: this.#upload }
     for (const role of ['auth', 'api', 'download', 'upload'] as const) {
       const server = https.createServer(tls, (request, response) => {
+        this.open.add(request)
+        for (const end of [response, request.socket]) end.once('close', () => { this.open.delete(request) })
         handlers[role].call(this, request, response).catch((e: unknown) => {
           if (response.destroyed || response.headersSent) return
           const error = e instanceof ApiError ? e : new ApiError(500, 'internal_error', String(e))
@@ -613,12 +621,13 @@ export class B2Server {
     const [, from = '0', to = ''] = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '') ?? []
     const end = to === '' ? data.length : Math.min(Number(to) + 1, data.length)
     // Ranges that are invalid or cover the whole file are answered with the whole file.
-    const partial = request.headers.range !== undefined && Number(from) < data.length && Number(from) < end && end - Number(from) < data.length
+    const partial = !this.ignoreRanges && request.headers.range !== undefined && Number(from) < data.length && Number(from) < end && end - Number(from) < data.length
     const content = partial ? data.subarray(Number(from), end) : data
     response.writeHead(partial ? 206 : 200, {
       'content-type': file.type, 'content-length': content.length, 'x-bz-file-id': file.id, 'x-bz-content-sha1': file.sha1 ?? 'none', 'x-bz-upload-timestamp': file.time,
       ...(partial && { 'content-range': `bytes ${from}-${end - 1}/${data.length}` }),
     })
+    if (this.stallDownloads) { response.write(content.subarray(0, content.length / 2)); return }
     if (this.faults.some(f => f.operation === 'download body' && f.times-- > 0)) { response.write(content.subarray(0, content.length / 2), () => request.socket.destroy()); return }
     response.end(content)
   }
