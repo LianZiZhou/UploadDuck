@@ -47,8 +47,11 @@ export interface Smb3Config {
   expire_after?: string | null
   /** An expired session cannot even close files. */
   strict_expiry?: boolean
-  /** The write request with this offset takes half a second, while later ones are executed. */
+  /** The write request with this offset takes half a second, or `slow_seconds`, while later ones are executed. */
   slow_write?: number | null
+  slow_seconds?: number
+  /** Writes are carried out in random order, each within this many seconds; those of a lost connection only in part. */
+  shuffle?: number
   /** Whether clients can see permissions, and change them unless they are `fixed`. */
   permissions?: boolean | 'fixed'
   /** Refuses every login from now on. */
@@ -92,6 +95,8 @@ export class Smb3Server {
   /** Creates a file, folder, link or DFS link, bypassing the protocol. */
   put(share: string, path: string, node: { text?: string; directory?: boolean; attributes?: number; link?: string; relative?: boolean; referral?: string[]; written?: number; security?: string; /** Bytes of zeros. */ hole?: number } = {}): Promise<unknown> { return this.#command({ cmd: 'put', share, path, ...node }) }
   get(share: string, path: string): Promise<Smb3File | null> { return this.#command({ cmd: 'get', share, path }) }
+  /** Size of a file that was written from `pattern`, and the first byte that differs. */
+  compare(share: string, path: string): Promise<{ size: number; gap: number | null }> { return this.#command({ cmd: 'compare', share, path }) }
   /** Names in a folder. */
   names(share: string, path: string): Promise<string[]> { return this.#command({ cmd: 'names', share, path }) }
   /** Cuts a file that others may have open. */

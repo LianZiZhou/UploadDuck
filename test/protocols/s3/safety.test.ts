@@ -577,3 +577,61 @@ describe('S3 properties of folders and buckets', () => {
     await expect(mp.create(file('/b/x'), { size: 50_001 * 1024 * MIB })).rejects.toMatchObject({ code: 'invalid-argument' })
   })
 })
+
+describe('S3 uploads in parts that are canceled while they are opened', () => {
+  /** Keeps uploads until they are completed or aborted. `opening` runs before one is created, `delay` holds back the answer. */
+  const uploads = async (opening: () => void, delay = 0) => {
+    const open = new Set<string>()
+    let id = 0
+    const server = await mock(plainBuckets, r => {
+      if (r.method === 'POST' && r.query.has('uploads')) {
+        opening()
+        open.add(`u${++id}`)
+        return { delay, body: xml(`<InitiateMultipartUploadResult><UploadId>u${id}</UploadId></InitiateMultipartUploadResult>`) }
+      }
+      if (r.method === 'DELETE' && r.query.has('uploadId')) return open.delete(r.query.get('uploadId')!) ? { status: 204 } : fail(404, 'NoSuchUpload')
+      return undefined
+    })
+    return { server, open, aborted: () => server.seen.filter(r => r.method === 'DELETE').length }
+  }
+  it('are removed from the server', async () => {
+    let abort = new AbortController()
+    const { server, open, aborted } = await uploads(() => abort.abort())
+    const s = await server.connect({ descriptor: plain })
+    for (const [i, start] of [
+      (signal: AbortSignal) => s.features.multipart!.create(file('/b/x'), { signal }),
+      (signal: AbortSignal) => s.features.write!(file('/b/x'), bufferStream(randomBytes(11 * MIB)), { signal }),
+    ].entries()) {
+      abort = new AbortController()
+      await expect(start(abort.signal)).rejects.toMatchObject({ code: 'canceled' })
+      await expect.poll(aborted).toBe(i + 1)
+      expect(open.size).toBe(0)
+    }
+  })
+  it('are removed even when the session is closed right afterwards', async () => {
+    const abort = new AbortController()
+    const { server, open } = await uploads(() => abort.abort(), 300)
+    const s = await server.connect({ descriptor: plain })
+    await expect(s.features.multipart!.create(file('/b/x'), { signal: abort.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await s.close()
+    expect([server.seen.map(r => r.method), open.size]).toEqual([['POST', 'DELETE'], 0])
+  })
+  it('are given a few seconds when the session is closed', async () => {
+    const abort = new AbortController()
+    const { server } = await uploads(() => abort.abort(), 7000)
+    const s = await server.connect({ descriptor: plain })
+    await expect(s.features.multipart!.create(file('/b/x'), { signal: abort.signal })).rejects.toMatchObject({ code: 'canceled' })
+    const started = Date.now()
+    await s.close()
+    expect(Date.now() - started).toBeGreaterThan(1000)
+    expect(Date.now() - started).toBeLessThan(5000)
+  }, 10_000)
+  it('do not delay closing otherwise', async () => {
+    const { server } = await uploads(() => {})
+    const s = await server.connect({ descriptor: plain })
+    await s.features.multipart!.create(file('/b/x'), {})
+    const started = Date.now()
+    await s.close()
+    expect(Date.now() - started).toBeLessThan(500)
+  })
+})

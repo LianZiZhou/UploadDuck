@@ -35,6 +35,7 @@ import { Storing, within } from './storing.ts'
 import { suggest } from './suggest.ts'
 import { Transfers } from './transfers.ts'
 import { COPY_PREFIX, statItem, walk } from './tree.ts'
+import { watchVaults } from './views.ts'
 import { Workspace } from './workspace.ts'
 
 export type { EngineDeps } from './context.ts'
@@ -175,22 +176,30 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     // Versions are found by their id.
     const isMatch = (i: RemoteItem) => pattern.test(i.name) || i.versionId === text || i.attributes.revision === text
     return browser.task(`Searching for ${query}`, async remote => {
-      let found: Awaited<ReturnType<EngineMethods['browser.search']>> = []
+      const found: Awaited<ReturnType<EngineMethods['browser.search']>> = []
+      const { vaults } = browser.connection, hits: typeof found = []
       const add = (items: typeof found) => {
-        const matches = items.filter(isMatch)
+        const matches = vaults.mark(items.filter(isMatch))
         if (!matches.length) return
         for (const item of matches) found.push(item)
         hub.emitTo(id, 'search.chunk', { browser: id, query, items: matches })
       }
       // The index of the server only knows the encrypted names of a vault.
-      const indexed = !browser.connection.vaults.service.find(directory.path) && await remote.use(async s => {
+      const indexed = !vaults.service.find(directory.path) && await remote.use(async s => {
         if (!s.features.search) return false
-        found = []
-        for await (const chunk of s.features.search(directory, text, { signal: remote.signal })) add(chunk)
+        hits.length = 0
+        for await (const chunk of s.features.search(directory, text, { signal: remote.signal })) for (const i of chunk) hits.push(i)
         return true
       })
+      await vaults.approachFound(remote, hits)
+      add(hits)
       if (!indexed) {
-        await walk(remote, [refOf(directory)], (items, folder) => { remote.status(`Searching in ${basename(folder.path)}`); add(items) }, {
+        await walk(remote, [refOf(directory)], (items, folder) => {
+          remote.status(`Searching in ${basename(folder.path)}`)
+          // From now on it is known that the names in there are encrypted.
+          vaults.detected(folder, items)
+          add(items)
+        }, {
           // One folder without access must not hide what is in the others.
           skip: (folder, e) => {
             if (folder.path === directory.path || !['access-denied', 'not-found'].includes(e.code)) return false
@@ -287,7 +296,10 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       const browser = browsers.get(id)
       const target = normalizePath(path.startsWith('/') ? path : path === '~' || path.startsWith('~/') ? `${browser.home.path}/${path.slice(1)}` : `${browser.workdir.path}/${path}`)
       const volume = browser.connection.descriptor.volumesAtRoot && target !== '/' && dirname(target) === '/'
-      return browser.task(`Looking for ${target}`, remote => statItem(remote, { path: target, type: volume ? 'volume' : 'directory' }))
+      return browser.task(`Looking for ${target}`, async remote => {
+        await browser.enter(remote, target)
+        return statItem(remote, { path: target, type: volume ? 'volume' : 'directory' })
+      })
     },
     'browser.setEncoding': async (id, encoding) => browsers.setEncoding(browsers.get(id), encoding),
     'browser.stop': async id => { activities.cancelAll(id) },
@@ -330,6 +342,8 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     'oauth.callback': async url => { if (!sessions.handleCallback(url)) log.info('No login waits for this OAuth redirect') },
     'engine.shutdown': () => shutdown(),
   }
+
+  watchVaults(methods, browsers)
 
   function shutdown(): Promise<void> {
     stopping ??= (async () => {

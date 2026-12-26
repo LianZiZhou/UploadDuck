@@ -129,6 +129,76 @@ describe.skipIf(!python)('vaults that are moved and copied', () => {
     await opens(run, url('/v/'))
   })
 
+  // The disks of Windows and macOS ignore case, and Windows also dots at the end.
+  it.runIf(process.platform !== 'linux').each(['D', 'M', ...(process.platform === 'win32' ? ['d.', 'D..'] : [])])('are not damaged by another spelling of their own folder: %s', async name => {
+    for (const args of [['--delete', '-y', url(`/v/${name}/`)], ['--move', '-y', url(`/v/${name}/`), url('/taken/')]]) {
+      const result = await run(...args)
+      expect(result.stderr).not.toMatch(/^(Deleted|Moved)/m)
+      expect(result.code, args.join(' ')).not.toBe(0)
+      expect(stored('v'), args.join(' ')).toEqual(original)
+    }
+    expect(existsSync(join(ftp.root, 'taken'))).toBe(false)
+    await opens(run, url('/v/'))
+  })
+
+  describe('are opened when a wildcard leads into them', () => {
+    /** A copy of the vault that a test may damage. */
+    let vault: string, number = 0
+    beforeEach(async () => {
+      vault = `w${number++}x`
+      expect((await run('--copy', url('/v/'), url(`/${vault}/`))).code).toBe(0)
+    })
+    const pattern = (rest: string) => url(`/${vault.slice(0, -1)}?/${rest}`)
+
+    it.each(['d/', '*/', '?/'])('for --delete %s, which means the folders of the user', async rest => {
+      expect((await run('--upload', url(`/${vault}/`), home.file('keep.txt', 'clear text'))).code).toBe(0)
+      const result = await run('--delete', '-y', pattern(rest))
+      expect(result.code, result.stderr).toBe(0)
+      expect(result.stderr).toContain(`Deleted /${vault}/d`)
+      expect(await run('--list', url(`/${vault}/`))).toMatchObject({ code: 0, stdout: 'a.txt\nkeep.txt\n' })
+      expect((await run('--download', url(`/${vault}/a.txt`), 'back.txt', '--existing', 'overwrite')).code).toBe(0)
+      expect(home.read('back.txt')).toBe('clear text')
+    })
+
+    it('for listings and downloads', async () => {
+      expect(await run('--list', pattern('*'))).toMatchObject({ code: 0, stdout: 'a.txt\nd/\n' })
+      expect(await run('--list', pattern('d/*'))).toMatchObject({ code: 0, stdout: 'b.txt\n' })
+      expect((await run('--download', pattern('d/*.txt'), 'files/')).code).toBe(0)
+      expect(home.read('files/b.txt')).toBe('more clear text')
+      // The same as without a wildcard: a vault is downloaded decrypted.
+      expect((await run('--download', url(`/${vault.slice(0, -1)}?`), 'whole/')).code).toBe(0)
+      expect(home.read(`whole/${vault}/d/b.txt`)).toBe('more clear text')
+      expect(readdirSync(home.file(`whole/${vault}`)).sort()).toEqual(['a.txt', 'd'])
+    })
+
+    it('and each of several with the passphrase of the environment', async () => {
+      expect((await run('--copy', url('/v/'), url(`/${vault}2/`))).code).toBe(0)
+      expect(await run('--list', url(`/${vault}*/d/*`))).toMatchObject({ code: 0, stdout: 'b.txt\nb.txt\n' })
+    })
+
+    it('or nothing happens without the passphrase', async () => {
+      const before = stored(vault)
+      for (const passphrase of [undefined, 'wrong']) for (const args of [['--delete', '-y', pattern('d/')], ['--delete', '-y', pattern('*/')], ['--delete', '-y', pattern('d/*')], ['--list', pattern('*')], ['--download', pattern('d/'), 'out/']]) {
+        const result = await home.run(args, { env: { UDUCK_PASSWORD: 'quack', 'connection.unsecure.warning': 'false', ...(passphrase !== undefined && { UDUCK_VAULT_PASSPHRASE: passphrase }) } })
+        expect(result, args.join(' ')).toMatchObject({ code: 4, stdout: '' })
+      }
+      expect(stored(vault)).toEqual(before)
+      expect(existsSync(home.file('out'))).toBe(false)
+    })
+  })
+
+  it.each(['cryptomator.vault.autodetect', 'cryptomator.enable'])('are ordinary folders when %s is false, as the documentation warns', async preference => {
+    const at = `off-${preference.split('.').at(-1)}`, off = (...args: string[]) => home.run(args, { env: { UDUCK_PASSWORD: 'quack', 'connection.unsecure.warning': 'false', [preference]: 'false' } })
+    expect((await run('--copy', url('/v/'), url(`/${at}/`))).code).toBe(0)
+    expect((await off('--list', url(`/${at}/`))).stdout).toMatch(/^d\/\nmasterkey\.cryptomator\n(.*\n)?vault\.cryptomator\n/)
+    // The complete folder can be moved without harm.
+    expect((await off('--move', url(`/${at}/`), url(`/${at}-moved/`))).code).toBe(0)
+    expect(stored(`${at}-moved`)).toEqual(original)
+    await opens(run, url(`/${at}-moved/`))
+    expect(await off('--delete', url(`/${at}-moved/d/`))).toMatchObject({ code: 0, stderr: `Deleted /${at}-moved/d\n` })
+    expect(stored(`${at}-moved`)).toEqual(Object.fromEntries(Object.entries(original).filter(([name]) => !name.startsWith('d/'))))
+  })
+
   it('encrypt again what stays inside of them', async () => {
     expect((await run('--copy', url('/v/a.txt'), url('/v/d/c.txt'))).code).toBe(0)
     expect((await run('--move', url('/v/d/c.txt'), url('/v/c.txt'))).code).toBe(0)

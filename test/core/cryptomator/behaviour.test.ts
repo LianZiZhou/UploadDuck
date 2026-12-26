@@ -252,6 +252,8 @@ describe('writing', () => {
     const o = await newVault()
     const data = pattern(150_000)
     await put(o.session, '/vault/f', data)
+    // Never behind the position that was asked for: the caller may know that the data from there on has gaps.
+    await expect(at(o, 40_000, data.subarray(40_000))).rejects.toMatchObject({ code: 'conflict', status: 'resume:32768' })
     const cut = (size: number) => { const [, node] = stored(o).find(([p, n]) => n.data.length > 500 || !p.includes('dirid'))!; node.data = node.data.subarray(0, size) }
     cut(68 + 2 * 32796 + 1000)
     const { size } = (await o.session.features.stat(file('/vault/f'))).attributes
@@ -529,9 +531,10 @@ describe('borders of the vault', () => {
     const url = { kind: 'web' as const, url: 'u', label: 'l' }
     const share = { password: false, recipientSearch: true, download: { supported: () => true, create: async () => url } }
     for (const encrypted of [false, true, undefined]) {
-      const raw = { ...altered(await memorySession(new MemoryServer()), f => ({ ...f, share })), ...(encrypted !== undefined && { encrypted }) }
+      const raw = { ...altered(await memorySession(new MemoryServer()), f => ({ ...f, share, writeWindow: 5 })), ...(encrypted !== undefined && { encrypted }) }
       const session = createVaultService().wrap(raw)
       expect(session.encrypted).toBe(encrypted)
+      expect(session.features.writeWindow).toBe(5)
       expect(session.features.share).toMatchObject({ password: false, recipientSearch: true })
       expect([session.features.share!.upload, session.features.share!.recipients, session.ping]).toEqual([undefined, undefined, undefined])
     }

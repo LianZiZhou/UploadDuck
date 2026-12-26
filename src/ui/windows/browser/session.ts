@@ -118,7 +118,8 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
   function folder(path: string): PathRef {
     const { connection, history, workdir } = get()
     if (workdir?.path === path) return workdir
-    const seen = history.entries.find(e => e.path === path) ?? known(path)
+    // The listing is newer than the history: a vault may have been locked or unlocked since the folder was visited.
+    const seen = known(path) ?? history.entries.findLast(e => e.path === path)
     return seen ? directoryRef(seen) : folderAt(path, connection?.descriptor)
   }
   function visibleFolders(): string[] {
@@ -187,6 +188,13 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
     const unique = items.length === byPath.size
     const results = search.results.flatMap(r => { const i = dirname(r.path) === path ? now.get(idOf(r)) ?? (unique ? byPath.get(r.path) : undefined) : r; return i ? [i] : [] })
     store.set({ search: { ...search, results } })
+  }
+  /** Search results in vaults that are not in the state anymore in which they were searched. */
+  function forgetResults(vaults: ReadonlySet<string>) {
+    const { search } = get()
+    const isOpen = (path: string) => get().connection?.vault === path || known(path)?.attributes.custom?.vault === 'unlocked'
+    const results = search?.results.filter(({ vault }) => !vault || !vaults.has(vault.path) || isOpen(vault.path) === vault.unlocked)
+    if (search && results!.length !== search.results.length) store.set({ search: { ...search, results: results! } })
   }
   function trimCache() {
     const { listings } = get()
@@ -418,8 +426,12 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
       const own = changing > 0
       const visible = visibleFolders()
       const stale = new Set(r.directories)
-      store.set({ listings: new Map([...get().listings].filter(([p]) => visible.includes(p) || !stale.has(p))) })
-      await reload(visible.filter(p => stale.has(p)))
+      // After a vault was locked or unlocked, the same paths in it mean other files. Everything in a listing is in the same vault.
+      const outdated = ([path, { items }]: [string, Listing]) => stale.has(path) || (items[0]?.vault !== undefined && stale.has(items[0].vault.path))
+      const old = new Set([...get().listings].filter(outdated).map(([p]) => p))
+      store.set({ listings: new Map([...get().listings].filter(([p]) => visible.includes(p) || !old.has(p))) })
+      await reload(visible.filter(p => stale.has(p) || old.has(p)))
+      forgetResults(stale)
       if (run === connectionRun && r.select?.length && !get().editing && (own || !get().selection.size)) selectPaths(r.select)
     }),
   ]

@@ -19,6 +19,10 @@
 - **FTP without encryption** sends the password in the clear. If the server also offers FTP-SSL, UploadDuck suggests to switch to it. If you decline, it asks a second time before it sends the password; **Disconnect** ends the connection without sending it. Use SFTP or FTP-SSL whenever the server offers them.
 - **Your AWS login at other servers:** a bookmark can use the access keys of the AWS command line, IAM Identity Center or the AWS console. If its server does not belong to Amazon, UploadDuck asks before it uses them there. Agree only if you know who operates the server.
 
+![The question about a certificate that is not valid: it names the reason, shows issuer, validity and fingerprints, and offers the buttons Continue and Disconnect](images/certificate.png)
+
+*A test server with a certificate that it has issued itself. **Disconnect** is the safe answer if you do not expect this.*
+
 ### Cloud services
 
 Google Drive, OneDrive, SharePoint, Dropbox, Box, DRACOON and some others open your web browser for the login. They need a client ID that you register yourself once; see [Your own OAuth clients](oauth.md).
@@ -40,7 +44,9 @@ A provider that is not in the list may have a connection profile. **Edit > Prefe
 - **Synchronize:** select a folder and choose **File > Synchronize**. A preview shows what will be transferred before anything happens.
 - **Edit:** **File > Edit** opens a file in an editor and uploads it after every save.
 
-**Window > Transfers** shows running and finished transfers and continues interrupted ones. If a file exists already, UploadDuck asks what to do; you can set a rule under **Edit > Preferences > Transfers**.
+**Window > Transfers** shows running and finished transfers and continues interrupted ones. Do not continue stopped uploads with SFTP for now, see [Known limits](known-limits.md#interrupted-transfers). If a file exists already, UploadDuck asks what to do; you can set a rule under **Edit > Preferences > Transfers**.
+
+![The page Transfers of the preferences, with settings for connections, downloads and uploads, among them what happens to existing files](images/preferences.png)
 
 ## Encrypted vaults
 

@@ -40,14 +40,15 @@ export function fileMethods(context: EngineContext, browsers: Browsers, edits: E
 
   /**
    * Listings with versions give the current file a version id as well. Deleting it by that id would destroy it for good
-   * instead of hiding it behind a delete marker, therefore the id is dropped when it belongs to the current file.
+   * instead of hiding it behind a delete marker, therefore the id is dropped when it belongs to the current file. Unfinished
+   * uploads have an id of their own beside it.
    */
   async function deletable(browser: Browser, remote: Remote, ref: PathRef): Promise<PathRef> {
     if (ref.versionId === undefined) return refOf(ref)
     const { versionId, ...current } = refOf(ref)
     const { cache } = browser.connection
     const listed = cache.at(dirname(ref.path)).find(i => i.path === ref.path && i.versionId === versionId)
-    const isCurrent = listed ? !listed.attributes.previousVersion && !listed.attributes.deleteMarker : (await findItem(remote, current))?.versionId === versionId
+    const isCurrent = listed ? !listed.attributes.previousVersion && !listed.attributes.deleteMarker && !listed.attributes.incompleteUpload : (await findItem(remote, current))?.versionId === versionId
     return isCurrent ? current : refOf(ref)
   }
 
@@ -183,6 +184,7 @@ export function fileMethods(context: EngineContext, browsers: Browsers, edits: E
       const wanted = outermost(items)
       if (!wanted.length) return
       await browser.task(`Deleting ${label(wanted)}`, async remote => {
+        await browser.connection.vaults.protect(remote, wanted.map(i => i.path))
         const refs = await mapLimit(wanted, remote.parallel, i => deletable(browser, remote, i)), removed: string[] = []
         try {
           await deleteTree(remote, refs, trash)
@@ -311,7 +313,7 @@ export function fileMethods(context: EngineContext, browsers: Browsers, edits: E
     async 'files.lockVault'(id, directory) {
       const browser = browsers.get(id), { connection } = browser
       await edits.closeVault(connection, directory.path)
-      connection.vaults.lock(directory)
+      await connection.vaults.close(directory, () => browsers.vaultClosing(connection, directory.path))
       await connection.removePreviews([directory.path])
       browsers.vaultChanged(browser, directory.path)
     },

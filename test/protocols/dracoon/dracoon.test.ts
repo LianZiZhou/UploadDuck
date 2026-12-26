@@ -552,6 +552,19 @@ describe('DRACOON', () => {
       expect(server.uploads.size).toBe(0)
       expect(server.find('/Room/a.bin')).toBeUndefined()
     })
+    it('discards an upload that was opened while it was canceled', async () => {
+      const { session } = await start()
+      for (const [i, begin] of [
+        (signal: AbortSignal) => session.features.multipart!.create(file('/Room/a.bin'), { size: 5, signal }),
+        (signal: AbortSignal) => put(session, '/Room/a.bin', 'hello', { signal }),
+      ].entries()) {
+        const controller = new AbortController()
+        server.before = async r => { if (r.method === 'POST' && r.path.endsWith('/nodes/files/uploads')) controller.abort() }
+        await expect(begin(controller.signal)).rejects.toMatchObject({ code: 'canceled' })
+        await expect.poll(() => server.seen.filter(r => r.method === 'DELETE' && r.path.includes('/uploads/')).length).toBe(i + 1)
+        expect(server.uploads.size).toBe(0)
+      }
+    })
     it.each([true, false])('does not store the beginning of a longer source or incomplete parts (S3 %s)', async s3 => {
       server.s3 = s3
       const { session } = await start()

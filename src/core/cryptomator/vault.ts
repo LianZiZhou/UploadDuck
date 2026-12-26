@@ -27,6 +27,7 @@ const CLEANUP_TIMEOUT = 10_000
 const MAX_LINKS = 16
 /** File with the full name in the container of a shortened one. */
 const LONG_NAME = 'name.c9s'
+const CONTAINER = /\.(c9r|c9s|uvf)$/
 const MAX_LONG_NAMES = 20_000
 const PARALLEL = 8
 
@@ -69,6 +70,8 @@ export class Vault {
   readonly #young = new Map<string, number>()
   /** Containers of files that are being uploaded here. They are incomplete, but nothing is wrong with them. */
   readonly filling = new Set<string>()
+  /** Emptied containers that could not be removed. The next listing tries again. */
+  readonly #leftovers = new Set<string>()
   #users = 0
   #retired = false
 
@@ -306,10 +309,10 @@ export class Vault {
 
   // ---- cleaning up
   /** Runs after a failure or an abort, therefore without the signal of the caller, and does not hide the reason. */
-  async #cleanUp(io: Io, fn: (options: OpOptions) => Promise<void>): Promise<void> {
+  async #cleanUp(io: Io, fn: (options: OpOptions) => Promise<void>): Promise<boolean> {
     const signal = AbortSignal.timeout(CLEANUP_TIMEOUT)
     // What stays would be reported as unreadable from now on, which is worth a second attempt.
-    try { await fn({ signal }).catch(() => fn({ signal })) } catch (e) { this.#log?.warn('Cannot remove an incomplete entry of a vault', { reason: toBackendError(e).message }) }
+    try { await fn({ signal }).catch(() => fn({ signal })); return true } catch (e) { this.#log?.warn('Cannot remove an incomplete entry of a vault', { reason: toBackendError(e).message }); return false }
   }
   async #collect(refs: AsyncIterable<PathRef>): Promise<PathRef[]> {
     const all: PathRef[] = []
@@ -318,18 +321,19 @@ export class Vault {
   }
   #delete(io: Io, refs: PathRef[], options?: OpOptions): Promise<void> { return io.features.delete!.run(refs, signalOf(options)) }
   /** Removes the container of an entry that has nothing but its name. */
-  tidy(io: Io, slot: Slot): Promise<void> {
+  async tidy(io: Io, slot: Slot): Promise<void> {
     const { container } = slot
-    if (!container || !io.features.delete) return Promise.resolve()
-    return this.#cleanUp(io, async options => {
+    if (!container || !io.features.delete) return
+    const done = await this.#cleanUp(io, async options => {
       if ((await this.#contents(io, container, options)).some(i => i.name !== LONG_NAME)) return
       if (await this.#isEmptied(io, slot, options)) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
       if (slot.long?.beside) await this.#delete(io, [this.ref(slot.long.path)], options)
     })
+    if (done) this.#leftovers.delete(container); else this.#leftovers.add(container)
   }
-  /** Ends an interrupted removal of `refs` where only names are left, which could not be listed and thus not be removed again. */
-  async tidyNames(io: Io, refs: PathRef[]): Promise<void> {
-    for (const { path } of refs) if (basename(path) === LONG_NAME) await this.tidy(io, { path, container: dirname(path) })
+  /** Ends an interrupted removal of `refs` where nothing or only a name is left, which would be reported as unreadable. */
+  async tidyAll(io: Io, refs: PathRef[]): Promise<void> {
+    for (const { path, type } of refs) if (type === 'directory' && CONTAINER.test(path)) await this.tidy(io, { path, container: path })
   }
   /** Removes what stands for an entry in its parent folder, but not the storage of a folder. */
   async discardEntry(io: Io, slot: Slot, options?: OpOptions): Promise<void> {
@@ -500,6 +504,7 @@ export class Vault {
   async #decrypt(io: Io, folder: Folder, path: string, item: RemoteItem, options: ListOptions, report: Report): Promise<RemoteItem[]> {
     const encoded = this.layout.parse(folder, item)
     if (!encoded) return []
+    if (encoded.container !== undefined && this.#leftovers.has(encoded.container)) await this.tidy(io, { path: encoded.container, container: encoded.container })
     try {
       const encrypted = encoded.name ?? await this.#longName(io, encoded.long!, options)
       const { name, type } = this.layout.decode(folder, encrypted)
@@ -514,6 +519,7 @@ export class Vault {
       const items = await this.#contents(io, encoded.container, options)
       const marker = this.#marker(folder, name, items)
       if (!marker && (this.filling.has(encoded.container) || items.some(i => i.attributes.previousVersion || i.attributes.deleteMarker))) return []
+      if (!marker && this.#leftovers.has(encoded.container)) return []
       if (!marker) throw new BackendError('not-found', 'The entry is incomplete. It may still be uploaded by another client.')
       if (marker.type === 'directory') return [this.folderItem(child, item)]
       const files = items.filter(i => i.name === basename(marker.slot.path))
@@ -523,7 +529,7 @@ export class Vault {
       // One damaged entry must not hide the others.
       if (!(e instanceof BackendError) || (e.code !== 'vault-failure' && e.code !== 'not-found')) throw e
       // Entries can vanish while the folder is listed.
-      if (e.code === 'not-found' && !await this.#exists(io, item, options)) return []
+      if (e.code === 'not-found' && (!await this.#exists(io, item, options) || this.#leftovers.has(encoded.container ?? ''))) return []
       report(item, e.message)
       return []
     }

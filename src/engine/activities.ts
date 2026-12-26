@@ -1,7 +1,12 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import type { ActivityInfo, BrowserId } from '../shared/api.ts'
 import type { Hub } from './hub.ts'
+
+/** A request about files in a vault that is being carried out. `check` throws when their paths have got another meaning. */
+export interface VaultRequest { check(): void; signal: AbortSignal }
+export const vaultRequest = new AsyncLocalStorage<VaultRequest>()
 
 /** A running background task as seen by its implementation. */
 export interface Task {
@@ -26,8 +31,8 @@ export class Activities {
   async run<T>(browser: BrowserId | undefined, title: string, fn: (task: Task) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const info: ActivityInfo = { id: randomUUID(), title, state: 'waiting', startedAt: Date.now(), ...(browser !== undefined && { browserId: browser }) }
     const controller = new AbortController()
-    const onAbort = () => controller.abort()
-    if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true })
+    const onAbort = () => controller.abort(), signals = [signal, vaultRequest.getStore()?.signal].filter(s => s !== undefined)
+    for (const s of signals) if (s.aborted) onAbort(); else s.addEventListener('abort', onAbort, { once: true })
     this.#running.set(info.id, { info, controller })
     const changed = () => {
       if (!this.#running.has(info.id)) return
@@ -48,7 +53,7 @@ export class Activities {
     } catch (e) {
       throw controller.signal.aborted ? new BackendError('canceled') : toBackendError(e)
     } finally {
-      signal?.removeEventListener('abort', onAbort)
+      for (const s of signals) s.removeEventListener('abort', onAbort)
       clearTimeout(timer)
       this.#running.delete(info.id)
       this.#hub.emit('activity.removed', { id: info.id })

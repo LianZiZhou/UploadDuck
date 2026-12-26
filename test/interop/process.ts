@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import { basename, join } from 'node:path'
@@ -42,14 +42,20 @@ export function dataFolder(name: string): string {
   return folder
 }
 
-/** Free ports of the loopback interface, all different. */
+/**
+ * Free ports of the loopback interface, all different. They lie below the range from which systems take the ports of outgoing
+ * connections: another program could get the port of a server while it is restarted.
+ */
 export async function freePorts(count: number): Promise<number[]> {
-  const servers = await Promise.all(Array.from({ length: count }, () => new Promise<net.Server>((done, fail) => {
-    const server = net.createServer().once('error', fail).listen(0, '127.0.0.1', () => done(server))
-  })))
-  const ports = servers.map(s => (s.address() as net.AddressInfo).port)
-  await Promise.all(servers.map(s => new Promise(done => s.close(done))))
-  return ports
+  const ports = new Set<number>()
+  while (ports.size < count) {
+    const port = randomInt(20_000, 32_000)
+    const free = await new Promise<boolean>(done => {
+      const server = net.createServer().once('error', () => done(false)).listen({ port, host: '127.0.0.1', exclusive: true }, () => server.close(() => done(true)))
+    })
+    if (free) ports.add(port)
+  }
+  return [...ports]
 }
 
 function accepts(port: number): Promise<boolean> {
@@ -160,6 +166,8 @@ export async function sweep(all = false): Promise<string[]> {
     if (record.folder.startsWith(DATA)) rmSync(record.folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
     rmSync(path, { force: true })
   }
+  // Folders of test runs that were killed.
+  if (all) for (const name of readdirSync(DATA)) if (/^[a-z0-9-]+-[0-9a-f]{8}$/.test(name)) rmSync(join(DATA, name), { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
   return stopped
 }
 async function runs({ pid, command }: Record_): Promise<boolean> {

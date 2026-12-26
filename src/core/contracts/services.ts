@@ -2,7 +2,7 @@ import type { Readable } from 'node:stream'
 import type { Credentials, Host, OAuthTokens, ProtocolDescriptor } from './host.ts'
 import type { RemoteItem, PathRef } from './item.ts'
 import type { LoginCallback, OptionReader, SessionContext } from './context.ts'
-import type { MultipartUpload, ProtocolModule, Session, UploadedPart } from './session.ts'
+import type { MultipartUpload, OpOptions, ProtocolModule, Session, UploadedPart } from './session.ts'
 
 /** Folder layout below the application support directory. */
 export interface AppPaths {
@@ -146,6 +146,13 @@ export interface VaultService {
   unwrap(session: Session): Session
   /** The folder was moved or deleted through an undecorated session: all vaults at or below it are unknown again. */
   forget(path: string): void
+  /**
+   * Rejects with `unsupported` when deleting or moving `paths` would destroy a vault: the folder with its encrypted files, its keys,
+   * or something in an open vault that is reached in another spelling. Asks the server where the names leave a doubt, so it also
+   * finds vaults that nobody has opened yet. Allowed when the vault itself or a folder above it is among `paths`. Sessions check
+   * what they are given; whoever deletes the contents of folders one by one has to ask for the outermost items before.
+   */
+  protect(session: Session, paths: string[], options?: OpOptions): Promise<void>
 }
 
 // ---- src/core/transfer

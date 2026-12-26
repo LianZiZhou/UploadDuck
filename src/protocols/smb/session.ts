@@ -11,7 +11,7 @@ import { bufferStream } from '../../core/util/streams.ts'
 import { childOf, remove, removeTree, rename, replaceContents, replaceWith } from './changes.ts'
 import {
   abandon, closeFile, copyContents, createEntry, flushFile, getFreeSpace, getStatus, hasTimes, intactSize, listSnapshots, lockFile, openContents,
-  openDirectory, openFile, readDirectory, setLock, setTimes, setTimestamps, settle, truncate, visit, writeContents, writeSmall,
+  openDirectory, openFile, readDirectory, setLock, setTimes, setTimestamps, settle, truncate, visit, WRITE_WINDOW, writeContents, writeSmall,
 } from './files.ts'
 import type { Details, OpenFile, Parameters, Times } from './files.ts'
 import { Access, Attribute, Disposition, Options } from './messages.ts'
@@ -348,12 +348,21 @@ export class SmbSession extends BaseSession {
     return interruptible(read(), signal)
   }
 
-  /** Writes the contents and closes the file. */
-  async #fill(file: OpenFile, source: Readable, { signal, size, append, offset = 0 }: WriteOptions, times: Times): Promise<Omit<Details, 'reparseTag'> | undefined> {
+  /** Where writing begins in a file that has `stored` bytes. */
+  async #begin(file: OpenFile, stored: number, { append, offset = 0, size, signal }: WriteOptions): Promise<number> {
     const start = append ? offset : 0
-    const intact = intactSize(file.place, file.status.size)
+    const intact = intactSize(file.place, stored)
     if (intact < start) throw cannotContinue(intact, file.place.path)
-    if (file.status.size > start) await truncate(file, start, signal)
+    // The end of an interrupted upload stays until it is overwritten, so that the next interruption does not set the file back.
+    const overwritten = append && size !== undefined && start + size >= stored && stored - start <= WRITE_WINDOW
+    if (stored > start && !overwritten) await truncate(file, start, signal)
+    return start
+  }
+
+  /** Writes the contents and closes the file. */
+  async #fill(file: OpenFile, source: Readable, options: WriteOptions, times: Times): Promise<Omit<Details, 'reparseTag'> | undefined> {
+    const { signal, size } = options
+    const start = await this.#begin(file, file.status.size, options)
     const written = await writeContents(file, source, start, signal)
     if (size !== undefined && written !== size) throw sizeError(size, written, file.place.path)
     if (hasTimes(times)) await setTimes(file, times, signal)
@@ -361,13 +370,12 @@ export class SmbSession extends BaseSession {
   }
 
   /** Uses the file that was opened for the lock, because it keeps out every other one. */
-  async #writeLocked(file: OpenFile, source: Readable, { signal, size, append, offset = 0 }: WriteOptions, times: Times): Promise<Details> {
-    const start = append ? offset : 0
-    const intact = intactSize(file.place, (await getStatus(file.place, signal)).size)
-    if (intact < start) throw cannotContinue(intact, file.place.path)
+  async #writeLocked(file: OpenFile, source: Readable, options: WriteOptions, times: Times): Promise<Details> {
+    const { signal, size } = options
+    const stored = (await getStatus(file.place, signal)).size
     await setLock(file, false, signal)
     try {
-      await truncate(file, start, signal)
+      const start = await this.#begin(file, stored, options)
       const written = await writeContents(file, source, start, signal)
       if (size !== undefined && written !== size) throw sizeError(size, written, file.place.path)
       if (hasTimes(times)) await setTimes(file, times, signal)
@@ -515,6 +523,7 @@ export class SmbSession extends BaseSession {
       stat: (p, o) => self.#stat(p, o?.signal),
       read: (f, o) => self.#read(f, o),
       write: (f, source, o) => self.#write(f, source, o),
+      writeWindow: WRITE_WINDOW,
       mkdir: (d, o) => self.#create(d, 'directory', o?.signal),
       touch: async (f, o) => {
         const item = await self.#create(f, 'file', o?.signal)

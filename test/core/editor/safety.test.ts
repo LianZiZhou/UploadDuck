@@ -175,7 +175,9 @@ describe('uploading', () => {
     adapt = f => ({ ...f, write: async (r, s, o) => { await new Promise(x => setTimeout(x, 80)); return f.write!(r, s, o) } })
     for (let i = 0; i < 12; i++) {
       const next = join(dirname(e.localPath), '.tmp')
-      await writeFile(next, `save ${i}`); await rename(next, e.localPath)
+      await writeFile(next, `save ${i}`)
+      // Reading takes about 2 ms, during which Windows does not replace the file. Editors have to expect that from virus scanners as well.
+      await vi.waitFor(() => rename(next, e.localPath), { timeout: 200, interval: 5 })
       await new Promise(r => setTimeout(r, 40 + i * 10))
     }
     await until(() => expect(server.text('/d/a.txt')).toBe('save 11'))

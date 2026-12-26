@@ -5,7 +5,7 @@ usage: smb3_server.py <json configuration>     (prints the port, then answers JS
 Messages are encoded and decoded by smbprotocol, NTLM and SPNEGO are handled by pyspnego, cryptography does the
 encryption and impacket the RPC. The server itself follows [MS-SMB2] 3.3 and notes everything that a client must not do.
 """
-import hashlib, hmac, json, os, queue, socketserver, struct, sys, tempfile, threading, time, uuid
+import hashlib, hmac, json, os, queue, random, socketserver, struct, sys, tempfile, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 
 from cryptography.hazmat.primitives import cmac, hashes
@@ -27,7 +27,7 @@ CCM = (1, 3)
 config = {'strict': True, 'dialects': [0x202, 0x210, 0x300, 0x302, 0x311], 'ciphers': [2, 1, 4, 3], 'signing': [2, 1, 0], 'require_signing': False, 'encrypt_session': False, 'user': 'tester', 'password': 'secret',
           'domain': 'WORKGROUP', 'guest': False, 'anonymous': False, 'guest_fallback': False, 'kerberos_only': False, 'credits': 512, 'max_size': 8 << 20, 'capacity': 1 << 30, 'split_replies': False,
           'list_shares': True, 'share_padding': 0, 'copy_limits': [16, 1 << 20, 16 << 20], 'copychunk': True, 'delay': 0.2, 'tamper': None, 'oplocks': False, 'stalled': False, 'namespaces': {},
-          'announced_size': None, 'strict_chains': False, 'fail_write': None, 'lose_write': None, 'reject_logins': False, 'validates': True, 'expire_after': None, 'strict_expiry': False, 'permissions': True, 'slow_write': None,
+          'announced_size': None, 'strict_chains': False, 'fail_write': None, 'lose_write': None, 'reject_logins': False, 'validates': True, 'expire_after': None, 'strict_expiry': False, 'permissions': True, 'slow_write': None, 'slow_seconds': 0.5, 'shuffle': 0,
           'shares': {'data': {'comment': 'Test files'}, 'secret': {'encrypt': True}, 'readonly': {'readonly': True}, 'denied': {'denied': True}, 'dfs': {'dfs': True}, 'C$': {'special': True}}}
 config.update(json.loads(sys.argv[1]) if len(sys.argv) > 1 else {})
 
@@ -204,14 +204,26 @@ class Connection(socketserver.BaseRequestHandler):
             name.unpack(requests[0].body)
             name = name['buffer_path'].get_value()
         if requests[0].command == 9 and struct.unpack('<Q', requests[0].body[8:16])[0] == config['slow_write']:
-            # Closing the file does not stop what the server has begun.
-            r = requests[0]
-            r.begun = self.sessions[r.sid].opens[r.body[16:32]][0]
-            threading.Timer(0.5, self.process, args=(requests,)).start()
+            self.begin(requests, config['slow_seconds'])
+        elif config['shuffle'] and requests[0].command == 9 and len(requests) == 1:
+            self.begin(requests, random.random() * config['shuffle'])
         elif any(word.encode('utf-16-le') in name for word in ('slow', 'oplock')):
             threading.Thread(target=self.process, args=(requests,), daemon=True).start()
         else:
             self.queue.put(requests)
+
+    def begin(self, requests, seconds):
+        """Carries out a WRITE beside the other requests. Closing the file does not stop it; losing the connection may."""
+        r = requests[0]
+        try:
+            r.begun = self.sessions[r.sid].opens[r.body[16:32]][0]
+        except KeyError:
+            return self.queue.put(requests)
+        def run():
+            time.sleep(seconds)
+            if self in connections or random.random() < 0.5:
+                self.process(requests)
+        threading.Thread(target=run, daemon=True).start()
 
     def consume(self, r):
         multi = self.dialect and self.dialect > 0x202 and config['max_size'] > 65536
@@ -1077,6 +1089,13 @@ def node_at(share, path, parents=True):
     return volume, node, names[-1] if names else ''
 
 
+def pattern(at, length):
+    """Blocks of 1024 bytes that begin with their number and contain no zeros."""
+    first, last = at // 1024, (at + length - 1) // 1024
+    data = b''.join((b'%010d' % i).ljust(1024, b'#') for i in range(first, last + 1))
+    return data[at - first * 1024:][:length]
+
+
 def control(command):
     kind = command['cmd']
     if kind == 'report':
@@ -1117,6 +1136,17 @@ def control(command):
     elif kind == 'resize':
         node = node_at(command['share'], command['path'])[1:]
         del node[0].children[node[1].lower()].data[command['size']:]
+    elif kind == 'compare':
+        # The first byte that differs from a pattern which has no zeros, or None.
+        node = node_at(command['share'], command['path'])[1].children.get(command['path'].split('/')[-1].lower())
+        if node is None:
+            return {'size': 0, 'gap': None}
+        block = 1 << 16
+        for at in range(0, node.size, block):
+            have, want = bytes(node.data[at:at + block]), pattern(at, min(block, node.size - at))
+            if have != want:
+                return {'size': node.size, 'gap': at + next(i for i in range(len(want)) if have[i] != want[i])}
+        return {'size': node.size, 'gap': None}
     elif kind == 'names':
         volume, parent, name = node_at(command['share'], command['path'])
         return [child.name for child in (parent.children[name.lower()] if name else parent).children.values()]

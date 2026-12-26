@@ -124,6 +124,19 @@ describe('storegate', () => {
       expect(server.find('/Home/alice/a.bin')).toBeUndefined()
     })
 
+    it('discards an upload that was opened while it was canceled', async () => {
+      for (const [i, start] of [
+        (signal: AbortSignal) => s.features.multipart!.create(file(`${ROOT}/a.bin`), { size: 5, signal }),
+        (signal: AbortSignal) => put(`${ROOT}/a.bin`, 'hello', { signal }),
+      ].entries()) {
+        const controller = new AbortController()
+        server.before = call => { if (call.method === 'POST' && call.path.endsWith('/upload/resumable')) controller.abort(); return undefined }
+        await expect(start(controller.signal)).rejects.toMatchObject({ code: 'canceled' })
+        await expect.poll(() => server.requests(/^DELETE .*upload/).length).toBe(i + 1)
+        expect(server.uploads.size).toBe(0)
+      }
+    })
+
     it('does not touch a finished upload when the answer gets lost', async () => {
       let sent = false
       server.before = call => { if (sent && call.method === 'GET') return 500; if (call.method === 'PUT') sent = true; return undefined }

@@ -34,7 +34,7 @@ export class GoogleStorageSession extends BaseSession {
   }
 
   async #login(credentials: Credentials, bucket: string | undefined, signal?: AbortSignal): Promise<void> {
-    this.#api?.close()
+    await this.#api?.close()
     this.#features = undefined
     const { host, descriptor, context } = this
     const tokens = await createTokenSource(context, host, descriptor, credentials, signal)
@@ -58,7 +58,7 @@ export class GoogleStorageSession extends BaseSession {
     }
   }
 
-  protected async shutdown(): Promise<void> { this.#api?.close() }
+  protected async shutdown(): Promise<void> { await this.#api?.close() }
 
   get features(): SessionFeatures {
     if (!this.#api) throw new BackendError('connection-lost', 'Not connected')

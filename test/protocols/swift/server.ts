@@ -55,6 +55,8 @@ export class SwiftMock {
   readonly applicationCredentials = [{ id: 'c4ed0000000000000000000000000001', name: 'ci', secret: 's3cr3t', user: 'alice', project: 'b0b00000000000000000000000000001' }]
   readonly regions = new Map<string, MockRegion>()
   readonly tokens = new Map<string, { expires: number; project?: string; user: string }>()
+  /** Runs before a storage request is carried out. */
+  before: ((r: { method: string; path: string; headers: http.IncomingHttpHeaders }) => void | Promise<void>) | undefined
   /** Methods, paths and statuses of all storage requests. */
   readonly log: { method: string; path: string; query: string; status: number; headers: http.IncomingHttpHeaders }[] = []
   readonly identityLog: { path: string; body: any }[] = []
@@ -272,6 +274,7 @@ export class SwiftMock {
   async #storage(region: MockRegion, req: IncomingMessage, res: ServerResponse): Promise<void> {
     let r: Request
     try { r = await this.#read(req) } catch { return }
+    await this.before?.(r)
     let status = 500
     const send = (code: number, headers: Record<string, string | number> = {}, body: string | Buffer = '') => {
       status = code

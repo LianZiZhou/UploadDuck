@@ -3,7 +3,7 @@ import { BackendError } from '../../core/errors.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { isDescendant, isFolder, makeItem } from '../../core/util/paths.ts'
 import { locate, notFound, versionItem } from './files.ts'
-import { finish, giveUp, partSize } from './large.ts'
+import { finish, giveUp, partSize, startLargeFile } from './large.ts'
 import { HEADERS, largeCopyInfo, metadataOf, replaceInfo } from './metadata.ts'
 import { removeCurrent } from './remove.ts'
 import { MAX_SINGLE_SIZE, PARALLEL, SLOW_TIMEOUT } from './services.ts'
@@ -26,9 +26,9 @@ async function copyVersion(b2: B2Services, file: B2File, target: PathRef, { info
       sourceFileId: file.fileId, destinationBucketId: bucketId, fileName: key, ...(info ? { metadataDirective: 'REPLACE', ...info } : { metadataDirective: 'COPY' }), ...(sse && { destinationServerSideEncryption: sse }),
     }, call)
   }
-  const { fileId } = await b2.client.call<B2File>('b2_start_large_file', {
+  const { fileId } = await startLargeFile(b2, {
     bucketId, fileName: key, contentType: info?.contentType ?? file.contentType, fileInfo: largeCopyInfo(file, info?.fileInfo ?? file.fileInfo ?? {}), ...(sse && { serverSideEncryption: sse }),
-  }, { ...(signal && { signal }) })
+  }, signal)
   try {
     const length = partSize(b2, size)
     const parts = await mapLimit(Array.from({ length: Math.ceil(size / length) }, (_, i) => i), PARALLEL, i => b2.client.call<B2Part>('b2_copy_part', {

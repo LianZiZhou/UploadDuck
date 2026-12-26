@@ -86,7 +86,8 @@ export async function resolveConflict(run: Run, unit: Unit): Promise<boolean> {
   // What an interrupted run has left is replaced, whatever was chosen for the files of others. Downloads leave nothing incomplete,
   // but renaming a file for the second time would leave two.
   if (isOwn(run, unit) && (unit.way !== 'down' || (renames(run) && existing.size === unit.source.size))) return true
-  if (unit.way !== 'down' && run.action !== 'overwrite' && run.action !== 'resume' && await isUnfinished(run, unit, originOf(run, unit))) return true
+  const undecided = run.action === 'resume' ? existing.size === unit.source.size : run.action !== 'overwrite'
+  if (unit.way !== 'down' && undecided && await isUnfinished(run, unit, originOf(run, unit))) return true
   const hash = unit.way === 'copy' ? undefined : (algorithm: ChecksumAlgorithm) => hashFile(unit.local!, algorithm, run.signal)
   const source: Side = { facts: unit.source, ...(unit.way === 'up' ? hash && { hash } : { stored: storedChecksum(run, run.source, unit.remote) }) }
   const target: Side = { facts: existing, ...(unit.way === 'down' ? hash && { hash } : { stored: storedChecksum(run, run.target, unit.target ?? unit.remote) }) }

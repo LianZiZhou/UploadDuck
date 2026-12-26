@@ -82,7 +82,7 @@ function announceNumbers(context: Context, names: string[]): void {
 const download: Run = async (context, args) => {
   const local = parseLocal(args[1] ?? '.', context.profiles)
   const { target, server } = await one(context, args)
-  const items = target.pattern ? await server.expand(target) : [await server.find(await server.path(target), { folder: target.folder, inside: true })]
+  const items = target.pattern ? await server.expand(target, { inside: true }) : [await server.find(await server.path(target), { folder: target.folder, inside: true })]
   const inside = local.folder || await isDirectory(local.path)
   if (target.pattern && !inside && items.length > 1) throw new UsageError(`${items.length} files match. The local path has to be a folder: ${args[1]}/`)
   const roots = items.map((item): TransferRoot => {

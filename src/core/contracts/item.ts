@@ -22,6 +22,11 @@ export interface PathRef {
   versionId?: string
   /** Bucket/container region when known. */
   region?: string
+  /**
+   * Vault around the item, and whether it was open when the item was listed. The same path means another file when that has
+   * changed. Set by the engine; keep it on refs that are passed on.
+   */
+  vault?: { path: string; unlocked: boolean }
 }
 
 export type ChecksumAlgorithm =

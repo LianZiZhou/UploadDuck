@@ -37,6 +37,8 @@ With `--copy` and `--move` the target includes the file name.
 
 **Vaults.** Files that leave a vault with `--copy` or `--move` are stored decrypted, and only after a person has agreed to it in a terminal. In scripts, use `--download` and `--upload` instead.
 
+**Vaults without detection.** If the preference `cryptomator.vault.autodetect` or `cryptomator.enable` is `false`, `uduck` treats a vault like any other folder and shows its encrypted files. `--delete` and `--move` then change these files directly and without a warning. Without its folder `d` (in old vaults also `m`) the contents of a vault are lost, and without `vault.cryptomator`, `masterkey.cryptomator` or `vault.uvf` it cannot be opened. Only move or delete the complete folder of the vault.
+
 ## Addresses
 
 - `sftp://user@example.net/folder/file`: protocols with a server of your own.
@@ -118,7 +120,7 @@ Without a terminal `uduck` never waits for an answer. It ends with an error that
 
 ### Interrupted transfers
 
-The same command continues an interrupted download. For an upload add `--existing resume`. [Known limits](known-limits.md#interrupted-transfers) says what an interruption leaves on the server.
+The same command continues an interrupted download. For an upload add `--existing resume`, but **not with SFTP for now**: because of a defect the file can be damaged without an error message. Use `--existing overwrite` there. [Known limits](known-limits.md#interrupted-transfers) says what an interruption leaves on the server.
 
 ### Editor
 

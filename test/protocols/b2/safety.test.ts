@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type { Host, PathRef, SessionFeatures } from '../../../src/core/contracts/index.ts'
+import type { Host, PathRef, Session, SessionFeatures } from '../../../src/core/contracts/index.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { protocol } from '../../../src/protocols/b2/index.ts'
 import { file, folder } from '../../support/conformance.ts'
@@ -16,12 +16,13 @@ let server: B2Server
 beforeAll(async () => { server = await new B2Server().start() })
 afterAll(() => server.stop())
 
-async function open(host: Partial<Host> = {}, confirm = true): Promise<SessionFeatures> {
+async function connect(host: Partial<Host> = {}, confirm = true): Promise<Session> {
   const context = createTestContext({ confirm, credentials: { username: MASTER.id, password: MASTER.key }, options: { 'connection.retry': '1' } })
   const session = protocol.createSession(testHost(descriptor!, { port: server.port, ...host }), descriptor!, context)
   await session.connect()
-  return session.features
+  return session
 }
+const open = async (host?: Partial<Host>, confirm?: boolean): Promise<SessionFeatures> => (await connect(host, confirm)).features
 
 describe('b2 safety', () => {
   let bucket: MockBucket
@@ -30,7 +31,7 @@ describe('b2 safety', () => {
   let serial = 0
   beforeEach(async () => {
     bucket = server.bucket(`safe-bucket-${++serial}`); base = '/' + bucket.name
-    server.calls.length = 0; server.faults.length = 0; server.ignoreRanges = false; server.stallDownloads = false
+    server.calls.length = 0; server.faults.length = 0; server.ignoreRanges = false; server.stallDownloads = false; server.onCall = undefined
     f = await open()
   })
   const actions = (name?: string) => server.versions(bucket, name).map(v => v.action)
@@ -56,6 +57,41 @@ describe('b2 safety', () => {
     expect(server.versions(bucket).filter(v => v.action === 'start')).toEqual([])
     for (const n of ['1', '2']) expect(server.text(bucket, `d/${n}`) ?? server.text(bucket, `e/${n}`)).toBe(n)
   })
+  it('discards an upload that was opened while it was canceled', async () => {
+    server.put(bucket, 'big', '', { size: 6_000_000_000 })
+    for (const [i, start] of [
+      (signal: AbortSignal) => f.multipart!.create(file(`${base}/x`), { signal }),
+      (signal: AbortSignal) => f.copy!.run(file(`${base}/big`), file(`${base}/x`), { signal }),
+    ].entries()) {
+      const controller = new AbortController()
+      server.onCall = operation => { if (operation === 'b2_start_large_file') controller.abort() }
+      await expect(start(controller.signal)).rejects.toMatchObject({ code: 'canceled' })
+      await expect.poll(() => server.count('b2_cancel_large_file')).toBe(i + 1)
+      expect(server.versions(bucket).filter(v => v.action === 'start')).toEqual([])
+    }
+  })
+  it('discards unfinished uploads also when the session is closed right after the cancellation', async () => {
+    // Canceled while the file is started, and in the middle of the content.
+    for (const stage of ['b2_start_large_file', 'b2_get_upload_part_url']) {
+      const session = await connect(), controller = new AbortController()
+      server.onCall = async operation => { if (operation === stage) { controller.abort(); await delay(100) } }
+      await expect(session.features.write!(file(`${base}/x`), bufferStream(randomBytes(25_000_000)), { signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+      await session.close()
+      expect([stage, actions()]).toEqual([stage, []])
+    }
+    expect(server.count('b2_cancel_large_file')).toBe(2)
+  })
+  it('closes after a few seconds when the server does not answer, and at once when there is nothing to discard', async () => {
+    for (const [wait, min, max] of [[4500, 1000, 4000], [0, 0, 500]] as const) {
+      const session = await connect(), controller = new AbortController()
+      server.onCall = async operation => { if (wait && operation === 'b2_start_large_file') { controller.abort(); await delay(wait) } }
+      await session.features.multipart!.create(file(`${base}/x`), { signal: controller.signal }).catch(() => {})
+      const started = Date.now()
+      await session.close()
+      expect(Date.now() - started).toBeGreaterThanOrEqual(min)
+      expect(Date.now() - started).toBeLessThan(max)
+    }
+  }, 15_000)
   it('does not move a folder to the place of the one that contains it', async () => {
     for (const n of ['x/y/f', 'x/y/y/zz']) server.put(bucket, n, n)
     for (const feature of [f.move!, f.copy!]) await expect(feature.run(folder(`${base}/x/y`), folder(`${base}/x`), { overwrite: true })).rejects.toMatchObject({ code: 'invalid-argument' })

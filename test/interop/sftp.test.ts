@@ -77,12 +77,15 @@ function interruptions(name: string, start: () => Promise<Target>): void {
       await finish('/broken.bin')
     }, 60_000)
     it('keeps a true beginning when the upload is cancelled', async () => {
-      const controller = new AbortController()
-      await using(target, async session => {
-        await expect(session.features.write!(file('/canceled.bin'), data.open(0, data.size, { position: mib(30), run: () => controller.abort() }), { size: data.size, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
-      })
-      await finish('/canceled.bin')
-    }, 60_000)
+      // Servers may work on several requests at once, so that one round proves nothing. Only new connections have shown the difference.
+      for (let round = 0; round < 12; round++) {
+        const path = `/canceled-${round}.bin`, controller = new AbortController()
+        await using(target, async session => {
+          await expect(session.features.write!(file(path), data.open(0, data.size, { position: mib(12), run: () => controller.abort() }), { size: data.size, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+        })
+        await finish(path)
+      }
+    }, 120_000)
   })
 }
 

@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream'
 import type { MultipartFeature, MultipartUpload, OpOptions, PartOptions, PathRef, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
+import type { HttpResponse } from '../../core/net/http.ts'
 import { buildXml, childrenOf, textOf } from '../../core/net/xml.ts'
 import { createHasher } from '../../core/util/checksum.ts'
 import { toAccessControls, xmlAcl } from './acl.ts'
@@ -53,11 +54,18 @@ async function create(api: StorageApi, file: PathRef, options: WriteOptions): Pr
   // An explicit list can only be set on the finished object, which nobody else shall read until then.
   if (acl && !acl.canned && acl.entries.length) patch.acl = toAccessControls(acl)
   const canned = acl?.canned ?? (patch.acl && 'private')
-  const start = (extra: Record<string, string>) => api.request({ method: 'POST', url: `${xmlUrl(target)}?uploads`, headers: { ...headers, ...extra }, buckets: [target.bucket], xml: true, ...withSignal(options.signal) })
+  const uploadOf = async (response: HttpResponse): Promise<MultipartUpload> => {
+    const id = textOf(await response.xml(), 'UploadId')
+    if (!id) throw new BackendError('interoperability', 'The server did not return an upload ID')
+    return { id, file: { path: file.path, type: 'file' }, createdAt: Date.now(), ...(Object.keys(patch).length && { state: { patch: JSON.stringify(patch) } }) }
+  }
+  const start = (extra: Record<string, string>) => api.repeat(() => api.request({
+    method: 'POST', url: `${xmlUrl(target)}?uploads`, headers: { ...headers, ...extra }, buckets: [target.bucket], xml: true, retries: 0, ...withSignal(options.signal),
+    // Canceled in this moment, the upload exists although its id has not arrived yet. Google keeps it until it is aborted.
+    late: async response => abort(api, await uploadOf(response)),
+  }), options.signal)
   const response = canned ? await api.withAcl(target.bucket, () => start({ 'x-goog-acl': xmlAcl(canned) }), () => start({})) : await start({})
-  const id = textOf(await response.xml(), 'UploadId')
-  if (!id) throw new BackendError('interoperability', 'The server did not return an upload ID')
-  return { id, file: { path: file.path, type: 'file' }, createdAt: Date.now(), ...(Object.keys(patch).length && { state: { patch: JSON.stringify(patch) } }) }
+  return uploadOf(response)
 }
 
 async function uploadPart(api: StorageApi, upload: MultipartUpload, number: number, source: Readable, part: PartOptions): Promise<UploadedPart> {
@@ -144,7 +152,7 @@ async function isStored(api: StorageApi, { bucket, key }: Location, checksum: st
 
 async function abort(api: StorageApi, upload: MultipartUpload, { signal }: OpOptions = {}): Promise<void> {
   const target = locateObject(upload.file)
-  await api.send({ method: 'DELETE', url: xmlUrl(target), query: { uploadId: upload.id }, buckets: [target.bucket], xml: true, allow: [404], ...withSignal(signal) })
+  await api.cleanUp(api.send({ method: 'DELETE', url: xmlUrl(target), query: { uploadId: upload.id }, buckets: [target.bucket], xml: true, allow: [404], ...withSignal(signal) }))
 }
 
 export function multipartFeature(api: StorageApi): MultipartFeature {

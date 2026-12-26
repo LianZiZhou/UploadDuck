@@ -6,6 +6,8 @@ A file transfer client for Windows, macOS and Linux that looks like a program fr
 
 > **Early version.** There is no published release yet. The cloud services were tested with stand-ins and not with real accounts; [Protocols](docs/protocols.md) says for each protocol what was tested and how. Keep copies of important files. **[Known limits](docs/known-limits.md) lists what can cost data, what is missing, and what was never tried. Read it first.**
 
+![The browser window: a toolbar with large buttons above the files of a server, with folders opened as a tree, sizes, dates and permissions](docs/images/browser.png)
+
 ## Features
 
 - **Browser** with outline and list view, bookmarks, history, quick connect, and search
@@ -16,6 +18,8 @@ A file transfer client for Windows, macOS and Linux that looks like a program fr
 - **Encrypted vaults** in the format of Cryptomator
 - **Command line client** `uduck` with the same protocols, bookmarks and settings
 - **Bookmarks and connection profiles** in the file formats of Cyberduck; import from FileZilla, WinSCP, PuTTY and others
+
+![The window Transfers: a finished upload of three files, with buttons to resume, reload, stop and remove transfers](docs/images/transfers.png)
 
 ## Documentation
 

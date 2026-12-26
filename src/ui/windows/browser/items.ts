@@ -14,11 +14,12 @@ export function directoryRef(item: PathRef): PathRef {
   return {
     path: item.path, type: item.type === 'volume' ? 'volume' : 'directory',
     ...(item.fileId !== undefined && { fileId: item.fileId }), ...(item.parentId !== undefined && { parentId: item.parentId }), ...(item.region !== undefined && { region: item.region }),
+    ...(item.vault !== undefined && { vault: item.vault }),
   }
 }
-/** Reference to a file that is going to be in `directory`. */
+/** Reference to a file that is going to be in `directory`. With the mark of its folder the engine refuses it when their vault was locked meanwhile. */
 export function childRef(directory: PathRef, name: string, type: PathRef['type']): PathRef {
-  return { path: joinPath(directory.path, name), type, ...(directory.fileId !== undefined && { parentId: directory.fileId }) }
+  return { path: joinPath(directory.path, name), type, ...(directory.fileId !== undefined && { parentId: directory.fileId }), ...(directory.vault !== undefined && { vault: directory.vault }) }
 }
 /** Folder known by its path only. */
 export function folderAt(path: string, descriptor: Pick<ProtocolDescriptor, 'volumesAtRoot'> | undefined): PathRef {

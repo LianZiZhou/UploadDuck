@@ -138,13 +138,14 @@ export function write(vault: Vault, io: Io, ref: PathRef, source: Readable, opti
 
   /**
    * Only complete chunks of an interrupted upload can be kept: the authentication of the last one is missing, and
-   * completing it would vouch for data that nobody has checked. The caller learns where it can go on.
+   * completing it would vouch for data that nobody has checked. The caller learns where it can go on, which is never behind the
+   * position it has asked for: it may know that the data is not reliable from there on.
    */
   async function resume(content: PathRef, offset: number): Promise<FileKey> {
     const { size = 0 } = (await io.features.stat(content, signalOf(options))).attributes
     const complete = Math.max(0, Math.floor((size - cipher.headerSize) / (cipher.chunkSize + cipher.overhead))) * cipher.chunkSize
     if (offset % cipher.chunkSize !== 0 || offset > complete) {
-      throw new BackendError('conflict', 'The upload cannot be continued at this position of the encrypted file.', { path: ref.path, status: `resume:${complete}` })
+      throw new BackendError('conflict', 'The upload cannot be continued at this position of the encrypted file.', { path: ref.path, status: `resume:${Math.min(complete, offset - offset % cipher.chunkSize)}` })
     }
     return openHeader(vault, io, content, options)
   }
@@ -212,7 +213,7 @@ async function removeAll(vault: Vault, io: Io, items: PathRef[], run: DeleteFeat
   const flush = async () => {
     if (!batch.length) return
     const refs = batch.splice(0)
-    try { await run(refs, { ...signalOf(options), onDeleted: raw => report(raw.path) }) } catch (e) { await vault.tidyNames(io, refs); throw e } finally { vault.forgetFolders() }
+    try { await run(refs, { ...signalOf(options), onDeleted: raw => report(raw.path) }) } catch (e) { await vault.tidyAll(io, refs); throw e } finally { vault.forgetFolders() }
     for (const path of [...finished.keys()]) report(path)
   }
   for (const item of items) {
@@ -291,7 +292,9 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
   if (!namedInside(from) && !namedInside(slot) && move?.supported(place(from), place(slot)) && (from.container === undefined || move.recursive)) {
     // One step on the server: there is no moment with two names or none.
     if (slot.long) await vault.prepare(io, { path: slot.path, long: slot.long }, options)
-    await move.run(from.container === undefined && type === 'file' ? await vault.content(io, { ...source, type }, options) : place(from), place(slot), { ...signalOf(options), ...(type === 'file' && overwrite) })
+    try {
+      await move.run(from.container === undefined && type === 'file' ? await vault.content(io, { ...source, type }, options) : place(from), place(slot), { ...signalOf(options), ...(type === 'file' && overwrite) })
+    } catch (e) { await vault.tidy(io, from); throw e }
     if (from.long?.beside) await io.features.delete!.run([vault.ref(from.long.path)], signalOf(options))
     return
   }
@@ -310,6 +313,7 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
   try { await vault.discardEntry(io, from, options) } catch (e) {
     // Whoever deletes one of two names of a folder deletes the contents of both.
     if (await vault.isComplete(io, from)) await vault.discardEntry(io, slot)
+    else await vault.tidy(io, from)
     throw e
   }
 }

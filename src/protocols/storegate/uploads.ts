@@ -6,6 +6,8 @@ import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { MultipartFeature, PathRef, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { throwIfAborted } from '../../core/util/async.ts'
 import { basename, refOf } from '../../core/util/paths.ts'
 import { abortable, chunked, readAll } from '../../core/util/streams.ts'
 import type { StoregateApi } from './api.ts'
@@ -32,13 +34,17 @@ export interface UploadTarget {
 /** Announces a file. The answer is the URL that takes its content. Existing files get a new version. */
 async function createSession({ api, parentId, lockId }: UploadTarget, file: PathRef, size: number, options: WriteOptions): Promise<string> {
   const { signal, modified, created, lockToken } = options
-  const url = await api.json<unknown>({
-    method: 'POST', resource: 'upload/resumable', ...(signal && { signal }),
-    json: {
-      id: '', fileName: encodeURIComponent(basename(file.path)), parentId: await parentId(file, signal), fileSize: size,
-      modified: new Date(modified ?? Date.now()).toISOString(), created: created === undefined ? null : new Date(created).toISOString(), accessed: null,
-      attributes: 0, flags: 0, lockID: lockToken === LOCKED ? await lockId(file, signal) : lockToken ?? '', conflictHandling: CONFLICT.overwrite,
-    },
+  const json = {
+    id: '', fileName: encodeURIComponent(basename(file.path)), parentId: await parentId(file, signal), fileSize: size,
+    modified: new Date(modified ?? Date.now()).toISOString(), created: created === undefined ? null : new Date(created).toISOString(), accessed: null,
+    attributes: 0, flags: 0, lockID: lockToken === LOCKED ? await lockId(file, signal) : lockToken ?? '', conflictHandling: CONFLICT.overwrite,
+  }
+  throwIfAborted(signal)
+  const opening = api.json<unknown>({ method: 'POST', resource: 'upload/resumable', json })
+  const url = await untilAborted(opening, signal).catch(e => {
+    // Canceled in this moment, the session exists although its address has not arrived yet.
+    if (signal?.aborted) opening.then(late => cancelSession(api, String(late), AbortSignal.timeout(10_000))).catch(() => undefined)
+    throw e
   })
   if (typeof url !== 'string' || !URL.canParse(url)) throw new BackendError('interoperability', 'Storegate did not return an upload address', { path: file.path })
   return url

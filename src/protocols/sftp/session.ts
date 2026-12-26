@@ -3,6 +3,7 @@ import type { Readable } from 'node:stream'
 import type { Host, ItemAttributes, ListOptions, OpOptions, PathRef, ProtocolDescriptor, ReadOptions, RemoteItem, SessionContext, SessionFeatures, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
+import { untilAborted } from '../../core/session/gate.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, isDescendant, isFolder, joinPath, makeItem, normalizePath } from '../../core/util/paths.ts'
 import { connectSsh } from './connect.ts'
@@ -11,7 +12,7 @@ import type { NameCodec } from './names.ts'
 import { OPEN, SftpClient, STATUS, TYPE_DIRECTORY, TYPE_LINK, TYPE_MASK } from './sftp.ts'
 import type { Attributes, DirectoryEntry, RequestOptions } from './sftp.ts'
 import { probeShell, Shell } from './shell.ts'
-import { SftpReadStream, writeAll } from './transfer.ts'
+import { SftpReadStream, Upload, WRITE_WINDOW } from './transfer.ts'
 import { openChannel } from './transport.ts'
 import type { Transport } from './transport.ts'
 import { printable, string, uint32, uint64, uint8, WireReader } from './wire.ts'
@@ -21,6 +22,10 @@ const PARALLEL = 32
 const MAX_READDIR = 8
 /** Time without any answer after which the connection counts as lost. Waking a disk may take a while. */
 const REQUEST_TIMEOUT = 60_000
+/** A cancelled upload waits this long for the server to answer what was sent. On slow lines that can take minutes. */
+const SETTLE_LIMIT = 5000
+/** Files with writes of a cancelled upload that are not answered yet. */
+const unsettled = new Map<string, Promise<void>>()
 
 export class SftpSession extends BaseSession {
   #names: NameCodec | undefined
@@ -167,6 +172,7 @@ export class SftpSession extends BaseSession {
       stat: (item, options) => this.#stat(sftp, item.path, options),
       read: (file, options) => this.#read(sftp, file, options),
       write: (file, source, options) => this.#write(sftp, file, source, options),
+      writeWindow: WRITE_WINDOW,
       mkdir: async (directory, options) => {
         const { path } = directory
         const o = { ...signalOf(options), path }
@@ -252,24 +258,37 @@ export class SftpSession extends BaseSession {
     const encoded = this.#path(append ? 'APPEND' : 'WRITE', path)
     const o = { ...signalOf(options), path }
     const changes: Attributes = { ...(mode !== undefined && { mode: mode & 0o7777 }), ...(modified !== undefined && timesOf(modified)) }
+    const place = JSON.stringify([this.host.hostname, this.host.port, path])
     try {
+      // Late writes of an upload that was cancelled would end up in the new file.
+      await untilAborted(unsettled.get(place) ?? Promise.resolve(), signal)
       const offset = append ? options.offset ?? (await this.#exists(sftp, path, o))?.size ?? 0 : 0
       // Appending uses explicit offsets, as some servers do not implement the flag.
       const handle = await sftp.open(encoded, OPEN.write | OPEN.create | (append ? 0 : OPEN.truncate), mode === undefined ? {} : { mode: mode & 0o7777 }, o)
+      const upload = new Upload(sftp, handle, { path, offset, pending: this.context.options.getNumber('sftp.write.maxunconfirmed', 64), ...(signal && { signal }) })
       try {
         if (append) {
-          const { size: stored = 0 } = await sftp.fstat(handle, o)
+          const { size: present = 0 } = await sftp.fstat(handle, o)
           // Would leave a gap. The status tells the caller where it can go on.
-          if (stored < offset) throw new BackendError('conflict', 'The file on the server is shorter than expected, so that the upload cannot be continued there', { path, status: `resume:${stored}` })
-          if (stored > offset) await sftp.fsetstat(handle, { size: offset }, o)
+          if (present < offset) throw new BackendError('conflict', 'The file on the server is shorter than expected, so that the upload cannot be continued there', { path, status: `resume:${present}` })
+          // First, because after an interruption the rest of the old file would pass for uploaded data.
+          if (present > offset) {
+            await sftp.fsetstat(handle, { size: offset }, o).catch((e: BackendError) => {
+              if (signal?.aborted || e.retriable) throw e
+              throw new BackendError('conflict', 'The server cannot shorten files, so that the upload has to start again', { path, status: 'resume:0', cause: e })
+            })
+          }
         }
-        const written = await writeAll(sftp, handle, source, { path, offset, pending: this.context.options.getNumber('sftp.write.maxunconfirmed', 64), ...(signal && { signal }) })
+        const written = await upload.send(source)
         if (size !== undefined && written !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${written}`, { path })
       } catch (e) {
-        sftp.close(handle).catch(() => {})
+        const late = AbortSignal.timeout(SETTLE_LIMIT)
+        const settled = upload.settle(late).then(() => sftp.close(handle)).catch(() => {}).finally(() => { if (unsettled.get(place) === settled) unsettled.delete(place) })
+        unsettled.set(place, settled)
+        await untilAborted(settled, late).catch(() => {})
         throw e
       }
-      // One round trip for everything that is left; requests for the same handle are processed in order.
+      // One round trip for everything that is left. Where the order is not kept, the date is set once more below.
       const changed = Object.keys(changes).length ? sftp.fsetstat(handle, changes, { path }).then(() => true, () => false) : true
       const attributes = sftp.fstat(handle, { path }).catch(() => undefined)
       // Some servers report a full disk only now.
@@ -385,11 +404,12 @@ export class SftpSession extends BaseSession {
     try {
       const output = await sftp.open(to, OPEN.write | OPEN.create | OPEN.truncate, wanted === undefined ? {} : { mode: wanted & 0o7777 }, options)
       // A length of 0 stands for the rest of the file.
-      const copied = sftp.extendedStatus('copy-data', [string(input), uint64(0), uint64(0), string(output), uint64(0)], { ...options, slow: true })
-      const closed = sftp.close(output, options.path)
-      closed.catch(() => {})
-      await copied
-      await closed
+      try { await sftp.extendedStatus('copy-data', [string(input), uint64(0), uint64(0), string(output), uint64(0)], { ...options, slow: true }) } catch (e) {
+        sftp.close(output).catch(() => {})
+        throw e
+      }
+      // Not together with the request above, which a server could overtake.
+      await sftp.close(output, options.path)
     } finally { sftp.close(input).catch(() => {}) }
   }
 

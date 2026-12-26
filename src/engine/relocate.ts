@@ -65,6 +65,7 @@ async function findExisting({ remote, prompts, caseSensitive, replace }: Place, 
 export async function relocate(place: Place, how: 'move' | 'copy', items: Crossing[], onDone?: (source: RemoteItem, target: RemoteItem, asStored: boolean) => void): Promise<RemoteItem[]> {
   checkCrossings(items, place.caseSensitive)
   const { remote, vaults, prompts } = place
+  if (how === 'move') await vaults.protect(remote, items.map(i => i.source.path))
   const stored = await crossVaults(items, vaults, vaults, {
     prompts, signal: remote.signal,
     // Nobody who renames a vault expects to lose the encryption.

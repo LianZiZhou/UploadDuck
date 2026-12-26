@@ -27,8 +27,14 @@ export const hasTimes = (t: Times): boolean => t.created !== undefined || t.modi
 
 /** A copy request may name this many chunks of this size, unless the server reports lower limits. */
 const COPY_LIMITS = { chunks: 16, chunkSize: 1024 * 1024, total: 16 * 1024 * 1024 }
-/** Bytes of one transfer that may be in flight. */
-const WINDOW = 16 * 1024 * 1024
+/** Bytes of one download that may be in flight. */
+const READ_WINDOW = 16 * 1024 * 1024
+/**
+ * Distance from the first byte of an upload that the server has not confirmed to the last one that was sent. Servers carry
+ * out requests in any order and drop some when the connection breaks ([MS-SMB2] 3.3.7.1), so that gaps can be this far
+ * before the end of the file. Every interruption costs as much, which speaks against a larger one.
+ */
+export const WRITE_WINDOW = 8 * 1024 * 1024
 const REPARSE_BUFFER = 16384
 
 /** Addresses an operation to the share. */
@@ -165,7 +171,7 @@ export async function* readDirectory({ file, first, more }: Directory, signal?: 
 class Pace {
   requests = 2
   readonly #limit: number
-  constructor(size: number) { this.#limit = Math.max(2, Math.min(64, Math.floor(WINDOW / size))) }
+  constructor(size: number, window: number) { this.#limit = Math.max(2, Math.min(64, Math.floor(window / size))) }
   async measure<T>(request: Promise<T>): Promise<T> {
     const start = performance.now()
     const result = await request
@@ -227,7 +233,7 @@ async function* contents(file: OpenFile, first: Buffer, offset: number, end: num
 async function* ranges(file: OpenFile, offset: number, end: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
   const { server } = file.place
   const size = server.readSize
-  const pace = new Pace(size)
+  const pace = new Pace(size, READ_WINDOW)
   const queue: Promise<Buffer>[] = []
   const fill = () => {
     for (; offset < end && queue.length < pace.requests; offset += size) {
@@ -291,10 +297,12 @@ export const intactSize = (place: Place, size: number): number => Math.min(size,
 export async function writeContents(file: OpenFile, source: Readable, offset: number, signal?: AbortSignal): Promise<number> {
   const { server } = file.place
   const size = server.writeSize
-  const pace = new Pace(size)
+  const pace = new Pace(size, WRITE_WINDOW)
   const inFlight = new Set<Promise<void>>()
   /** Offsets in file order; those that failed stay. */
   const unconfirmed = new Set<number>()
+  /** The number of requests is not enough: while one is stuck, any number of later ones could be confirmed. */
+  const exceeds = (end: number): boolean => { const [first = end] = unconfirmed; return end - first > WRITE_WINDOW }
   /** Requests that the server may still execute, even after an abort. */
   const arriving = new Set<Promise<unknown>>()
   const onSent = (replies: Promise<unknown>) => {
@@ -314,13 +322,13 @@ export async function writeContents(file: OpenFile, source: Readable, offset: nu
       // A source that delivers nothing may not even notice that it was destroyed.
       const { done, value: data } = await interruptible(chunks.next(), stop.signal)
       if (done) break
+      while ((inFlight.size >= pace.requests || exceeds(offset + data.length)) && !failure) await Promise.race(inFlight)
+      if (failure) throw failure
       const at = offset
       unconfirmed.add(at)
       const request = pace.measure(writeRange(file, at, data, onSent, signal)).then(() => { unconfirmed.delete(at) }).catch(fail).finally(() => inFlight.delete(request))
       inFlight.add(request)
       offset += data.length
-      while (inFlight.size >= pace.requests && !failure) await Promise.race(inFlight)
-      if (failure) throw failure
     }
     await Promise.all(inFlight)
     if (failure) throw failure
@@ -334,6 +342,7 @@ export async function writeContents(file: OpenFile, source: Readable, offset: nu
       await truncate(file, end).then(() => { gaps.delete(keyOf(file.place)) }, () => { gaps.set(keyOf(file.place), end) })
     }
     file.ending = cut()
+    server.finish(file.ending)
     await settle(file.ending, signal)
     throw failure ?? toBackendError(e)
   } finally {

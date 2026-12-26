@@ -130,6 +130,8 @@ const rest = async (path: string) => (await read(path, await plainSession())).fi
 interface Scenario {
   before: () => Objects
   vault: string | undefined
+  /** Folders that the window lists again when it learns about the change. */
+  reload?: string[]
   run(w: Window): Promise<unknown>
   /** Throws unless everything is as it has to be after a success. `result` is what `run` has returned. */
   complete(result: unknown, w: Window): Promise<void>
@@ -143,7 +145,7 @@ const nothingLost = (wanted: Record<string, string>, ...places: Record<string, s
 
 const SCENARIOS: Record<string, Scenario> = {
   'moves a folder into the vault': {
-    before: () => empty, vault: V,
+    before: () => empty, vault: V, reload: [V, `${V}/d`],
     run: w => w.call('files.move', [folder(`${B}/src/d`)], folder(V)),
     async complete() { expect(await readVault(V)).toEqual({ files: Object.fromEntries(Object.entries(SOURCE).filter(([p]) => p.startsWith('d/'))), problems: [] }); expect(await rest(`${B}/src/d`)).toEqual({}) },
     async safe() { nothingLost(D, await rest(`${B}/src/d`), inFolder((await readVault(V)).files)) },
@@ -164,19 +166,19 @@ const SCENARIOS: Record<string, Scenario> = {
     async safe() { expect(await readVault(V)).toEqual({ files: SOURCE, problems: [] }) },
   },
   'renames a folder and a long name in the vault': {
-    before: () => full, vault: V,
+    before: () => full, vault: V, reload: [V, `${V}/e`],
     async run(w) { await w.call('files.rename', folder(`${V}/d`), 'e'); await w.call('files.rename', file(`${V}/e/${LONG}`), 'other ' + LONG) },
     async complete() { expect(await readVault(V)).toEqual({ files: { 'a.txt': SOURCE['a.txt'], empty: '', 'e/b.txt': D['b.txt'], [`e/other ${LONG}`]: D[LONG] }, problems: [] }) },
     async safe() { const { files } = await readVault(V); for (const [name, text] of Object.entries(SOURCE)) expect(Object.values(files), `lost: ${name.slice(0, 20)}`).toContain(text) },
   },
   'moves a folder out of the vault': {
-    before: () => full, vault: V,
+    before: () => full, vault: V, reload: [V],
     run: w => w.call('files.move', [folder(`${V}/d`)], { path: B, type: 'volume' }),
     async complete() { expect(await rest(`${B}/d`)).toEqual(D); expect(await readVault(V)).toEqual({ files: { 'a.txt': SOURCE['a.txt'], empty: '' }, problems: [] }) },
     async safe() { nothingLost(D, await rest(`${B}/d`), inFolder((await readVault(V)).files)) },
   },
   'deletes a folder in the vault': {
-    before: () => full, vault: V,
+    before: () => full, vault: V, reload: [V],
     run: w => w.call('files.delete', [folder(`${V}/d`)]),
     async complete() { expect(await readVault(V)).toEqual({ files: { 'a.txt': SOURCE['a.txt'], empty: '' }, problems: [] }) },
     async safe() { const { files } = await readVault(V); expect([files['a.txt'], files.empty]).toEqual([SOURCE['a.txt'], '']) },
@@ -205,6 +207,7 @@ async function attempt(s: Scenario, plan?: Plan): Promise<{ failed: boolean; req
   try { result = await s.run(w) } catch { failed = true }
   const { requests, log } = store
   store.arm()
+  if (!failed) for (const path of s.reload ?? []) await w.call('browser.list', folder(path), { refresh: true })
   try { await (failed ? s.safe() : s.complete(result, w)) } catch (e) {
     const shown = log.slice(plan ? Math.max(0, plan.at - 4) : 0).slice(0, 14).map(l => '  ' + l.slice(0, 240)).join('\n')
     throw new Error(`${plan ? `${plan.fault} at request ${plan.at}, ${plan.count} in a row` : 'without a fault'}, ${failed ? 'failure reported' : 'success reported'}: ${(e as Error).message.slice(0, 700)}\n${shown}`)

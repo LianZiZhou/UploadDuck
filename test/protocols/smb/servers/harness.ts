@@ -11,8 +11,10 @@ export const MiB = 1024 * 1024
 export const DEFAULTS: Smb3Config = {
   dialects: [0x202, 0x210, 0x300, 0x302, 0x311], ciphers: [2, 1, 4, 3], signing: [2, 1, 0], require_signing: false, encrypt_session: false, guest: false, anonymous: false, guest_fallback: false,
   kerberos_only: false, credits: 512, max_size: 8 * MiB, announced_size: null, split_replies: false, strict_chains: false, list_shares: true, share_padding: 0, copy_limits: [16, MiB, 16 * MiB], copychunk: true, delay: 0.2,
-  tamper: null, oplocks: false, stalled: false, fail_write: null, lose_write: null, reject_logins: false, validates: true, expire_after: null, strict_expiry: false, slow_write: null, permissions: true, namespaces: {},
+  tamper: null, oplocks: false, stalled: false, fail_write: null, lose_write: null, reject_logins: false, validates: true, expire_after: null, strict_expiry: false, slow_write: null, slow_seconds: 0.5, shuffle: 0, permissions: true, namespaces: {},
 }
+/** Contents without zeros of which every kilobyte is different; the server can check them. */
+export const pattern = (length: number): Buffer => Buffer.concat(Array.from({ length: Math.ceil(length / 1024) }, (_, i) => Buffer.from(String(i).padStart(10, '0').padEnd(1024, '#'))), length)
 export const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex')
 export const credentials: Credentials = { username: 'tester', password: 'secret' }
 export const [descriptor] = protocol.descriptors

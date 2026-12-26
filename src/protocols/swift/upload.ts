@@ -3,7 +3,8 @@ import type { Readable } from 'node:stream'
 import type { ItemAttributes, MultipartFeature, MultipartUpload, PathRef, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HeaderMap, HttpResponse } from '../../core/net/http.ts'
-import { mapLimit } from '../../core/util/async.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { metadataHeaders, parseDefaults, unquote } from './headers.ts'
 import { createSegmentsContainer, discardSegments, existingRows, inspectObject, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, staleSegments, uncertain } from './segments.ts'
 import type { ObjectPlace, SwiftStore } from './store.ts'
@@ -144,7 +145,13 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
       const createdAt = Date.now()
       const id = segmentPrefix(place.key, options.size, createdAt)
       const state = { container, headers: JSON.stringify(uploadHeaders(store, options)) }
-      await mark(place.region, { id, state }, options.signal)
+      throwIfAborted(options.signal)
+      const marking = mark(place.region, { id, state })
+      await untilAborted(marking, options.signal).catch(e => {
+        // Canceled in this moment, the marker may be stored all the same and would stay for ever.
+        if (options.signal?.aborted) marking.then(() => removeObjects(store, [{ region: place.region, container, key: id + MARKER }])).catch(() => undefined)
+        throw e
+      })
       return { id, file: result(place, file, {}).ref, createdAt, state }
     },
     async pending(file, { signal } = {}) {

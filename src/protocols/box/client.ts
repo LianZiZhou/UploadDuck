@@ -5,7 +5,7 @@ import type { BackendErrorCode } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
 import { untilAborted } from '../../core/session/gate.ts'
-import { runOnce } from '../../core/util/async.ts'
+import { retry, runOnce, throwIfAborted } from '../../core/util/async.ts'
 import { ITEM_FIELDS } from './types.ts'
 import type { BoxErrorBody, BoxItem, BoxPage } from './types.ts'
 
@@ -80,6 +80,18 @@ export class BoxClient {
   /** For requests that must not be executed twice: when the answer gets lost, `check` finds out what `run` has done. */
   once<T>(run: () => Promise<T>, check: () => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
     return runOnce(run, check, { retries: this.#context.options.getNumber('connection.retry', 1), ...(signal && { signal }) })
+  }
+
+  /** For requests that leave something behind on the server. The signal does not cut them off, and `discard` gets the answer nobody waits for. */
+  create<T>({ signal, ...request }: HttpRequest, discard: (created: T) => Promise<unknown>): Promise<T> {
+    return retry(async () => {
+      throwIfAborted(signal)
+      const sending = this.#http.json<T>({ ...request, retries: 0 })
+      try { return await untilAborted(sending, signal) } catch (e) {
+        if (signal?.aborted) sending.then(discard).catch(() => {})
+        throw e
+      }
+    }, { retries: this.#context.options.getNumber('connection.retry', 2), ...(signal && { signal }) })
   }
 
   /** One page of a folder, or of the trash with the id `trash`. */

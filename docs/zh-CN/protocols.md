@@ -17,7 +17,7 @@
 
 每个协议还要通过一组公共的基础测试：列出、读取、写入、重命名和删除文件与文件夹，其中包括特殊名称、空文件、不存在的文件和取消操作。
 
-所用服务器及其版本列在[本页末尾](#测试中使用的程序)。大多数测试在同一台电脑上进行，没有经过真实的网络。如果服务器允许，公共测试还包括在传输过程中重新启动服务器。
+所用服务器及其版本列在[本页末尾](#测试中使用的程序)。它们都与 UploadDuck 在同一台电脑上运行，没有经过真实的网络。其中许多还通过了更长的测试：错误的密码、未知的证书、特殊名称、大量文件、并行会话、中断并续传 96 MiB 的文件，以及在传输过程中重新启动服务器。
 
 ## 总览
 
@@ -77,11 +77,13 @@ MIT Kerberos for Windows 把票据保存在内存中。如果已安装它，SFTP
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 连接 | 主动和被动模式、IPv6、代理；使用 `AUTH TLS` 或从一开始就启用的 TLS（选项 `ftp.tls.implicit`）、在数据通道上恢复 TLS 会话、客户端证书 | 服务器：pyftpdlib 与 pyOpenSSL、SFTPGo、Apache FtpServer；不使用 TLS 时还有 rclone |
+| 连接 | 主动和被动模式、IPv6、代理；使用 `AUTH TLS` 或从一开始就启用的 TLS（选项 `ftp.tls.implicit`）、在数据通道上恢复 TLS 会话、客户端证书 | 服务器：pyftpdlib 与 pyOpenSSL；SFTPGo（主动模式、`AUTH TLS`）；Apache FtpServer（被动模式、两种 TLS）；rclone（主动模式、不使用 TLS） |
 | 列表 | MLSD、STAT、LIST；UNIX、IIS、OS/2、NetWare、VMS、z/OS、AS/400 和 EPLF 格式 | 列表样本；z/OS 和 VMS 使用替代服务器 |
 | 传输 | 续传下载和上传、大文件 | 服务器：pyftpdlib、SFTPGo、Apache FtpServer、rclone |
 | 属性 | 权限、所有者、组、日期和校验和（服务器有相应命令时） | 替代服务器；校验和还用 SFTPGo 测试过 |
 | 其他 | 任意 FTP 命令、字符集、时区 | 服务器：pyftpdlib |
+
+续传时，rclone 的 FTP 服务器会损坏文件。UploadDuck 会发现这一点，并重新上传文件。使用 TLS 时，该服务器不加密数据连接，因此 UploadDuck 拒绝使用它。
 
 未测试：vsftpd、ProFTPD、Pure-FTPd、IIS 等常见服务器。
 
@@ -89,12 +91,14 @@ MIT Kerberos for Windows 把票据保存在内存中。如果已安装它，SFTP
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh、SFTPGo（密码、加密的密钥、同时使用密钥和密码）；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
+| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
 | 连接 | `~/.ssh/config` 中的别名、跳板主机和 `ProxyCommand`；`known_hosts` | 服务器：asyncssh |
-| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh、SFTPGo、rclone |
+| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh。**继续已停止的上传可能损坏文件**，见下文 |
 | 服务器提供 shell 时 | 命令、校验和、创建和解开归档（tar、zip） | Git for Windows 的 shell；`zip` 由测试程序代替 |
 
-未测试：带有自身登录功能的完整 OpenSSH 服务器。不支持脱离代理程序使用 FIDO2 密钥。
+用其他服务器进行的更长测试发现了一个[缺陷](known-limits.md#中断的传输)：停止后再继续的上传，中间可能有一段缺失的数据。在缺陷修正并重新测试之前，这里不列出其结果。
+
+OpenSSH 的 SFTP 服务器在 asyncssh 之后运行，登录由 asyncssh 完成。未测试：带有自身登录功能的完整 OpenSSH 服务器。不支持脱离代理程序使用 FIDO2 密钥。
 
 ## WebDAV
 
@@ -169,7 +173,7 @@ nginx 的 DAV 模块不能列出文件夹，因此 nginx 只能作为代理使�
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
 | 登录 | 浏览器、服务帐号 | 替代服务器 |
-| 文件 | 可续传的上传和并行上传、校验和、在服务器上复制、搜索 | 替代服务器，API 描述；服务器：fake-gcs-server；并行上传另用 moto 测试 |
+| 文件 | 可续传的上传和并行上传、校验和、在服务器上复制、搜索 | 替代服务器，API 描述；服务器：fake-gcs-server，不包括分段上传；并行上传另用 moto 测试 |
 | 属性 | ACL、元数据、存储类别、版本控制、生命周期、日志记录、日期、网站 | 替代服务器，API 描述 |
 | 链接 | 公开链接和签名链接 | Google 的签名链接向量 |
 
@@ -336,27 +340,34 @@ Storegate 没有发布可供替代服务器对照的 API 描述。未测试：�
 
 ## 测试中使用的程序
 
-它们都在 Windows 上运行。OpenSSH 的 SFTP 服务器来自 Git for Windows。
+最后一列是 2026 年 12 月 26 日的结果，包括更长的测试和针对各服务器特性的测试：586 项测试通过，最终没有失败。由于一个[缺陷](known-limits.md#中断的传输)，SFTP 的结果暂不公布。其中 25 项是本地磁盘的测试，没有列在表中。如果服务器或协议没有某项功能，相应的测试会跳过。
 
-| 程序 | 版本 | 协议 |
-| --- | --- | --- |
-| Apache httpd | 2.4.72 | WebDAV |
-| nginx | 1.30.9 | WebDAV 的代理 |
-| Apache Tomcat | 11.0.30 | WebDAV |
-| Apache Jackrabbit | 2.22.5 | WebDAV |
-| wsgidav | 4.4.1 | WebDAV |
-| SFTPGo | 2.8.0 | FTP、SFTP、WebDAV |
-| rclone | 1.76.1 | FTP、SFTP、WebDAV、S3 |
-| Apache FtpServer | 1.2.1 | FTP |
-| pyftpdlib | 2.2.0 | FTP |
-| asyncssh | 2.25.0 | SFTP |
-| SMBLibrary | 1.5.8 | SMB |
-| impacket | 0.13.1 | SMB |
-| moto | 5.2.7 | S3、STS、CloudFront、Google Cloud Storage |
-| RustFS | 1.1.0 | S3 |
-| SeaweedFS | 4.59 | S3 |
-| VersityGW | 1.12.0 | S3 |
-| Azurite | 3.38.0 | Azure Blob Storage |
-| fake-gcs-server | 1.56.1 | Google Cloud Storage |
-| OpenStack Swift | 2.38.3 | Swift |
-| OpenStack Keystone | 30.0.0 | Swift 的登录 |
+- 在完整运行中，有两项测试失败，还有一组无法启动，因为另一个程序占用了同一网络端口。重新运行后都已通过。
+- 此后源代码又有更改，包括传输，以及上传到 Amazon S3 和 Google Cloud Storage 的部分。并非所有测试都重新运行过。
+- 测试在 Windows 11 上用 Node.js 运行。用 Electron 自带的 Node.js 只运行过 SMB 和 WebDAV 的测试，而且是在较早的代码上。
+
+表格下半部分的程序用于各个协议自己的测试。
+
+| 程序 | 版本 | 协议 | 更长的测试 |
+| --- | --- | --- | --- |
+| Apache httpd | 2.4.72 | WebDAV | 64 项通过，11 项跳过 |
+| nginx | 1.30.9 | WebDAV 的代理 | 24 项通过，3 项跳过 |
+| Apache Tomcat | 11.0.30 | WebDAV | 20 项通过，4 项跳过 |
+| Apache Jackrabbit | 2.22.5 | WebDAV | 20 项通过，4 项跳过 |
+| SFTPGo | 2.8.0 | FTP、WebDAV | 83 项通过，16 项跳过 |
+| rclone | 1.76.1 | FTP、WebDAV、S3 | 86 项通过，18 项跳过 |
+| Apache FtpServer | 1.2.1 | FTP | 59 项通过，13 项跳过 |
+| OpenSSH sftp-server (Git for Windows) | 2.52.0 | SFTP | 暂不公布 |
+| SMBLibrary | 1.5.8 | SMB | 61 项通过，12 项跳过 |
+| RustFS | 1.1.0 | S3 | 51 项通过，5 项跳过 |
+| SeaweedFS | 4.59 | S3 | 27 项通过，4 项跳过 |
+| VersityGW | 1.12.0 | S3 | 27 项通过，4 项跳过 |
+| Azurite | 3.38.0 | Azure Blob Storage | 21 项通过，3 项跳过 |
+| fake-gcs-server | 1.56.1 | Google Cloud Storage | 18 项通过，6 项跳过 |
+| wsgidav | 4.4.1 | WebDAV | 未进行 |
+| pyftpdlib | 2.2.0 | FTP | 未进行 |
+| asyncssh | 2.25.0 | SFTP | 未进行 |
+| impacket | 0.13.1 | SMB | 未进行 |
+| moto | 5.2.7 | S3、STS、CloudFront、Google Cloud Storage | 未进行 |
+| OpenStack Swift | 2.38.3 | Swift | 未进行 |
+| OpenStack Keystone | 30.0.0 | Swift 的登录 | 未进行 |

@@ -1,25 +1,12 @@
-import { randomBytes, randomUUID } from 'node:crypto'
-import { readFileSync, rmSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { expect, it, vi } from 'vitest'
-import { createSessionPool } from '../../../src/core/session/pool.ts'
-import type { Harness } from '../../core/transfer/support.ts'
-import { harness, memoryPreferences, put as putLocal } from '../../core/transfer/support.ts'
+import { put as putLocal } from '../../core/transfer/support.ts'
 import { file } from '../../support/conformance.ts'
-import { testHost } from '../../support/context.ts'
 import type { MockIrods } from './mock/server.ts'
-import { cleanup, descriptor, HOME, put, reconnect, sessionFor, start } from './support.ts'
+import { queueFor } from './queue.ts'
+import { HOME, put, reconnect, start } from './support.ts'
 
-const log = { debug() {}, info() {}, warn() {}, error() {} }
-/** The transfer engine and the connection pool of the program. */
-function queueFor(server: MockIrods, preferences: Record<string, string>): Harness {
-  const host = testHost(descriptor, { port: server.port, region: 'tempZone' })
-  const options = { 'Parallel Transfer Threshold': '1000000', 'Parallel Transfer Buffer Size': '100000' }
-  const h = harness({ root: `.tmp/review-irods/${randomUUID()}`, preferences, deps: {
-    pool: async () => createSessionPool({ host, descriptor, size: 2, preferences: memoryPreferences(preferences), log, factory: async () => sessionFor(server, { context: { options } }).session }),
-  } })
-  cleanup.push(async () => { await h.close(); rmSync(h.root, { recursive: true, force: true }) })
-  return h
-}
 /** Breaks the connection that carries the seventh block once everything behind it has arrived. */
 function breakBlock(server: MockIrods, size: number): () => number {
   let broken = 0, writes = 0

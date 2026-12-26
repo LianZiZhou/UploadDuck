@@ -3,28 +3,14 @@ import type { PathRef, Session, UploadSource } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { closed } from './streams.ts'
 
-const SAMPLE = 64 * 1024
+export const SAMPLE = 64 * 1024
 /** Vaults can read an incomplete file back only up to the last complete chunk of this size. */
 const CHUNK = 32 * 1024
 
-/** Reads at most `length` bytes, whatever the server sends. */
-async function take(stream: Readable, length: number, signal: AbortSignal): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  let left = length
-  const abort = () => { stream.destroy(new BackendError('canceled')) }
-  stream.on('error', () => undefined)
-  if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true })
-  try {
-    for await (const chunk of stream as AsyncIterable<Buffer>) {
-      chunks.push(chunk.subarray(0, left))
-      left -= chunk.length
-      if (left <= 0) break
-    }
-  } finally { signal.removeEventListener('abort', abort); stream.destroy(); await closed(stream) }
-  return Buffer.concat(chunks)
-}
+/** Ends streams that nobody reads to the end. */
+async function end(...streams: Readable[]): Promise<void> { for (const s of streams) s.destroy(); await Promise.all(streams.map(s => closed(s))) }
 
-/** Compares samples of a file on the server with other data. Repeated attempts do not read the same sample again. */
+/** Compares a file on the server with other data. Repeated attempts do not read the same sample again. */
 export class Samples {
   readonly #file: PathRef
   readonly #source: Pick<UploadSource, 'open'>
@@ -33,18 +19,52 @@ export class Samples {
 
   constructor(file: PathRef, source: Pick<UploadSource, 'open'>, signal: AbortSignal) { this.#file = file; this.#source = source; this.#signal = signal }
 
-  /** Whether the part from `start` to `end` ends with the same bytes. Undefined when the server cannot read it. */
+  /**
+   * Whether all bytes from `from` to `to` are the same. Undefined when the server cannot read them. With `gaps` places that
+   * an interrupted upload has left out do not count: they read as zeros, or cannot be decrypted.
+   */
+  async same(session: Session, from: number, to: number, gaps = false): Promise<boolean | undefined> {
+    const signal = this.#signal, length = to - from
+    let theirs: Readable
+    try { theirs = await session.features.read(this.#file, { offset: from, length, unverified: true, signal }) } catch (e) { return this.#unreadable(e, gaps) }
+    const ours = this.#source.open(from, length), blocks = ours[Symbol.asyncIterator]() as AsyncIterator<Buffer>
+    const abort = () => { theirs.destroy(new BackendError('canceled')); ours.destroy() }
+    for (const s of [theirs, ours]) s.on('error', () => undefined)
+    if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true })
+    let left = length, own: Buffer = Buffer.alloc(0), broken: { error: unknown } | undefined
+    try {
+      for await (const chunk of theirs as AsyncIterable<Buffer>) {
+        for (let data = chunk.subarray(0, left); data.length;) {
+          if (!own.length) {
+            const next = await blocks.next().catch((error: unknown) => { broken = { error }; throw error })
+            if (next.done) return false
+            own = next.value
+            continue
+          }
+          const n = Math.min(own.length, data.length)
+          if (!own.subarray(0, n).equals(data.subarray(0, n)) && !(gaps && data.subarray(0, n).every((byte, i) => byte === 0 || byte === own[i]))) return false
+          own = own.subarray(n); data = data.subarray(n); left -= n
+        }
+        if (!left) return true
+      }
+      return !left
+    } catch (e) {
+      if (broken) throw broken.error
+      return this.#unreadable(e, gaps)
+    } finally { signal.removeEventListener('abort', abort); await end(theirs, ours) }
+  }
+
+  #unreadable(e: unknown, gaps: boolean): true | undefined {
+    const error = toBackendError(e)
+    if (this.#signal.aborted || error.retriable) throw error
+    return gaps && error.code === 'vault-failure' ? true : undefined
+  }
+
+  /** Whether the part from `start` to `end` ends with the same bytes. */
   async sameEnd(session: Session, start: number, end: number): Promise<boolean | undefined> {
-    const from = Math.max(start, end - SAMPLE), length = end - from, key = `${from} ${end}`, signal = this.#signal
-    if (this.#known.has(key)) return this.#known.get(key)
-    let theirs: Buffer | undefined
-    try { theirs = await take(await session.features.read(this.#file, { offset: from, length, unverified: true, signal }), length, signal) } catch (e) {
-      const error = toBackendError(e)
-      if (signal.aborted || error.retriable) throw error
-    }
-    const same = theirs?.equals(await take(this.#source.open(from, length), length, signal))
-    this.#known.set(key, same)
-    return same
+    const from = Math.max(start, end - SAMPLE), key = `${from} ${end}`
+    if (!this.#known.has(key)) this.#known.set(key, await this.same(session, from, end))
+    return this.#known.get(key)
   }
 
   /**
@@ -60,4 +80,7 @@ export class Samples {
     }
     return 0
   }
+
+  /** The file has been written to since. Its start is not compared again, because some FTP servers take long to stop reading. */
+  forgetEnds(): void { for (const key of this.#known.keys()) if (!key.startsWith('0 ')) this.#known.delete(key) }
 }

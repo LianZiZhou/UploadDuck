@@ -1,7 +1,8 @@
 import type { Readable } from 'node:stream'
 import type { MultipartFeature, MultipartUpload, OpOptions, PathRef, UploadedPart, WriteOptions } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
-import { throwIfAborted } from '../../core/util/async.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { retry, throwIfAborted } from '../../core/util/async.ts'
 import { locate } from './files.ts'
 import { uploadInfo } from './metadata.ts'
 import { MAX_SINGLE_SIZE, SLOW_TIMEOUT } from './services.ts'
@@ -22,9 +23,19 @@ export async function start(b2: B2Services, file: PathRef, options: WriteOptions
   const { signal } = options
   const { bucket, key } = locate(file)
   const encryption = requestedEncryption(options.encryption)
-  return b2.client.call<B2File>('b2_start_large_file', {
-    bucketId: await b2.buckets.id(bucket, signal), fileName: key, ...uploadInfo(options, true), ...(encryption && { serverSideEncryption: encryption }),
-  }, { ...(signal && { signal }) })
+  return startLargeFile(b2, { bucketId: await b2.buckets.id(bucket, signal), fileName: key, ...uploadInfo(options, true), ...(encryption && { serverSideEncryption: encryption }) }, signal)
+}
+
+/** The signal does not cut the request off: an unfinished file whose id nobody knows would stay and cost money. */
+export function startLargeFile(b2: B2Services, request: Record<string, unknown>, signal?: AbortSignal): Promise<B2File> {
+  return retry(async () => {
+    throwIfAborted(signal)
+    const starting = b2.client.call<B2File>('b2_start_large_file', request, { retries: 0 })
+    try { return await untilAborted(starting, signal) } catch (e) {
+      if (signal?.aborted) b2.client.cleanUp(starting.then(({ fileId }) => cancel(b2, fileId))).catch(() => undefined)
+      throw e
+    }
+  }, { retries: b2.options.getNumber('connection.retry', 2), ...(signal && { signal }) })
 }
 
 export function uploadPart(b2: B2Services, fileId: string, number: number, content: Uint8Array | Readable, size: number, sha1?: string, signal?: AbortSignal): Promise<B2Part> {
@@ -46,7 +57,7 @@ export async function finish(b2: B2Services, fileId: string, parts: B2Part[], si
 
 export async function cancel(b2: B2Services, fileId: string, signal?: AbortSignal): Promise<void> {
   b2.uploader.forget(fileId)
-  await b2.client.call('b2_cancel_large_file', { fileId }, { ...(signal && { signal }) })
+  await b2.client.cleanUp(b2.client.call('b2_cancel_large_file', { fileId }, { ...(signal && { signal }) }))
 }
 
 /** Removes what a failed operation has stored. Its error matters more, and nobody waits for this after canceling. */

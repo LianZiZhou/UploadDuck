@@ -16,8 +16,9 @@ function counting() {
   const parts: { number: number; size: number; buffered: boolean }[] = []
   const calls: string[] = []
   const services = {
-    client: { call: async (operation: string, body: { partSha1Array?: string[] }) => { calls.push(operation); return { action: 'upload', fileId: 'large', fileInfo: {}, contentLength: parts.reduce((s, p) => s + p.size, 0), contentSha1: 'none', hashes: body.partSha1Array?.length } } },
+    client: { cleanUp: (work: Promise<unknown>) => work, call: async (operation: string, body: { partSha1Array?: string[] }) => { calls.push(operation); return { action: 'upload', fileId: 'large', fileInfo: {}, contentLength: parts.reduce((s, p) => s + p.size, 0), contentSha1: 'none', hashes: body.partSha1Array?.length } } },
     buckets: { id: async () => 'bucket' },
+    options: { getNumber: (_key: string, fallback: number) => fallback },
     uploader: {
       forget() {},
       async send({ content, size, headers }: UploadRequest) {

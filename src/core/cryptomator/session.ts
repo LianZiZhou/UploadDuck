@@ -18,8 +18,10 @@ export interface Registry {
   /** Unlocked vault that contains `path` or starts there. */
   at(path: string): Vault | undefined
   unlocked(): Vault[]
-  /** Rejects paths in a vault that was locked again, where clear text would be stored. */
-  guard(path: string): void
+  /** Rejects paths in a vault that is not open, or is reached in another spelling, where clear text would be stored. */
+  guard(features: SessionFeatures, path: string, options?: OpOptions): Promise<void>
+  /** See `VaultService`. */
+  protect(features: SessionFeatures, paths: string[], options?: OpOptions): Promise<void>
   /** The folder is gone, and with it all vaults at or below it. */
   removed(path: string): void
 }
@@ -43,6 +45,8 @@ export function wrapSession(session: Session, registry: Registry): Session {
     ping: session.ping && (signal => session.ping!(signal)),
   } satisfies Complete<Session>
 }
+
+type RemoveOptions = OpOptions & { onDeleted?: (item: PathRef) => void }
 
 function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
   const f = io.features
@@ -86,25 +90,27 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
     write: f.write && (async (ref, source, options) => {
       const vault = inside(ref)
       if (vault) return operations.write(vault, io, ref, source, options)
-      registry.guard(ref.path)
+      await registry.guard(f, ref.path, options)
       return f.write!(ref, source, options)
     }),
+    // Encryption only adds to distances, so what is safe on the server is safe here.
+    writeWindow: f.writeWindow,
     mkdir: f.mkdir && (async (ref, options) => {
       const vault = inside(ref)
       if (vault) return operations.mkdir(vault, io, ref, options)
-      registry.guard(ref.path)
+      await registry.guard(f, ref.path, options)
       return f.mkdir!(ref, options)
     }),
     touch: f.touch && (async (ref, options) => {
       const vault = inside(ref)
       if (vault) return operations.touch(vault, io, ref, options ?? {})
-      registry.guard(ref.path)
+      await registry.guard(f, ref.path, options)
       return f.touch!(ref, options)
     }),
     symlink: f.symlink || (active && writable) ? async (ref, target, options) => {
       const vault = inside(ref)
       if (vault) return operations.symlink(vault, io, ref, target, options)
-      registry.guard(ref.path)
+      await registry.guard(f, ref.path, options)
       if (!f.symlink) throw new BackendError('unsupported', 'This server has links in vaults only.', { path: ref.path })
       return f.symlink(ref, target, options)
     } : undefined,
@@ -121,7 +127,8 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         const vault = inside(source)
         if (vault !== inside(target)) throw unsupported(source)
         if (vault) return operations.move(vault, io, source, target, options)
-        registry.guard(target.path)
+        await registry.guard(f, target.path, options)
+        await registry.protect(f, [source.path], options)
         if (!f.move) throw new BackendError('unsupported', undefined, { path: source.path })
         const item = await f.move.run(source, target, options)
         registry.removed(source.path)
@@ -140,7 +147,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         const vault = inside(source)
         if (vault !== inside(target) || vault?.layout.content.copyable === false) throw unsupported(source)
         if (vault) return operations.copy(vault, io, source, target, options)
-        registry.guard(target.path)
+        await registry.guard(f, target.path, options)
         return f.copy!.run(source, target, options)
       },
     } satisfies Complete<CopyFeature>),
@@ -233,7 +240,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
       async create(items, target, format, options) {
         const blocked = items.find(inside) ?? (registry.at(target.path) && target)
         if (blocked) throw unsupported(blocked)
-        registry.guard(target.path)
+        await registry.guard(f, target.path, options)
         return f.archive!.create(items, target, format, options)
       },
       async expand(archive, options) {
@@ -264,8 +271,9 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
     return vault ? placeholder(vault, 'source') : ref
   }
 
-  type RemoveOptions = OpOptions & { onDeleted?: (item: PathRef) => void }
   async function remove(items: PathRef[], how: 'run' | 'trash', options?: RemoveOptions): Promise<void> {
+    // Where contents are deleted one by one, a folder is empty when its turn comes. The caller has asked before.
+    if (how === 'trash' || f.delete!.recursive) await registry.protect(f, items.filter(i => !inside(i)).map(i => i.path), options)
     // Children come before their folders, so the order of the items has to be kept.
     const run = (refs: PathRef[], o?: RemoveOptions) => how === 'run' ? f.delete!.run(refs, o) : f.delete!.trash!(refs, o)
     for (let from = 0; from < items.length;) {
@@ -304,10 +312,10 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
   function wrapMultipart(m: MultipartFeature): MultipartFeature {
     const possible = parts.partsPossible(m)
     /** The vault an upload belongs to. An encrypted upload must not go on in the clear after its vault was locked. */
-    const owner = (upload: MultipartUpload): Vault | undefined => {
+    const owner = async (upload: MultipartUpload): Promise<Vault | undefined> => {
       const vault = inside(upload.file)
       if (!vault && parts.isEncrypted(upload)) throw vaultFailure('The vault has to be unlocked to continue this upload.', { path: upload.file.path })
-      if (!vault) registry.guard(upload.file.path)
+      if (!vault) await registry.guard(f, upload.file.path)
       return vault
     }
     // Parts end on chunk boundaries. The limits hold for all files while a vault is open; `partSize` is exact for one file.
@@ -331,21 +339,21 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         const vault = inside(file)
         if (vault && !possible) throw unsupported(file)
         if (vault) return parts.createUpload(vault, io, file, options)
-        registry.guard(file.path)
+        await registry.guard(f, file.path, options)
         return m.create(file, options)
       },
       // The header of an upload is only known to the client that started it.
       pending: m.pending && (async (file, options) => inside(file) ? [] : m.pending!(file, options)),
       async uploadPart(upload, number, source, part) {
-        const vault = owner(upload)
+        const vault = await owner(upload)
         return vault ? parts.uploadPart(vault, io, upload, number, source, part) : m.uploadPart(upload, number, source, part)
       },
       listParts: m.listParts && (async (upload, options) => {
-        const vault = owner(upload)
+        const vault = await owner(upload)
         return vault ? parts.listParts(vault, io, upload, options) : m.listParts!(upload, options)
       }),
       async complete(upload, uploaded, options) {
-        const vault = owner(upload)
+        const vault = await owner(upload)
         return vault ? parts.completeUpload(vault, io, upload, uploaded, options) : m.complete(upload, uploaded, options)
       },
       abort: async (upload, options) => parts.isEncrypted(upload) ? parts.abortUpload(inside(upload.file), io, upload, options) : m.abort(upload, options),

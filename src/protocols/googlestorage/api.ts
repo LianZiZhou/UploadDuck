@@ -3,7 +3,8 @@ import type { PathRef, SessionContext } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
-import { retry, runOnce, sleep } from '../../core/util/async.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { retry, runOnce, sleep, throwIfAborted } from '../../core/util/async.ts'
 import { encodeRfc3986, keyOf, volumeOf } from '../../core/util/paths.ts'
 import type { TokenSource } from './auth.ts'
 import { isThrottled, isUniformAccess, needsUserProject, storageError } from './errors.ts'
@@ -14,6 +15,8 @@ import type { BucketResource, ObjectList, ObjectResource } from './types.ts'
 export const BUCKETS = '/storage/v1/b'
 /** Google asks for exponential backoff when throttling, whatever the user chose for network failures. */
 const THROTTLE_RETRIES = 5
+/** Longest delay of closing, in ms. */
+const CLEAN_UP_TIME = 3000
 
 export interface Location { bucket: string; key: string }
 export interface ApiRequest extends HttpRequest {
@@ -21,6 +24,8 @@ export interface ApiRequest extends HttpRequest {
   buckets?: string[]
   /** Path-style request of the XML API instead of the JSON API. */
   xml?: boolean
+  /** For requests that leave something behind on the server: they are not cut off by the signal, and `late` gets the answer nobody waits for. Use `retries: 0`. */
+  late?: (response: HttpResponse) => Promise<unknown>
 }
 
 /** Folders are addressed by their placeholder object, whose name ends with a slash. The key of a bucket is empty. */
@@ -66,6 +71,7 @@ export class StorageApi {
   /** Whether a bucket has access control lists disabled, as far as known. */
   readonly #uniform = new Map<string, boolean>()
   readonly #requesterPays = new Set<string>()
+  readonly #cleanUps = new Set<Promise<void>>()
 
   constructor(o: { context: SessionContext; origin: string; project?: string; tokens: TokenSource }) {
     this.context = o.context
@@ -84,20 +90,24 @@ export class StorageApi {
   }
 
   async request(options: ApiRequest): Promise<HttpResponse> {
-    const { buckets = [], xml, ...request } = options
+    const { buckets = [], xml, late, signal, ...request } = options
     const stream = request.body instanceof Readable
     for (let attempt = 0; ; attempt++) {
       const userProject = this.billedProject(buckets)
+      if (late) throwIfAborted(signal)
+      const sending = this.http.request({
+        ...request, ...(!late && withSignal(signal)),
+        ...(xml ? { headers: { ...request.headers, 'x-goog-user-project': userProject } } : { query: { ...request.query, userProject } }),
+      })
       try {
-        return await this.http.request(xml
-          ? { ...request, headers: { ...request.headers, 'x-goog-user-project': userProject } }
-          : { ...request, query: { ...request.query, userProject } })
+        return await (late ? untilAborted(sending, signal) : sending)
       } catch (e) {
+        if (late && signal?.aborted) this.cleanUp(sending.then(late)).catch(() => undefined)
         const error = toBackendError(e)
         if (needsUserProject(error) && this.project && !userProject && buckets.length) {
           for (const bucket of buckets) this.chargesCaller(bucket)
           if (stream) throw new BackendError('retriable', error.message, { cause: e })
-        } else if (isThrottled(error) && !stream && attempt < THROTTLE_RETRIES) await sleep(error.retryAfter ?? backoff(attempt), request.signal)
+        } else if (isThrottled(error) && !stream && attempt < THROTTLE_RETRIES) await sleep(error.retryAfter ?? backoff(attempt), signal)
         else throw error
       }
     }
@@ -173,7 +183,19 @@ export class StorageApi {
     }
   }
 
-  close(): void {
+  /** For the removal of unfinished uploads, which cost money until then. Closing waits a moment for `work`. */
+  cleanUp<T>(work: Promise<T>): Promise<T> {
+    const done = work.then(() => {}, () => {}).finally(() => { this.#cleanUps.delete(done) })
+    this.#cleanUps.add(done)
+    return work
+  }
+
+  async close(): Promise<void> {
+    if (this.#cleanUps.size) {
+      let timer: NodeJS.Timeout | undefined
+      await Promise.race([Promise.all(this.#cleanUps), new Promise(resolve => { timer = setTimeout(resolve, CLEAN_UP_TIME) })])
+      clearTimeout(timer)
+    }
     this.http.close()
     this.tokens.close()
   }

@@ -203,6 +203,30 @@ describe('static large objects', () => {
     expect((await content('/d/moved')).equals(data)).toBe(true)
     expect((await content('/c/joined')).equals(data)).toBe(true)
   })
+  it.each(['canceled', 'failed'])('leave nothing behind when copying their segments is %s', async how => {
+    mock.addContainer('d')
+    await store('/c/f', randomBytes(3 * MIB))
+    mock.region().info.swift.max_file_size = 2 * MIB
+    await reopen()
+    const controller = new AbortController()
+    let copies = 0
+    // The server goes on with the second segment while the client is already giving up.
+    mock.before = async r => {
+      if (r.method !== 'PUT' || !r.headers['x-copy-from']) return
+      if (++copies === 1) return how === 'failed' ? void mock.container(SEGMENTS).objects.delete(decodeURIComponent(String(r.headers['x-copy-from'])).split('/').slice(2).join('/')) : controller.abort()
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    await expect(s.features.copy!.run(file('/c/f'), file('/d/copy'), { signal: controller.signal })).rejects.toMatchObject({ code: how === 'failed' ? 'not-found' : 'canceled' })
+    await expect.poll(() => mock.log.filter(r => r.headers['x-copy-from'] && r.path.includes('.d-segments')).length).toBe(2)
+    await expect.poll(() => mock.keys('.d-segments')).toEqual([])
+  })
+  it('leave no marker behind when an upload is canceled while it is opened', async () => {
+    const controller = new AbortController()
+    mock.before = r => { if (r.method === 'PUT' && r.path.endsWith('/upload.json')) controller.abort() }
+    await expect(s.features.multipart!.create(file('/c/f'), { size: 3 * MIB, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await expect.poll(() => mock.log.filter(r => r.method === 'DELETE' && r.path.endsWith('/upload.json')).length).toBe(1)
+    expect(mock.keys(SEGMENTS)).toEqual([])
+  })
   it('survive the deletion and replacement of a symbolic link to them', async () => {
     const data = randomBytes(2 * MIB)
     await store('/c/large', data)

@@ -13,12 +13,13 @@ import { createSessionPool } from '../core/session/pool.ts'
 import { createCustomOriginCdn } from '../protocols/cdn/index.ts'
 import type { CdnProvider } from '../protocols/cdn/index.ts'
 import type { BrowserId } from '../shared/api.ts'
+import { vaultRequest } from './activities.ts'
 import type { Task } from './activities.ts'
 import { ListingCache } from './cache.ts'
 import { readOnly, withSystemTrash } from './capabilities.ts'
 import type { EngineContext } from './context.ts'
 import type { Remote } from './tree.ts'
-import { VaultAccess } from './vaults.ts'
+import { noticing, VaultAccess, whileOpen } from './vaults.ts'
 
 export interface ConnectionOptions {
   host: Host
@@ -82,7 +83,7 @@ export class Connection {
     this.options = context.preferences.forHost(o.host, o.descriptor)
     this.vaults = new VaultAccess({
       service: createVaultService({ preferences: { ...this.options, set: context.preferences.set }, log: context.log }), secrets: context.credentials, options: this.options, log: context.log,
-      account: path => hostToUrl(this.#host, o.descriptor, path), held: path => o.vaultHeld(this, path),
+      account: path => hostToUrl(this.#host, o.descriptor, path), held: path => o.vaultHeld(this, path), volumesAtRoot: o.descriptor.volumesAtRoot === true,
     })
     const prompts = context.prompts.for(o.browser, this.#open.signal)
     this.prompts = { ask: async (question, signal) => {
@@ -119,7 +120,14 @@ export class Connection {
   createPool(size: number, transcript?: TranscriptListener): SessionPool {
     const { preferences, log } = this.#context
     const pool = createSessionPool({ host: this.#host, descriptor: this.descriptor, factory: this.#factory, size, preferences, log, ...(transcript && { context: { transcript } }) })
-    return { ...pool, use: (fn, o) => pool.use(session => o?.signal ? operation.run(o.signal, () => fn(session)) : fn(session), o) }
+    return { ...pool, use: (fn, o) => {
+      const check = vaultRequest.getStore()?.check
+      return pool.use(async plain => {
+        check?.()
+        const noted = noticing(plain, this.vaults), session = check ? whileOpen(noted, check) : noted
+        return o?.signal ? operation.run(o.signal, () => fn(session)) : fn(session)
+      }, o)
+    } }
   }
 
   /** Opens new connections with changed settings. */

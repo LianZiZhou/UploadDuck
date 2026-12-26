@@ -55,6 +55,15 @@ export interface CallOptions extends ExchangeOptions {
   note?: string
 }
 
+/** Milliseconds that closing a session may take. */
+const ENDING_TIMEOUT = 3000
+const LOGOFF_TIMEOUT = 1000
+async function within(ms: number, work: Promise<unknown>): Promise<void> {
+  const timer = new AbortController()
+  await Promise.race([work, sleep(ms, timer.signal)]).catch(() => undefined)
+  timer.abort()
+}
+
 /** Waits for work that several callers share: a caller may give up, the work goes on for the others. */
 export function interruptible<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work
@@ -90,6 +99,8 @@ export class Server {
   #identity!: Identity
   #renewal: Promise<void> | undefined
   #validated = false
+  /** Work that goes on after its caller has given up. */
+  readonly #endings = new Set<Promise<void>>()
 
   constructor(host: string, port: number, context: SessionContext, settings: Settings, onClose: (e: BackendError) => void = () => undefined) {
     this.host = host
@@ -362,11 +373,17 @@ export class Server {
   /** Cheap request to find out whether the connection is alive. */
   async ping(signal?: AbortSignal): Promise<void> { await this.call(empty(Command.ECHO), this.host, { signal }) }
 
+  /** Keeps the session open for a while when it is closed before `work` has ended. */
+  finish(work: Promise<void>): void {
+    const done: Promise<void> = work.catch(() => undefined).finally(() => { this.#endings.delete(done) })
+    this.#endings.add(done)
+  }
+
   async close(): Promise<void> {
     if (this.closed) return
-    const logoff = new AbortController()
-    if (this.#connection.sessionId) await Promise.race([this.#connection.exchange([empty(Command.LOGOFF)]).catch(() => undefined), sleep(1000, logoff.signal).catch(() => undefined)])
-    logoff.abort()
+    // Files of canceled uploads are still being cut and closed; the end of the session would prevent that.
+    if (this.#endings.size) await within(ENDING_TIMEOUT, Promise.all(this.#endings))
+    if (this.#connection.sessionId) await within(LOGOFF_TIMEOUT, this.#connection.exchange([empty(Command.LOGOFF)]))
     this.#connection.destroy(new BackendError('connection-lost', 'The session is closed'))
   }
 }

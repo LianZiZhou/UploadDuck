@@ -39,7 +39,7 @@ export class B2Session extends BaseSession {
     this.#features = createFeatures({ client, buckets, files, uploader: new Uploader(client), options, confirm: login.confirm }, this.host.readOnly === true)
   }
 
-  protected async shutdown(): Promise<void> { this.#client?.close() }
+  protected async shutdown(): Promise<void> { await this.#client?.close() }
 }
 
 /** Offers what the capabilities of the application key allow. */

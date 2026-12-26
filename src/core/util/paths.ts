@@ -74,6 +74,7 @@ export function refOf(item: PathRef): PathRef {
     ...(item.parentId !== undefined && { parentId: item.parentId }),
     ...(item.versionId !== undefined && { versionId: item.versionId }),
     ...(item.region !== undefined && { region: item.region }),
+    ...(item.vault !== undefined && { vault: item.vault }),
   }
 }
 

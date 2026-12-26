@@ -67,6 +67,7 @@ export class Browser {
     const login = await remote.use(async s => ({ home: await s.features.home({ signal: remote.signal }), capabilities: capabilitiesOf(s, connection.options), concurrent: s.concurrent }))
     connection.concurrent = login.concurrent
     this.home = this.workdir = login.home
+    connection.vaults.passed(dirname(login.home.path))
     const { workdir, defaultPath } = connection.host
     let result: { problem?: BackendError; select?: string } = {}
     for (const path of new Set([workdir, defaultPath].filter(p => p !== undefined && p !== ''))) {
@@ -74,6 +75,7 @@ export class Browser {
       if (target === this.home.path || isRoot(target)) { this.workdir = target === this.home.path ? this.home : { path: '/', type: 'directory' }; result = {}; break }
       const guess: PathRef = { path: target, type: connection.descriptor.volumesAtRoot && dirname(target) === '/' ? 'volume' : 'directory' }
       try {
+        await this.enter(remote, target)
         const item = await findItem(remote, guess)
         if (!item) { result = { problem: new BackendError('not-found', `The folder ${target} does not exist`, { path: target }) }; continue }
         const folder = isFolder(item) || item.linkTargetType === 'directory'
@@ -91,11 +93,18 @@ export class Browser {
     return result
   }
 
+  /** Opens the vault that a path leads into which was not reached through listings: it was typed, or is from a bookmark. */
+  async enter(remote: Remote, path: string): Promise<void> {
+    const { vaults } = this.connection
+    for (const vault of await vaults.approach(remote, [path])) if (!vaults.isDeclined(vault.path)) await vaults.unlock(remote, vault, this.prompts)
+  }
+
   async list(directory: PathRef, options: { refresh?: boolean; versions?: boolean } = {}): Promise<RemoteItem[]> {
     const { cache, vaults } = this.connection
     const versions = options.versions === true
     const cached = options.refresh ? undefined : cache.get(directory, versions)
-    if (cached) return vaults.mark(cached)
+    // While a vault is being opened, what is known are still its encrypted files.
+    if (cached && vaults.matches(cached)) return vaults.mark(cached)
     // The generation keeps a request made after a change from joining a listing that began before it.
     const key = `${cache.generation} ${cache.key(directory, versions)}`
     let running = this.#listings.get(key)
@@ -113,7 +122,8 @@ export class Browser {
 
   async #read(remote: Remote, directory: PathRef, versions: boolean, onUnreadable: NonNullable<ListOptions['onUnreadable']>): Promise<RemoteItem[]> {
     const { cache, vaults } = this.connection
-    const generation = cache.generation
+    await this.enter(remote, directory.path)
+    const generation = cache.generation, open = vaults.service.find(directory.path)?.directory.path
     let pending: RemoteItem[] = []
     const flush = () => {
       if (pending.length) this.#context.hub.emitTo(this.id, 'list.chunk', { browser: this.id, directory: directory.path, items: vaults.mark(pending) })
@@ -131,21 +141,26 @@ export class Browser {
           if (!locked) for (const item of chunk) pending.push(item)
         },
       })
+      // Opened or locked by another request in the meantime: these are the names of the other view.
+      if (vaults.service.find(directory.path)?.directory.path !== open) return await this.#read(remote, directory, versions, onUnreadable)
       if (vaults.detected(directory, items)) {
         clearInterval(timer)
-        try {
-          if (await vaults.unlock(remote, directory, this.prompts)) {
-            cache.invalidate(directory.path)
-            if (this.capabilities) this.#context.hub.emitTo(this.id, 'browser.state', this.state())
-            this.#context.hub.emitTo(this.id, 'browser.reload', { browser: this.id, directories: [dirname(directory.path)] })
-            return await this.#read(remote, directory, versions, onUnreadable)
-          }
-        } catch (e) {
+        let opened = false
+        try { opened = await vaults.unlock(remote, directory, this.prompts) } catch (e) {
           if (remote.signal.aborted) throw e
           this.#context.hub.emitTo(this.id, 'browser.error', { browser: this.id, error: toBackendError(e).toJSON() })
         }
+        if (opened) {
+          cache.invalidate(directory.path)
+          if (this.capabilities) this.#context.hub.emitTo(this.id, 'browser.state', this.state())
+          this.#context.hub.emitTo(this.id, 'browser.reload', { browser: this.id, directories: [dirname(directory.path)] })
+          // Outside of the `try`: when this fails, the encrypted names must not be shown, because actions on them would reach the
+          // decrypted files of the same name.
+          return await this.#read(remote, directory, versions, onUnreadable)
+        }
       }
-      cache.set(directory, versions, items, generation)
+      vaults.passed(directory.path)
+      cache.set(directory, versions, vaults.mark(items), generation)
       return items
     } finally { clearInterval(timer) }
   }
@@ -161,6 +176,8 @@ export class Browsers {
   readonly #requests = new Map<BrowserId, object>()
   /** Set by the transfers, which are created later. */
   vaultHeld: (connection: Connection, vault: string) => boolean = () => false
+  /** Stops the transfers that work in a vault. */
+  vaultClosing: (connection: Connection, vault: string) => Promise<void> = async () => undefined
 
   constructor(context: EngineContext, workspace: Workspace) { this.#context = context; this.#workspace = workspace }
 
@@ -272,7 +289,8 @@ export class Browsers {
     this.changed(browser.connection.host, { folders: [dirname(path), path], trees: [path] })
     const { path: workdir } = browser.workdir
     if (workdir !== path && !isDescendant(workdir, path)) return
-    if (workdir !== path && !browser.connection.vaults.service.find(path)) this.setWorkdir(browser, { path, type: 'directory' })
+    // The folder is another one now, or none.
+    if (workdir !== path) this.setWorkdir(browser, { path, type: 'directory' })
     this.publish(browser)
   }
 

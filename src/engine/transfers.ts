@@ -1,11 +1,11 @@
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Prompts } from '../core/auth/prompts.ts'
-import type { Host, SessionPool, TransferPrompter, TransferQueue, TransferRequest, TransferSnapshot } from '../core/contracts/index.ts'
+import type { Host, PathRef, SessionPool, TransferPrompter, TransferQueue, TransferRequest, TransferSnapshot } from '../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../core/errors.ts'
 import { createTransferQueue } from '../core/transfer/index.ts'
 import { sanitizeLocalName } from '../core/transfer/names.ts'
-import { basename, dirname, isDescendant, isFolder } from '../core/util/paths.ts'
+import { basename, dirname, isDescendant, isFolder, joinPath } from '../core/util/paths.ts'
 import type { BrowserId } from '../shared/api.ts'
 import type { Browsers } from './browsers.ts'
 import type { Connection } from './connection.ts'
@@ -17,19 +17,31 @@ import { asStored, crossVaults, whileOpen } from './vaults.ts'
 const VAULTS = 'cryptomator.vaults'
 /** Vaults are transferred as they are stored, even when they are unlocked. */
 const STORED = 'cryptomator.stored'
+const LOCKED = 'cryptomator.locked'
 const PROGRESS_MS = 250
 const QUEUED_MS = 1000
 const FINAL = new Set<TransferSnapshot['state']>(['complete', 'failed', 'stopped'])
 
 const vaultsOf = (host: Host) => JSON.parse(host.custom?.[VAULTS] ?? '[]') as string[]
+/** Vaults that have to stay locked, because the transfer has begun with their stored files. */
+const lockedOf = (host: Host) => JSON.parse(host.custom?.[LOCKED] ?? '[]') as string[]
 const isStored = (host: Host) => host.custom?.[STORED] !== undefined
 /** Unlocked vaults that have to do with `paths`. */
 const openVaults = (connection: Connection | undefined, paths: string[]) => connection ? [...new Set([...connection.vaults.containing(paths), ...connection.vaults.within(paths)])] : []
-const hasOpen = (connection: Connection, vaults: string[]) => vaults.every(v => connection.vaults.service.find(v) !== undefined)
+/** What a transfer has to do with on one of its servers. For folders that receive files, the path of something in them. */
+function pathsAt(host: Host, { kind, roots, host: source, targetHost }: TransferSnapshot): string[] {
+  const inside = ({ path, type }: PathRef) => type === 'file' ? path : joinPath(path, '-')
+  return roots.flatMap(({ remote, target }) => [
+    ...(sameServer(host, source) ? [kind === 'upload' || kind === 'sync' ? inside(remote) : remote.path] : []),
+    ...(target && sameServer(host, targetHost ?? source) ? [inside(target)] : []),
+  ])
+}
+/** Whether the vaults of a connection are in the state that a transfer needs. */
+const suits = ({ vaults: { service } }: Connection, host: Host) => vaultsOf(host).every(v => service.find(v) !== undefined) && lockedOf(host).every(v => service.find(v) === undefined)
 /** The bookmark without the marks of a transfer. */
 function unmarked(host: Host): Host {
-  const { [VAULTS]: _, [STORED]: __, ...custom } = host.custom ?? {}
-  const { custom: ___, ...rest } = host
+  const { [VAULTS]: _, [STORED]: __, [LOCKED]: ___, ...custom } = host.custom ?? {}
+  const { custom: ____, ...rest } = host
   return Object.keys(custom).length ? { ...rest, custom } : rest
 }
 
@@ -44,8 +56,10 @@ export class Transfers {
   readonly #states = new Map<string, TransferSnapshot['state']>()
   readonly #snapshots = new Map<string, TransferSnapshot>()
   readonly #timers = new Set<NodeJS.Timeout>()
-  /** Connections with a pool for transfers. */
-  readonly #connections = new Map<object, Connection>()
+  /** Vaults that transfers have found on their way and open themselves. */
+  readonly #found = new Map<string, string[]>()
+  /** Connections with a pool for transfers, and the transfer it was opened for. */
+  readonly #connections = new Map<object, { connection: Connection; id: string }>()
   /** End of the current run of a transfer, which withdraws its questions. */
   readonly #runs = new Map<string, AbortController>()
   #progress: NodeJS.Timeout | undefined
@@ -54,6 +68,7 @@ export class Transfers {
     this.#context = context
     this.#browsers = browsers
     browsers.vaultHeld = (connection, vault) => this.#holds(connection, vault)
+    browsers.vaultClosing = (connection, vault) => this.#stopIn(connection, vault)
     const { preferences, paths, log, versioning, hub, platform } = context
     this.queue = createTransferQueue({
       preferences, paths, log, versioning, prompter: this.#prompter(), pool: (host, transfer) => this.#pool(host, transfer),
@@ -79,12 +94,19 @@ export class Transfers {
     if (!request.roots.length) throw new BackendError('invalid-argument', 'Nothing to transfer')
     const folder = request.host.downloadFolder || preferences.getString('queue.download.folder', '') || downloads
     const paths = request.roots.map(r => r.remote.path), targets = request.roots.flatMap(r => r.target ? [r.target.path] : [])
-    const source = this.#view(request.host, paths, browser), target = request.kind === 'copy' ? this.#view(request.targetHost ?? request.host, targets, browser) : undefined
+    const items = request.roots.map(r => r.remote)
+    const source = this.#view(request.host, paths, browser, items)
+    // Refused when no window sees these files anymore. Without any window, their vault is opened again for the transfer.
+    if (source) source.vaults.watch(items).check()
+    const closed = source ? [] : [...new Set(items.flatMap(i => i.vault?.unlocked ? [i.vault.path] : []))]
+    const target = request.kind === 'copy' ? this.#view(request.targetHost ?? request.host, targets, browser) : undefined
+    target?.vaults.watch(request.roots.flatMap(r => r.target ? [r.target] : [])).check()
     const stored = await this.#isStored(request, source, target, browser)
     const marked = (host: Host, view: Connection | undefined, wanted: string[]): Host => {
-      const plain = unmarked(host), vaults = openVaults(view, wanted)
-      const mark: Record<string, string> | undefined = stored && sameServer(host, request.host) ? { [STORED]: 'true' } : vaults.length ? { [VAULTS]: JSON.stringify(vaults) } : undefined
-      return mark ? { ...plain, custom: { ...plain.custom, ...mark } } : plain
+      const plain = unmarked(host), isSource = sameServer(host, request.host), vaults = view ? openVaults(view, wanted) : isSource ? closed : []
+      const locked = new Set([...view?.vaults.lockedNear(wanted) ?? [], ...isSource ? items.flatMap(i => i.vault && !i.vault.unlocked ? [i.vault.path] : []) : []])
+      const mark: Record<string, string> = stored && isSource ? { [STORED]: 'true' } : { ...(vaults.length && { [VAULTS]: JSON.stringify(vaults) }), ...(locked.size && { [LOCKED]: JSON.stringify([...locked]) }) }
+      return Object.keys(mark).length ? { ...plain, custom: { ...plain.custom, ...mark } } : plain
     }
     const prepared: TransferRequest = {
       ...request,
@@ -110,20 +132,28 @@ export class Transfers {
     return mode === 'browser' || mode === 'single' ? mode : 'multiple'
   }
 
-  /** Windows at the same server can have unlocked different vaults. What the asking one shows counts, else what any of them has open. */
-  #view(host: Host, paths: string[], browser: BrowserId | undefined): Connection | undefined {
-    const open = this.#browsers.to(host), own = browser === undefined ? undefined : this.#browsers.find(browser)?.connection
+  /**
+   * Windows at the same server can have unlocked different vaults. What the asking one shows counts, else what any of them has
+   * open. `items` may come from another window than the asking one: the clipboard and drags lead from one to the other.
+   */
+  #view(host: Host, paths: string[], browser: BrowserId | undefined, items: PathRef[] = []): Connection | undefined {
+    const all = this.#browsers.to(host), fitting = all.filter(c => c.vaults.matches(items)), open = fitting.length ? fitting : all
+    const own = browser === undefined ? undefined : this.#browsers.find(browser)?.connection
     return open.find(c => c === own) ?? open.find(c => openVaults(c, paths).length) ?? open[0]
   }
 
   /**
-   * Whether a transfer reads vaults as they are stored, even when they are unlocked: the user wants the copy to stay encrypted,
-   * or the vault is open in another window only.
+   * Whether a transfer reads vaults as they are stored, even when they are unlocked: the user wants the copy to stay encrypted, or
+   * the vault is not open where the files were listed. It stays that way when the transfer is repeated.
    */
   async #isStored(request: TransferRequest, source: Connection | undefined, target: Connection | undefined, browser: BrowserId | undefined): Promise<boolean> {
-    if (!source || (request.kind !== 'copy' && request.kind !== 'download')) return false
+    if (request.kind !== 'copy' && request.kind !== 'download') return false
     const paths = request.roots.map(r => r.remote.path)
-    if (!openVaults(source, paths).length) return this.#browsers.to(request.host).some(c => openVaults(c, paths).length > 0)
+    // What goes into another vault on the same server has to pass through sessions that encrypt it, or refuse it.
+    const intoVault = request.kind === 'copy' && sameServer(request.targetHost ?? request.host, request.host) && request.roots.some(r => r.target && target && (target.vaults.service.find(r.target.path) || target.vaults.isLocked(r.target.path)))
+    if (!intoVault && request.roots.some(r => r.remote.vault?.unlocked === false)) return true
+    if (!source) return false
+    if (!openVaults(source, paths).length) return !intoVault && (source.vaults.lockedNear(paths).length > 0 || this.#browsers.to(request.host).some(c => openVaults(c, paths).length > 0))
     if (request.kind === 'download') return false
     const items = request.roots.flatMap(r => r.target ? [{ source: r.remote, target: r.target }] : [])
     const stored = await crossVaults(items, source.vaults, target?.vaults, { prompts: this.#context.prompts.for(browser) })
@@ -133,26 +163,32 @@ export class Transfers {
   }
   /** Whether an unfinished transfer handles the encrypted files of `vault` on this connection. */
   #holds(connection: Connection, vault: string): boolean {
-    const sharing = [...this.#connections.values()].includes(connection)
-    return [...this.#snapshots.values()].some(t => !FINAL.has(t.state) && !isStored(t.host) && sameServer(t.host, connection.host) && !vaultsOf(t.host).includes(vault)
-      && (sharing || this.#connection(t.host) === connection) && t.roots.some(r => r.remote.path === vault || isDescendant(vault, r.remote.path)))
+    const sharing = [...this.#connections.values()].some(c => c.connection === connection)
+    return [...this.#snapshots.values()].some(t => !FINAL.has(t.state) && !isStored(t.host) && sameServer(t.host, connection.host) && !vaultsOf(t.host).includes(vault) && !this.#found.get(t.id)?.includes(vault)
+      && (sharing || this.#connection(t.host) === connection) && t.roots.flatMap(r => r.target ? [r.remote.path, r.target.path] : [r.remote.path]).some(p => p === vault || isDescendant(vault, p) || isDescendant(p, vault)))
+  }
+  /** Transfers that work in a vault are stopped before it is locked. When they are started again, they ask for its passphrase. */
+  async #stopIn(connection: Connection, vault: string): Promise<void> {
+    const uses = (host: Host | undefined, id: string) => host !== undefined && !isStored(host) && (vaultsOf(host).includes(vault) || this.#found.get(id)?.includes(vault) === true)
+    const ids = [...this.#connections.values()].flatMap(c => c.connection === connection ? [c.id] : [])
+    await Promise.all([...this.#snapshots.values()].filter(t => !FINAL.has(t.state) && ids.includes(t.id) && (uses(t.host, t.id) || uses(t.targetHost, t.id))).map(t => this.queue.stop(t.id)))
   }
 
   /** The connection a transfer with these vaults is going to use, if there is one already. */
   #connection(host: Host): Connection | undefined {
     const open = this.#browsers.to(host)
-    return open.find(c => hasOpen(c, vaultsOf(host))) ?? open[0]
+    return open.find(c => suits(c, host)) ?? open[0]
   }
 
   /** Transfers share pools, therefore vaults are opened before a transfer joins connections that already exist. */
   async #unlock(request: TransferRequest): Promise<void> {
     for (const host of [request.host, request.targetHost]) {
       const connection = host && this.#connection(host)
-      if (connection) await this.#openVaults(connection, host)
+      if (connection) await this.#openVaults(connection, vaultsOf(host))
     }
   }
-  async #openVaults(connection: Connection, host: Host, signal?: AbortSignal): Promise<void> {
-    for (const path of vaultsOf(host)) {
+  async #openVaults(connection: Connection, vaults: string[], signal?: AbortSignal): Promise<void> {
+    for (const path of vaults) {
       if (connection.vaults.service.find(path)) continue
       const open = await this.#context.activities.run(undefined, `Unlocking vault ${basename(path)}`, task => connection.vaults.unlock(connection.remote(task), { path, type: 'directory' }, connection.prompts), signal)
       if (!open) throw new BackendError('canceled')
@@ -162,21 +198,35 @@ export class Transfers {
   async #pool(host: Host, transfer: TransferSnapshot): Promise<SessionPool> {
     const { hub, preferences } = this.#context
     if (!this.#resumable.has(host.protocol)) this.#resumable.set(host.protocol, (await this.#context.profiles.module(host.protocol)).resumeUpload)
-    const connection = this.#browsers.shared(unmarked(host), c => hasOpen(c, vaultsOf(host)))
+    const connection = this.#browsers.shared(unmarked(host), c => suits(c, host))
     const holder = {}
     connection.retain(holder)
-    this.#connections.set(holder, connection)
+    this.#connections.set(holder, { connection, id: transfer.id })
     const release = () => { this.#connections.delete(holder); return this.#browsers.release(connection, holder) }
     try {
       // A removed transfer has no run anymore; what it has left on the server is being cleaned up.
-      await this.#openVaults(connection, host, this.#snapshots.has(transfer.id) ? this.#run(transfer) : undefined)
-      const mode = this.#mode(host)
-      const vaults = vaultsOf(host)
-      const check = () => {
-        const closed = vaults.find(v => !connection.vaults.service.find(v))
-        if (closed !== undefined) throw new BackendError('vault-failure', `The vault ${basename(closed)} is not open anymore`, { path: closed })
+      const signal = this.#snapshots.has(transfer.id) ? this.#run(transfer) : undefined
+      const vaults = vaultsOf(host), locked = lockedOf(host)
+      await this.#openVaults(connection, vaults, signal)
+      if (!isStored(host) && this.#snapshots.has(transfer.id)) {
+        const found = await this.#context.activities.run(undefined, 'Preparing {0}'.replace('{0}', () => transfer.name), task => connection.vaults.approach(connection.remote(task), pathsAt(host, transfer)), signal)
+        for (const { path } of found) {
+          if (locked.includes(path)) continue
+          // Whoever wants to see the encrypted files does not get the others mixed with them: the vault refuses those.
+          if (connection.vaults.isDeclined(path)) { locked.push(path); continue }
+          this.#found.set(transfer.id, [...this.#found.get(transfer.id) ?? [], path])
+          await this.#openVaults(connection, [path], signal)
+          vaults.push(path)
+        }
       }
-      const guarded = (use: SessionPool['use']): SessionPool['use'] => isStored(host) ? asStored(connection.vaults.service, use) : vaults.length ? (fn, o) => use(s => fn(whileOpen(s, check)), o) : use
+      const mode = this.#mode(host)
+      const check = () => {
+        const closed = vaults.find(v => !connection.vaults.isOpen(v)), open = locked.find(v => connection.vaults.service.find(v))
+        if (closed !== undefined) throw new BackendError('vault-failure', `The vault ${basename(closed)} is not open anymore`, { path: closed })
+        if (open !== undefined) throw new BackendError('vault-failure', 'This upload was started without encryption and cannot be continued in a vault.', { path: open })
+      }
+      if (!isStored(host)) check()
+      const guarded = (use: SessionPool['use']): SessionPool['use'] => isStored(host) ? asStored(connection.vaults.service, use) : vaults.length || locked.length ? (fn, o) => use(s => fn(whileOpen(s, check)), o) : use
       if (mode === 'browser' && this.#browsers.all().some(b => b.connection === connection)) {
         const { pool } = connection
         return { host: pool.host, descriptor: pool.descriptor, size: pool.size, use: guarded((fn, o) => connection.pool.use(fn, o)), close: release }
@@ -215,7 +265,7 @@ export class Transfers {
     this.#states.set(snapshot.id, snapshot.state)
     this.#snapshots.set(snapshot.id, snapshot)
     if (before === snapshot.state) return
-    if (FINAL.has(snapshot.state)) this.#endRun(snapshot.id)
+    if (FINAL.has(snapshot.state)) { this.#endRun(snapshot.id); this.#found.delete(snapshot.id) }
     if (snapshot.state === 'queued') {
       const timer = setTimeout(() => {
         this.#timers.delete(timer)

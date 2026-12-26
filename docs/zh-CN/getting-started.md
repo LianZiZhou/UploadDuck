@@ -19,6 +19,10 @@
 - **不加密的 FTP** 以明文发送密码。如果服务器也提供 FTP-SSL，UploadDuck 会建议改用它。如果您拒绝，它会在发送密码之前再询问一次；选择**断开连接**（Disconnect）会结束连接，不发送密码。只要服务器提供 SFTP 或 FTP-SSL，就请使用它们。
 - **在其他服务器上使用您的 AWS 登录：** 书签可以使用 AWS 命令行的访问密钥、IAM Identity Center 或 AWS 控制台的登录。如果书签中的服务器不属于 Amazon，UploadDuck 会在使用它们之前询问。只有在您知道服务器由谁运营时才同意。
 
+![关于无效证书的询问：窗口说明原因，显示颁发者、有效期和指纹，并提供“继续”和“断开连接”按钮](../images/certificate.png)
+
+*使用自签名证书的测试服务器。如果您没有预料到这种情况，请选择**断开连接**（Disconnect）。*
+
 ### 云服务
 
 Google Drive、OneDrive、SharePoint、Dropbox、Box、DRACOON 等服务会打开浏览器进行登录。它们需要您自己注册一次客户端 ID，参见[使用自己的 OAuth 客户端](oauth.md)。
@@ -40,7 +44,9 @@ Google Drive、OneDrive、SharePoint、Dropbox、Box、DRACOON 等服务会打�
 - **同步：** 选中一个文件夹，然后选择**文件 > 同步**（File > Synchronize）。开始之前会先显示将要传输的内容。
 - **编辑：** **文件 > 编辑**（File > Edit）在编辑器中打开文件，每次保存后自动上传。
 
-**窗口 > 传输**（Window > Transfers）显示正在进行和已经完成的传输，也可以继续中断的传输。如果文件已经存在，UploadDuck 会询问如何处理；您可以在**编辑 > 首选项 > 传输**（Edit > Preferences > Transfers）中设定规则。
+**窗口 > 传输**（Window > Transfers）显示正在进行和已经完成的传输，也可以继续中断的传输。目前请不要继续已停止的 SFTP 上传，参见[已知限制](known-limits.md#中断的传输)。如果文件已经存在，UploadDuck 会询问如何处理；您可以在**编辑 > 首选项 > 传输**（Edit > Preferences > Transfers）中设定规则。
+
+![首选项的“传输”页面，包含连接、下载和上传的设置，其中包括如何处理已有文件](../images/preferences.png)
 
 ## 加密保险库
 

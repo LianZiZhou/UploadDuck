@@ -112,43 +112,79 @@ export class SftpReadStream extends Readable {
 }
 
 /**
- * Writes a stream to an open file and resolves with the number of bytes when the server has confirmed all of them. After a
- * failure the file is cut before the first byte that is not confirmed: it may be continued later, and must not contain gaps.
+ * Largest distance in bytes between the first byte that is not confirmed and the last one that was sent. Servers may carry out
+ * requests in any order, so after an interruption there can be gaps in this part of the file, and only there. It does not
+ * depend on options or the server, because the upload may have been started with others.
  */
-export async function writeAll(client: SftpClient, handle: Buffer, source: Readable, options: PipelineOptions): Promise<number> {
-  const { path, signal } = options
-  const limit = Math.max(1, Math.min(options.pending, Math.ceil(MAX_BYTES / client.writeLength)))
-  let position = options.offset
+export const WRITE_WINDOW = 4 * 1024 * 1024
+
+/** Writes a stream to an open file. */
+export class Upload {
+  readonly #client: SftpClient
+  readonly #handle: Buffer
+  readonly #o: PipelineOptions
+  #position: number
   /** Offsets of requests that are not confirmed, in file order. Those that failed stay. */
-  const unconfirmed = new Set<number>()
-  let pending = 0
-  let failure: unknown
-  let wake: (() => void) | undefined
-  const until = async (count: number) => {
-    while (pending > count && !failure) await new Promise<void>(resolve => { wake = resolve })
-    if (failure) throw failure
+  readonly #unconfirmed = new Set<number>()
+  /** Requests without an answer. */
+  #pending = 0
+  #failure: BackendError | undefined
+  #wake = (): void => {}
+
+  constructor(client: SftpClient, handle: Buffer, options: PipelineOptions) {
+    this.#client = client
+    this.#handle = handle
+    this.#o = options
+    this.#position = options.offset
   }
-  // A source that delivers nothing would keep the loop waiting.
-  const onAbort = () => { source.destroy(new BackendError('canceled')) }
-  if (signal?.aborted) onAbort()
-  signal?.addEventListener('abort', onAbort, { once: true })
-  try {
-    for await (const chunk of chunked(source, client.writeLength)) {
-      await until(limit - 1)
-      const offset = position
-      pending++
-      unconfirmed.add(offset)
-      client.write(handle, offset, chunk, { path, ...(signal && { signal }) }).then(() => { unconfirmed.delete(offset) }, e => { failure ??= e; source.destroy(e as Error) }).finally(() => { pending--; wake?.() })
-      position += chunk.length
+
+  /** Resolves with the number of bytes when the server has confirmed all of them. Call `settle` when it rejects. */
+  async send(source: Readable): Promise<number> {
+    const { path, signal, pending, offset: start } = this.#o
+    const client = this.#client
+    const limit = Math.max(1, pending)
+    // Also wakes a source that delivers nothing.
+    const fail = (e: unknown) => { this.#failure ??= toBackendError(e); source.destroy(this.#failure); this.#wake() }
+    const onAbort = () => fail(new BackendError('canceled'))
+    if (signal?.aborted) onAbort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      for await (const chunk of chunked(source, client.writeLength)) {
+        const offset = this.#position
+        await this.#until(() => this.#pending < limit)
+        this.#pending++
+        this.#unconfirmed.add(offset)
+        // Not cancelled by the signal: whether the server has carried it out matters even then.
+        client.write(this.#handle, offset, chunk, { path }).then(() => { this.#unconfirmed.delete(offset) }, fail).finally(() => { this.#pending--; this.#wake() })
+        this.#position += chunk.length
+      }
+      await this.#until(() => this.#pending === 0)
+      return this.#position - start
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
     }
-    await until(0)
-  } catch (e) {
-    // The server processes this after the writes that are still on the way.
-    const [end = position] = unconfirmed
-    client.fsetstat(handle, { size: end }).catch(() => {})
-    throw e
-  } finally {
-    signal?.removeEventListener('abort', onAbort)
   }
-  return position - options.offset
+
+  /**
+   * After a failure: waits for the answers to all writes and cuts the file before the first byte that is not confirmed.
+   * Never rejects.
+   */
+  async settle(late: AbortSignal): Promise<void> {
+    while (this.#pending) await this.#woken()
+    const end = this.#firstUnconfirmed
+    // Without a connection nobody can cut the file, and `late` somebody may have continued it. They know `WRITE_WINDOW`.
+    if (this.#client.failure || late.aborted || end === this.#position) return
+    // Not before all answers are there: servers that work in parallel would extend the file again behind the cut.
+    await this.#client.fsetstat(this.#handle, { size: end }).catch(() => {})
+  }
+
+  get #firstUnconfirmed(): number {
+    const [first = this.#position] = this.#unconfirmed
+    return first
+  }
+  #woken(): Promise<void> { return new Promise(resolve => { this.#wake = resolve }) }
+  async #until(condition: () => boolean): Promise<void> {
+    while (!this.#failure && !condition()) await this.#woken()
+    if (this.#failure) throw this.#failure
+  }
 }

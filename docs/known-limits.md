@@ -10,6 +10,8 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 
 ### Interrupted transfers
 
+> **Defect in uploads with SFTP, not corrected yet.** If you stop an SFTP upload and continue it later, the finished file can have a gap in the middle that contains wrong data, **and UploadDuck reports the upload as complete**. In a test with the server SFTPGo this happened in 1 of 30 stopped uploads. Do not continue stopped SFTP uploads for now: upload the file again and choose *Overwrite*. If you have continued one before, compare the file with the original or upload it again. Uploads that ran without being stopped are not affected.
+
 **On servers such as FTP, SFTP, SMB and WebDAV, an upload can replace the old file from the first byte.** It is normally written under its final name. If it is interrupted, an incomplete file lies there and the old one is gone.
 
 | Transfer | What an interruption leaves |
@@ -22,7 +24,7 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 
 What to do:
 
-- Continue the transfer in the window **Transfers**, or upload the file again.
+- Continue the transfer in the window **Transfers**, or upload the file again. With SFTP, only upload it again.
 - Turn on **Edit > Preferences > Transfers > Upload with temporary filename** if other people or programs read the files while you upload them, or if the old file must not be lost.
 - Do not write to the same file with the application and with `uduck` at the same time. Only the transfers of one program wait for each other.
 - When you remove a transfer from the list, UploadDuck deletes its temporary files and parts from the server. It tries this for up to a minute and does not ask for a password. If it does not succeed, they stay. For Amazon S3, a lifecycle rule for the bucket can delete incomplete uploads.

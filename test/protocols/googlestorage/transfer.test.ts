@@ -111,6 +111,14 @@ describe('upload', () => {
     expect(endless.destroyed).toBe(true)
     await vi.waitFor(() => expect(server.sessions.size).toBe(0))
   })
+  it('discards a session that was opened while the upload was canceled', async () => {
+    const controller = new AbortController()
+    // The server carries out the request, but nobody waits for the address of the session anymore.
+    server.before = r => { if (r.query.uploadType === 'resumable') controller.abort(); return undefined }
+    await expect(write('/b/x', randomBytes(CHUNK_SIZE + 1), { signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await vi.waitFor(() => expect(server.requests.filter(r => r.method === 'DELETE')).toHaveLength(1))
+    expect(server.sessions.size).toBe(0)
+  })
   it('applies access control lists only where they exist', async () => {
     server.addBucket('u', { uniform: true })
     const everyone = { entries: [{ kind: 'group', identifier: 'allUsers', role: 'READ' }] } as const
@@ -157,6 +165,21 @@ describe('upload in parts', () => {
     await mp().abort(second)
     expect(server.uploads.size).toBe(0)
     await expect(mp().listParts!(second)).rejects.toMatchObject({ code: 'not-found' })
+  })
+  it('discards a session that was opened while the upload was canceled', async () => {
+    const controller = new AbortController()
+    server.before = r => { if ('uploads' in r.query) controller.abort(); return undefined }
+    await expect(mp().create(file('/b/x'), { signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await vi.waitFor(() => expect(server.requests.filter(r => r.method === 'DELETE')).toHaveLength(1))
+    expect(server.uploads.size).toBe(0)
+  })
+  it('discards it also when the session is closed right after the cancellation', async () => {
+    const controller = new AbortController()
+    server.before = r => { if ('uploads' in r.query) controller.abort(); return undefined }
+    await expect(mp().create(file('/b/x'), { signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await session.close()
+    expect(server.requests.filter(r => r.method === 'DELETE')).toHaveLength(1)
+    expect(server.uploads.size).toBe(0)
   })
   it('detects damaged parts and changed files', async () => {
     const upload = await mp().create(file('/b/x'), {})

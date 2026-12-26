@@ -191,13 +191,11 @@ export class BoxUploads {
     const { size, signal, metadata } = options
     if (size === undefined) throw new BackendError('invalid-argument', 'The size of the file has to be known')
     const { existing, folder, name } = await this.#target(file, size, signal)
-    const session = await this.#client.json<BoxUploadSession>({
+    const session = await this.#client.create<BoxUploadSession>({
       method: 'POST', url: `${UPLOAD_URL}/files/${existing ? `${existing.id}/` : ''}upload_sessions`,
       json: { file_size: size, file_name: name, ...(!existing && { folder_id: folder }) }, ...(signal && { signal }),
-    })
-    // Parts go to the data centre that created the session.
-    const endpoint = session.session_endpoints?.upload_part
-    const url = endpoint && isBoxUrl(new URL(endpoint)) ? endpoint : `${UPLOAD_URL}/files/upload_sessions/${session.id}`
+    }, late => this.#client.send({ method: 'DELETE', url: sessionUrl(late), retries: 0 }))
+    const url = sessionUrl(session)
     const sha1 = sha1Of(options)
     if (!sha1) this.#hashes.set(session.id, new OrderedHash())
     return {
@@ -310,6 +308,12 @@ export class BoxUploads {
     const stored: RemoteItem = toItem(dirname(file.path), item)
     return { ref: refOf(stored), attributes: stored.attributes }
   }
+}
+
+/** Parts go to the data centre that created the session. */
+function sessionUrl(session: BoxUploadSession): string {
+  const endpoint = session.session_endpoints?.upload_part
+  return endpoint && isBoxUrl(new URL(endpoint)) ? endpoint : `${UPLOAD_URL}/files/upload_sessions/${session.id}`
 }
 
 function sha1Of(options: WriteOptions): string | undefined { return options.checksum?.algorithm === 'sha1' ? options.checksum.hash.toLowerCase() : undefined }

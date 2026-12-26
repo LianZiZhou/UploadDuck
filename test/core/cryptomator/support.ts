@@ -54,6 +54,26 @@ export const objectStore = (server: MemoryServer) => (f: SessionFeatures): Sessi
     mkdir: async (d, o) => server.nodes.has(d.path) ? f.stat(d) : f.mkdir!(d, o),
   }
 }
+/** Takes other spellings for the same name, like Windows and macOS do. */
+export const lenient = (server: MemoryServer) => (f: SessionFeatures): SessionFeatures => {
+  const plain = (name: string) => name.toLowerCase().replace(/\u200d/g, '').replace(/:.+$/, '').replace(/[. ]+$/, '')
+  const same = (a: string, b: string) => plain(a) === plain(b)
+  const real = <T extends { path: string }>(ref: T): T => {
+    let at = ''
+    for (const name of ref.path.split('/').slice(1)) at += '/' + ([...server.nodes.keys()].find(p => p.slice(0, p.lastIndexOf('/')) === at && same(p.slice(p.lastIndexOf('/') + 1), name))?.slice(at.length + 1) ?? name)
+    return { ...ref, path: at || '/' }
+  }
+  /** Answers in the spelling that was asked for. */
+  const named = <T extends { path: string }>(item: T, as: { path: string }): T => ({ ...item, path: as.path })
+  return {
+    ...f,
+    async *list(d, o) { const r = real(d); for await (const c of f.list(r, o)) yield c.map(i => ({ ...i, path: (d.path === '/' ? '' : d.path) + '/' + i.name })) },
+    stat: async (p, o) => named(await f.stat(real(p), o), p), read: (p, o) => f.read(real(p), o),
+    write: async (p, s, o) => { const r = await f.write!(real(p), s, o); return { ...r, ref: named(r.ref, p) } }, mkdir: async (p, o) => named(await f.mkdir!(real(p), o), p),
+    move: { ...f.move!, run: async (a, b, o) => named(await f.move!.run(real(a), real(b), o), b) }, copy: { ...f.copy!, run: async (a, b, o) => named(await f.copy!.run(real(a), real(b), o), b) },
+    delete: { ...f.delete!, run: (items, o) => f.delete!.run(items.map(real), o) },
+  }
+}
 /** Fails when an operation starts before the previous one has ended, which would break FTP connections. */
 export function exclusive(session: Session): Session {
   let busy = ''

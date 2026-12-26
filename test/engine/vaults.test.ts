@@ -312,21 +312,18 @@ describe('moving or copying an unlocked vault', () => {
     expect(await names(w, '/v')).toEqual(['a.txt', 'inner'])
   })
 
-  it('keeps a locked vault locked while a transfer reads it', async () => {
+  it('copies the stored files of a locked vault, even when it is opened meanwhile', async () => {
     await w.call('files.lockVault', w.id, folder('/v'))
-    const other = await h.connect()
+    const before = tree('/v')
     h.server('two').dir('/box')
     s.before = async op => { if (op === 'read') await new Promise(r => setTimeout(r, 150)) }
     await w.call('transfers.add', { kind: 'copy', host: testHost(), targetHost: testHost({ hostname: 'two' }), exists: 'overwrite', roots: [{ remote: folder('/v'), target: folder('/box/v') }] }, w.id)
-    await expect(w.call('files.unlockVault', w.id, folder('/v'))).rejects.toMatchObject({ code: 'locked' })
-    // Another window has a connection and keys of its own.
-    other.answer(passphrase('correct'))
-    expect(await names(other, '/v')).toEqual(['a.txt', 'inner'])
-    await until(() => expect(w.of('transfer.changed').at(-1)!.state).toBe('complete'))
-    expect(clear(h.server('two'))).toBe(false)
-    expect(h.server('two').nodes.has('/box/v/vault.cryptomator')).toBe(true)
     w.answer(passphrase('correct'))
     await w.call('files.unlockVault', w.id, folder('/v'))
+    expect(await names(w, '/v')).toEqual(['a.txt', 'inner'])
+    await until(() => expect(w.of('transfer.changed').at(-1)!.state).toBe('complete'))
+    expect(clear(h.server('two'))).toBe(false)
+    expect(tree('/box/v', h.server('two'))).toEqual(before)
   })
 
   it('is not decrypted by another window that has it open', async () => {

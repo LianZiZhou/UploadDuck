@@ -53,7 +53,7 @@ export function withSystemTrash(session: Session, moveToTrash: (path: string) =>
   return replaceFeatures(session, f => f.delete ? { ...f, delete: { ...f.delete, trash } } : f)
 }
 
-function replaceFeatures(session: Session, replace: (features: SessionFeatures) => SessionFeatures): Session {
+export function replaceFeatures(session: Session, replace: (features: SessionFeatures) => SessionFeatures): Session {
   return new Proxy(session, {
     get(target, key) {
       if (key === 'features') return replace(target.features)

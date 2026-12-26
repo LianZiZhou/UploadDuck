@@ -52,6 +52,12 @@ export interface SessionFeatures {
   // ---- modification (absent on read-only connections)
   /** Takes files of every size the provider accepts; splits the stream itself where one request is limited. */
   write?(file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult>
+  /**
+   * Only for servers that store blocks sent ahead in any order. An interrupted `write` leaves everything before the stored
+   * size minus this number of bytes as it was sent; behind that there may be gaps. A hard limit of the distance from the
+   * first byte that is not confirmed to the last one sent, not of the number of requests. Absent: stored in order.
+   */
+  writeWindow?: number
   mkdir?(directory: PathRef, options?: MkdirOptions): Promise<RemoteItem>
   /** Creates an empty file. The caller falls back to `write` with an empty stream. */
   touch?(file: PathRef, options?: WriteAttributes & OpOptions): Promise<RemoteItem>

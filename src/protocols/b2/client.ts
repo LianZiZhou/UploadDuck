@@ -5,6 +5,9 @@ import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
 import { B2Error, mapError, parseError } from './errors.ts'
 import type { B2Authorization } from './types.ts'
 
+/** Longest delay of closing, in ms. */
+const CLEAN_UP_TIME = 3000
+
 export interface CallOptions { signal?: AbortSignal; timeout?: number; retries?: number }
 
 /** Calls of the B2 native API. Account tokens expire after a day at the latest and are renewed on the fly. */
@@ -12,6 +15,7 @@ export class B2Client {
   readonly #http: HttpClient
   readonly #endpoint: string
   readonly #bodies = new WeakMap<HttpResponse, Buffer>()
+  readonly #cleanUps = new Set<Promise<void>>()
   #key: { id: string; secret: string } | undefined
   #authorization: B2Authorization | undefined
   #renewal: Promise<void> | undefined
@@ -57,7 +61,21 @@ export class B2Client {
     return this.#http.json<T>({ method: 'POST', noAuth: true, retries: 0, ...request })
   }
 
-  close(): void { this.#http.close() }
+  /** For the removal of unfinished files, which cost money until then. Closing waits a moment for `work`. */
+  cleanUp<T>(work: Promise<T>): Promise<T> {
+    const done = work.then(() => {}, () => {}).finally(() => { this.#cleanUps.delete(done) })
+    this.#cleanUps.add(done)
+    return work
+  }
+
+  async close(): Promise<void> {
+    if (this.#cleanUps.size) {
+      let timer: NodeJS.Timeout | undefined
+      await Promise.race([Promise.all(this.#cleanUps), new Promise(resolve => { timer = setTimeout(resolve, CLEAN_UP_TIME) })])
+      clearTimeout(timer)
+    }
+    this.#http.close()
+  }
 
   async #unauthorized(response: HttpResponse): Promise<boolean> {
     const body = await response.buffer(1024 * 1024)

@@ -53,6 +53,8 @@ export class BoxMock {
   mayPurge = true
   /** Answers waiting to replace the next matching ones. */
   readonly injected: { match: RegExp; status: number; headers?: Record<string, string>; code?: string; after?: boolean }[] = []
+  /** Sees every request before it is carried out. */
+  onRequest: ((line: string) => void) | undefined
   /** Refuses matching requests after the first `after` ones. */
   refuse: { match: RegExp; after: number; status: number; code: string } | undefined
   /** Bytes flipped on their way into the storage. */
@@ -105,6 +107,7 @@ export class BoxMock {
     if (!body) return
     this.log.push(`${request.method} ${host}${url.pathname}${url.search}`)
     const line = `${request.method} ${url.pathname}`
+    this.onRequest?.(line)
     const injected = this.injected.findIndex(i => i.match.test(line))
     const fault = injected < 0 ? undefined : this.injected.splice(injected, 1)[0]!
     try {

@@ -42,7 +42,9 @@ export async function startVersity(): Promise<Target> {
   const service = await launch(folder, {
     command: program('versitygw'), ports: [port],
     // NTFS has no extended attributes in the sense of the gateway, so they are kept in a second folder.
-    args: ['--access', credentials.username!, '--secret', credentials.password!, '--region', 'us-east-1', '--port', `127.0.0.1:${port}`, 'posix', '--sidecar', join(folder, 'sidecar'), '--versioning-dir', join(folder, 'versions'), join(folder, 'data')],
+    args: ['--access', credentials.username!, '--secret', credentials.password!, '--region', 'us-east-1', '--port', `127.0.0.1:${port}`,
+      // Otherwise every request costs a connection, and thousands of them all free ports of the computer.
+      '--keep-alive', 'posix', '--sidecar', join(folder, 'sidecar'), '--versioning-dir', join(folder, 'versions'), join(folder, 'data')],
   })
   return s3(port, service)
 }

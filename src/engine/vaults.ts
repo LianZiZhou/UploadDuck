@@ -1,8 +1,12 @@
 import type { Prompts } from '../core/auth/prompts.ts'
 import type { CredentialStore, Logger, OptionReader, PathRef, RemoteItem, Session, VaultInfo, VaultService } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
-import { basename, isDescendant } from '../core/util/paths.ts'
+import { MARKERS, storageOwners, vaultAbove, vaultAt } from '../core/cryptomator/approach.ts'
+import { basename, dirname, isDescendant } from '../core/util/paths.ts'
+import { vaultRequest } from './activities.ts'
 import { quoted } from './context.ts'
+import { replaceFeatures } from './capabilities.ts'
+import { statItem } from './tree.ts'
 import type { Remote } from './tree.ts'
 
 const SERVICE = 'Cryptomator'
@@ -14,9 +18,14 @@ export interface VaultAccessOptions {
   log: Logger
   /** Names the vault in the credential store. */
   account: (path: string) => string
+  /** The top of the server is a list of volumes, not a folder. */
+  volumesAtRoot?: boolean
   /** Transfers rely on this vault to stay locked. */
   held?: (path: string) => boolean
 }
+
+/** `check` throws when the paths of the items mean other files than before, because one of `vaults` was opened or locked. */
+export interface Watch { vaults: string[]; check(): void }
 
 /** Cryptomator vaults of one connection: detection, passphrases and what the user has decided about them. */
 export class VaultAccess {
@@ -26,17 +35,70 @@ export class VaultAccess {
   /** The user wants to see the encrypted files of these vaults. */
   readonly #declined = new Set<string>()
   readonly #unlocking = new Map<string, Promise<boolean>>()
+  /** About to be locked. */
+  readonly #closing = new Set<string>()
+  /** Folders that are no vaults and in none that nobody knows about. What lies directly in them needs no further look. */
+  readonly #plain = new Set<string>()
+  readonly #requests = new Set<{ vaults: string[]; abort(): void; ended: Promise<void> }>()
 
   constructor(o: VaultAccessOptions) { this.#o = o; this.service = o.service }
 
   /** Whether a listing shows a locked vault that should be opened without being asked to. */
   detected(directory: PathRef, items: RemoteItem[]): boolean {
     const { options, held } = this.#o
-    if (!options.getBoolean('cryptomator.enable', true) || this.service.find(directory.path) || !this.service.detect(directory, items)) return false
+    if (!options.getBoolean('cryptomator.enable', true) || this.service.find(directory.path)) return false
+    if (!this.service.detect(directory, items)) return false
+    this.#plain.delete(directory.path)
     if (!this.#known.has(directory.path)) this.#known.set(directory.path, 'locked')
     if (held?.(directory.path)) return false
     return options.getBoolean('cryptomator.vault.autodetect', true) && !this.#declined.has(directory.path)
   }
+
+  /** A complete listing has shown that the folder is no vault. */
+  passed(path: string): void { if (!this.#known.has(path) && !this.service.find(path)) this.#plain.add(path) }
+  /** Whether it is known if `path` leads into a vault. */
+  isCharted(path: string): boolean { return path === '/' || this.#plain.has(dirname(path)) || this.#view(path) !== undefined || this.service.find(path) !== undefined || !this.#searches }
+  get #searches(): boolean { return this.#o.options.getBoolean('cryptomator.enable', true) && this.#o.options.getBoolean('cryptomator.vault.autodetect', true) }
+
+  /**
+   * Looks for vaults that paths lead into which no listing vouches for, see `vaultAbove`. Returns the vaults around them that are
+   * locked. For what goes into a folder, pass the path of something in it.
+   */
+  async approach(remote: Remote, paths: string[]): Promise<PathRef[]> {
+    const found = new Map<string, PathRef>()
+    for (const path of new Set(paths)) {
+      if (!this.isCharted(path)) {
+        const above = await vaultAbove(path, ref => this.#look(remote, ref), f => this.#plain.has(f) || (f === '/' && this.#o.volumesAtRoot === true))
+        if (above) this.detected(above.folder, above.markers); else this.#plain.add(dirname(path))
+      }
+      const view = this.#view(path)
+      if (view && !view.unlocked) found.set(view.path, { path: view.path, type: 'directory' })
+    }
+    return [...found.values()]
+  }
+  /** The same for items that the index of the server has found: only storage folders and what is in them can be mistaken. */
+  async approachFound(remote: Remote, items: RemoteItem[]): Promise<void> {
+    if (!this.#searches) return
+    const owners = new Set(items.flatMap(i => [...storageOwners(i.path), ...MARKERS.includes(i.name) ? [dirname(i.path)] : []]))
+    for (const owner of owners) {
+      if (this.#plain.has(owner) || this.#known.has(owner) || this.service.find(owner)) continue
+      const vault = await vaultAt(owner, ref => this.#look(remote, ref))
+      if (vault) this.detected(vault.folder, vault.markers)
+    }
+  }
+  async #look(remote: Remote, ref: PathRef): Promise<RemoteItem | undefined> {
+    try { return await statItem(remote, ref) } catch (e) {
+      // A server that does not accept the name has no such file.
+      if (['not-found', 'access-denied', 'invalid-filename', 'unsupported'].includes(toBackendError(e).code)) return undefined
+      throw e
+    }
+  }
+  /** Rejects when deleting or moving these files would destroy a vault. Nothing may have been changed before. */
+  protect(remote: Remote, paths: string[]): Promise<void> {
+    return remote.use(s => this.service.protect(sourceOf(s).session, paths, { signal: remote.signal }))
+  }
+  /** The user has decided to see the encrypted files. */
+  isDeclined(vault: string): boolean { return this.#declined.has(vault) }
 
   /** Unlocked vaults that are one of `paths` or lie below them. */
   within(paths: string[]): string[] {
@@ -54,6 +116,71 @@ export class VaultAccess {
   /** Whether `path` is in a vault that was locked. Nothing readable may be stored there. */
   isLocked(path: string): boolean {
     return this.service.list().some(v => !v.unlocked && isDescendant(path, v.directory.path))
+  }
+
+  /** Whether the vault is open and is going to stay so. */
+  isOpen(vault: string): boolean { return this.service.find(vault) !== undefined && !this.#closing.has(vault) }
+  /** Vaults that are known to be locked and are one of `paths`, around one of them or below. */
+  lockedNear(paths: string[]): string[] {
+    return [...this.#known].flatMap(([vault, state]) => state === 'locked' && paths.some(p => p === vault || isDescendant(p, vault) || isDescendant(vault, p)) ? [vault] : [])
+  }
+
+  /** The vault around `path` and its present state. Vaults that nobody has come across yet are not known. */
+  #view(path: string): PathRef['vault'] {
+    const open = this.around(path)
+    if (open !== undefined) return { path: open, unlocked: true }
+    for (const [vault, state] of this.#known) if (state === 'locked' && isDescendant(path, vault)) return { path: vault, unlocked: false }
+    return undefined
+  }
+  /**
+   * Remembers what the paths of these items mean: what they did in the listing they are from, or else what they do now. A folder
+   * `d` in an open vault, for instance, has the path of the folder with all encrypted files. `target` receives files.
+   */
+  watch(items: PathRef[], target?: PathRef): Watch {
+    const seen = items.map(i => ({ item: i.path, view: i.vault ?? this.#view(i.path) }))
+    if (target) seen.push({ item: target.path, view: target.vault ?? this.#view(target.path) ?? (this.service.find(target.path) && { path: target.path, unlocked: true }) })
+    const expected = [...new Map(seen.flatMap(({ item, view }) => view ? [[JSON.stringify(view), { item, ...view }] as const] : [])).values()]
+    return {
+      vaults: expected.map(e => e.path),
+      check: () => {
+        for (const { item, path, unlocked } of expected) {
+          if (this.isOpen(path) === unlocked) continue
+          throw new BackendError('vault-failure', unlocked ? `The vault ${basename(path)} is not open anymore` : `The file ${basename(item)} does not exist any more.`, { path: item })
+        }
+      },
+    }
+  }
+  /** Whether the items look the same on this connection as where they were listed. */
+  matches(items: PathRef[]): boolean { try { this.watch(items).check(); return true } catch { return false } }
+
+  /** Carries out a request about watched items. It ends when their vault is locked or unlocked. */
+  async during<T>({ vaults, check }: Watch, run: () => Promise<T>): Promise<T> {
+    check()
+    if (!vaults.length) return run()
+    const controller = new AbortController()
+    const work = vaultRequest.run({ check, signal: controller.signal }, run)
+    const request = { vaults, abort: () => controller.abort(), ended: work.then(() => undefined, () => undefined) }
+    this.#requests.add(request)
+    try { return await work } catch (e) {
+      // Tells the reason instead of `canceled`.
+      if (controller.signal.aborted) check()
+      throw e
+    } finally { this.#requests.delete(request) }
+  }
+
+  /**
+   * Locks a vault when nothing works in it anymore: requests of windows are stopped after their present step, and so is what
+   * `stop` knows about. New ones are refused in the meantime.
+   */
+  async close(directory: PathRef, stop: () => Promise<void>): Promise<void> {
+    const { path } = directory
+    this.#closing.add(path)
+    try {
+      const running = [...this.#requests].filter(r => r.vaults.includes(path))
+      for (const r of running) r.abort()
+      await Promise.all([stop(), ...running.map(r => r.ended)])
+      this.lock(directory)
+    } finally { this.#closing.delete(path) }
   }
 
   /** Unlocked now, the files of a running transfer would change under its hands. */
@@ -81,7 +208,7 @@ export class VaultAccess {
       // Something may have started while the user was typing.
       this.#requireFree(path)
       try {
-        await remote.use(s => this.service.unlock(s, directory, passphrase, remote.signal))
+        await remote.use(s => this.service.unlock(sourceOf(s).session, directory, passphrase, remote.signal))
         this.#opened(path)
         return undefined
       } catch (e) {
@@ -111,13 +238,13 @@ export class VaultAccess {
     await secrets.setSecret(SERVICE, account(path), passphrase).catch((e: unknown) => log.warn('Cannot save the vault passphrase', { reason: toBackendError(e).message }))
   }
 
-  #opened(path: string): void { this.#known.set(path, 'unlocked'); this.#declined.delete(path) }
+  #opened(path: string): void { this.#plain.delete(path); this.#known.set(path, 'unlocked'); this.#declined.delete(path) }
 
   async create(remote: Remote, directory: PathRef, passphrase: string, save: boolean): Promise<VaultInfo> {
     if (!passphrase) throw new BackendError('invalid-argument', 'A vault needs a passphrase')
     this.#requireFree(directory.path)
     const format = this.#o.options.getNumber('cryptomator.vault.version', 8) === 7 ? 7 : 8
-    const info = await remote.use(s => this.service.create(s, directory, passphrase, { format, signal: remote.signal }), { retries: 0 })
+    const info = await remote.use(s => this.service.create(sourceOf(s).session, directory, passphrase, { format, signal: remote.signal }), { retries: 0 })
     this.#opened(directory.path)
     if (save) await this.#save(directory.path, passphrase)
     return info
@@ -150,19 +277,23 @@ export class VaultAccess {
     }
   }
 
-  /** Marks the folders that are vaults for the browser. */
-  mark(items: RemoteItem[]): RemoteItem[] {
+  /** Marks folders that are vaults, and items in vaults with the state in which they were seen. */
+  mark<T extends RemoteItem>(items: T[]): T[] {
     if (!this.#known.size) return items
     return items.map(item => {
-      const vault = this.#known.get(item.path)
-      return vault ? { ...item, attributes: { ...item.attributes, custom: { ...item.attributes.custom, vault } } } : item
+      const state = this.#known.get(item.path), vault = this.#view(item.path)
+      if (!state && !vault) return item
+      return { ...item, ...(vault && { vault }), ...(state && { attributes: { ...item.attributes, custom: { ...item.attributes.custom, vault: state } } }) }
     })
   }
 }
 
 /** Turns the `use` of a pool or task into one whose sessions show all vaults as they are stored, even unlocked ones. */
 export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T>): <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T> {
-  return (fn, options) => use(session => fn(service.unwrap(session)), options)
+  return (fn, options) => use(session => {
+    const { session: own, checks } = sourceOf(session), stored = service.unwrap(own)
+    return fn(checks.length ? whileOpen(stored, () => { for (const check of checks) check() }) : stored)
+  }, options)
 }
 
 /**
@@ -171,6 +302,27 @@ export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: 
  * not have the file.
  */
 export function whileOpen(session: Session, check: () => void): Session {
+  const watched = watch(session, check)
+  sources.set(watched, { session, check })
+  return watched
+}
+/** A session that takes note of the vaults in its listings, so that nothing readable is added to one that nobody has opened. */
+export function noticing(session: Session, vaults: VaultAccess): Session {
+  const watched = replaceFeatures(session, f => ({
+    ...f, async *list(directory, options) { for await (const items of f.list(directory, options)) { vaults.detected(directory, items); yield items } },
+  }))
+  sources.set(watched, { session })
+  return watched
+}
+/** The vault service knows its sessions, but not those that are watched. */
+const sources = new WeakMap<Session, { session: Session; check?: () => void }>()
+function sourceOf(session: Session): { session: Session; checks: (() => void)[] } {
+  const checks: (() => void)[] = []
+  for (let source; (source = sources.get(session)); session = source.session) if (source.check) checks.push(source.check)
+  return { session, checks }
+}
+
+function watch(session: Session, check: () => void): Session {
   const guarded = <T extends object>(target: T): T => new Proxy(target, {
     get(t, key) {
       const value = Reflect.get(t, key, t) as unknown

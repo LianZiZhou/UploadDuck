@@ -43,6 +43,8 @@ interface Progress {
 }
 
 const MAX_CORRECTIONS = 5
+/** Longest delay of closing, in ms. */
+const CLEAN_UP_TIME = 3000
 
 /**
  * Connection to Amazon S3 or a compatible store. This class signs and sends requests, finds the region of buckets and corrects
@@ -68,6 +70,7 @@ export class S3Session extends BaseSession implements S3Access {
   readonly #aclsDisabled = new Map<string, Promise<boolean>>()
   /** Buckets that charge this account instead of their owner. */
   readonly #charging = new Set<string>()
+  readonly #cleanUps = new Set<Promise<void>>()
   /** Server time minus local time in ms. */
   #skew = 0
   /** Cleared when the server does not know the DeleteObjects request. */
@@ -168,7 +171,15 @@ export class S3Session extends BaseSession implements S3Access {
     this.#features = this.createFeatures()
   }
 
+  /** For the removal of unfinished uploads, which cost money until then. Closing the session waits a moment for `work`. */
+  cleanUp<T>(work: Promise<T>): Promise<T> {
+    const done = work.then(() => {}, () => {}).finally(() => { this.#cleanUps.delete(done) })
+    this.#cleanUps.add(done)
+    return work
+  }
+
   protected async shutdown(): Promise<void> {
+    if (this.#cleanUps.size) await within(CLEAN_UP_TIME, Promise.all(this.#cleanUps))
     this.#cdn?.close()
     this.#cdn = undefined
     this.#http?.close()
@@ -443,6 +454,13 @@ export class S3Session extends BaseSession implements S3Access {
     } while (token)
     return buckets
   }
+}
+
+/** Waits for `work`, but not longer than `ms`. */
+async function within(ms: number, work: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, ms) })])
+  clearTimeout(timer)
 }
 
 /**

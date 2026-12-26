@@ -30,8 +30,8 @@ export interface Server {
   readonly vaults: VaultAccess
   /** Whether a listing shows that the folder is a vault, which is unlocked then. */
   detected(folder: PathRef, items: RemoteItem[]): Promise<boolean>
-  /** Files and folders that match a pattern, sorted by path. */
-  expand(target: Target): Promise<RemoteItem[]>
+  /** Files and folders that match a pattern, sorted by path. Unlocks the vaults on the way, and with `inside` those that match. */
+  expand(target: Target, options?: { inside?: boolean }): Promise<RemoteItem[]>
   close(): Promise<void>
 }
 
@@ -53,7 +53,6 @@ export function createServer(context: Context, { target, credentials, transcript
   const vaults = new VaultAccess({
     service: createVaultService({ preferences: { ...options, set: preferences.set }, log }), secrets: context.credentials, options, log, account: path => hostToUrl(host, descriptor, path),
   })
-  const vaultPrompts = createVaultPrompts(prompts, terminal, context.env.UDUCK_VAULT_PASSPHRASE)
   const factory = sessions.scoped({ prompts, transcript, ...(credentials && { initial: { host, credentials } }) })
   const size = given.parallel === undefined ? 1 : Math.max(1, preferences.getNumber('queue.connections.limit', 5))
   const pool = createSessionPool({
@@ -93,7 +92,8 @@ export function createServer(context: Context, { target, credentials, transcript
   }
 
   async function unlock(folder: PathRef): Promise<void> {
-    if (!await vaults.unlock(remote, folder, vaultPrompts)) throw new BackendError('login-canceled', `The vault ${basename(folder.path)} is locked`)
+    // The passphrase of the environment is tried once for every vault.
+    if (!await vaults.unlock(remote, folder, createVaultPrompts(prompts, terminal, context.env.UDUCK_VAULT_PASSPHRASE))) throw new BackendError('login-canceled', `The vault ${basename(folder.path)} is locked`)
   }
   /** Unlocks the vault of the command line, if `path` is in it. */
   async function unlockGiven(path: string): Promise<void> {
@@ -118,13 +118,15 @@ export function createServer(context: Context, { target, credentials, transcript
   }
   /**
    * Vaults keep their contents in a folder `d` (and `m`). A folder with this name in a path may be that one, or one of the
-   * user in the vault. Only the latter makes sense, and what is stored in the former would not be encrypted.
+   * user in the vault. Only the latter makes sense: what is stored in the former would not be encrypted, and whoever deletes it
+   * destroys the vault. Some servers ignore case, and those with Windows also dots and spaces at the end.
    */
   async function enterStorage(path: string): Promise<void> {
     if (!searching) return
-    for (const { index } of path.matchAll(/\/[dm](?=\/|$)/g)) if (await enter(ref(path.slice(0, index) || '/', 'directory'))) return
+    for (const { index } of path.matchAll(/\/[dm][. ]*(?=\/|$)/gi)) if (await enter(ref(path.slice(0, index) || '/', 'directory'))) return
   }
-  /** The clear-text path does not exist on the server, but the folder of the vault above it does. */  async function enterAbove(path: string): Promise<boolean> {
+  /** The clear-text path does not exist on the server, but the folder of the vault above it does. */
+  async function enterAbove(path: string): Promise<boolean> {
     if (!searching) return false
     for (let folder = path; ; folder = dirname(folder)) {
       const found = folder === '/' ? makeItem('/', 'directory') : await optional(ref(folder, 'directory'))
@@ -167,7 +169,7 @@ export function createServer(context: Context, { target, credentials, transcript
       return true
     },
 
-    async expand({ pattern, folder }) {
+    async expand({ pattern, folder }, { inside = false } = {}) {
       const segments = (pattern!.startsWith('/') ? pattern! : await absolute(pattern)).split('/').slice(1)
       const first = segments.findIndex(hasWildcard)
       let found = [await server.find('/' + segments.slice(0, first).map(unescapeLiterals).join('/'), { folder: true, inside: true })]
@@ -175,11 +177,15 @@ export function createServer(context: Context, { target, credentials, transcript
         const matches = nameMatcher(segments[i]!, descriptor.caseSensitive), last = i === segments.length - 1
         const next: RemoteItem[] = []
         for (const parent of found) {
-          for (const item of await listFolder(remote, parent)) if (matches(item.name) && ((last && !folder) || isFolder(item) || item.linkTargetType === 'directory')) next.push(current(item))
+          let items = await listFolder(remote, parent)
+          // The names in a vault only mean something when it is open. Its folder `d` holds all files.
+          if (await server.detected(parent, items)) items = await listFolder(remote, parent)
+          for (const item of items) if (matches(item.name) && ((last && !folder) || isFolder(item) || item.linkTargetType === 'directory')) next.push(current(item))
         }
         found = next
       }
       if (!found.length) throw new BackendError('not-found', 'Nothing matches the pattern', { path: unescapeLiterals(pattern!) })
+      if (inside) for (const item of found) if (isFolder(item) || item.linkTargetType === 'directory') await enter(item)
       return found.sort((a, b) => a.path < b.path ? -1 : 1)
     },
 

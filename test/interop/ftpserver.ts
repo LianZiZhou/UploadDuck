@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { delimiter, dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
+import tls from 'node:tls'
 import { createCertificate } from './certificates.ts'
 import { program, run } from './install.ts'
 import { dataFolder, freePorts, launch } from './process.ts'
@@ -9,6 +10,14 @@ import type { Target } from './target.ts'
 /** Java is not downloaded; an installed one is used. */
 export const java = (process.env.PATH ?? '').split(delimiter).map(p => join(p, process.platform === 'win32' ? 'java.exe' : 'java')).find(p => existsSync(p))
 if (!java) console.warn('Java is missing: tests with Apache FtpServer, Tomcat and Jackrabbit are skipped')
+
+function greeted(port: number): Promise<boolean> {
+  return new Promise(done => {
+    const socket = tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false })
+    const end = (ok: boolean) => { socket.destroy(); done(ok) }
+    socket.once('data', () => end(true)).once('error', () => end(false)).setTimeout(5000, () => end(false))
+  })
+}
 
 /** Apache MINA FtpServer: the listing formats and commands of a server that is not written in Go or Python. */
 export async function startFtpServer(protocol: 'ftp' | 'ftps', implicit = false): Promise<Target> {
@@ -39,6 +48,8 @@ export async function startFtpServer(protocol: 'ftp' | 'ftps', implicit = false)
   const libraries = join(home, 'common', 'lib')
   const service = await launch(folder, {
     command: java!, ports: [port],
+    // Right after the start this server may send its greeting before the TLS handshake is complete, which no client accepts.
+    ...(implicit && { ready: () => greeted(port) }),
     args: ['-XX:-UsePerfData', `-Djava.io.tmpdir=${folder}`, `-Duser.home=${folder}`, '-cp', [join(home, 'common', 'classes'), ...readdirSync(libraries).filter(n => n.endsWith('.jar')).map(n => join(libraries, n))].join(delimiter), 'org.apache.ftpserver.main.CommandLine', join(folder, 'server.xml')],
   })
   return {

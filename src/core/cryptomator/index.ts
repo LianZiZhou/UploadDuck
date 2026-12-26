@@ -6,6 +6,7 @@ import type { VaultInfo, VaultService } from '../contracts/services.ts'
 import type { OpOptions, Session } from '../contracts/session.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { isDescendant, isFolder, joinPath } from '../util/paths.ts'
+import { counterpart, findThreat, isStored, lookWith, MARKERS, vaultAt } from './approach.ts'
 import { DEFAULT_THRESHOLD, parseConfig, sealConfig } from './config.ts'
 import type { CipherCombo } from './config.ts'
 import { layout6, layout7 } from './layout.ts'
@@ -26,19 +27,13 @@ export interface VaultServiceDependencies {
   log?: Logger
 }
 
-const CONFIG = 'vault.cryptomator'
-const MASTERKEY = 'masterkey.cryptomator'
-const UVF = 'vault.uvf'
-const MARKERS = [CONFIG, MASTERKEY, UVF]
+const [MASTERKEY, CONFIG, UVF] = MARKERS as [string, string, string]
 /** Property of protocols whose servers cannot store a vault. */
 const CREATE = 'cryptomator.vault.create'
 /** Version in the masterkey file since the format is part of the vault configuration. */
 const VERSION_IN_CONFIG = 999
 /** Reported for the Unified Vault Format, whose own count of versions has started again. */
 const FORMAT_UVF = 1
-/** What belongs directly into the folder of a vault. */
-const STORED = /^(d|m|(masterkey|vault)\.cryptomator.*|vault\.uvf)$/
-
 /** Names a vault in the preferences without telling where it is. */
 function placeOf(host: Host, path: string): string {
   return createHash('sha256').update(JSON.stringify([host.protocol, host.hostname, host.port, host.username ?? '', path])).digest('hex').slice(0, 32)
@@ -52,30 +47,38 @@ export function createVaultService(dependencies: VaultServiceDependencies = {}):
   const { preferences, log } = dependencies
   const vaults = new Map<string, Vault>()
   const locked = new Map<string, VaultInfo>()
+  /** Vaults that have been seen, but not opened. */
+  const seen = new Set<string>()
   /** Seed digests when there are no preferences to keep them in. */
   const pins = new Map<string, string>()
   const inner = new WeakMap<Session, Session>()
   const wrapped = new WeakMap<Session, Session>()
 
   const info = (v: Vault): VaultInfo => ({ directory: v.directory, format: v.format, unlocked: true })
-  const ioOf = (session: Session): Io => { const s = inner.get(session) ?? session; return { features: s.features, concurrent: s.concurrent } }
+  const bare = (session: Session) => inner.get(session) ?? session
+  const ioOf = (session: Session): Io => { const s = bare(session); return { features: s.features, concurrent: s.concurrent } }
   const registry: Registry = {
     at(path) {
       for (const vault of vaults.values()) if (vault.contains(path)) return vault
       return undefined
     },
     unlocked: () => [...vaults.values()],
-    guard(path) {
-      for (const vault of locked.keys()) {
-        if (!isDescendant(path, vault)) continue
-        const [first = ''] = path.slice(vault === '/' ? 1 : vault.length + 1).split('/')
-        if (!STORED.test(first)) throw vaultFailure('The vault is locked. Unlock it before you add files.', { path })
+    async guard(features, path, options) {
+      for (const vault of [...vaults.keys(), ...locked.keys(), ...seen]) {
+        const place = counterpart(path, vault)
+        if (place === undefined || isStored(path.slice(place === '/' ? 1 : place.length + 1))) continue
+        // In another spelling it can be another folder, which only the server knows.
+        if (place === vault || await vaultAt(place, lookWith(features, options))) throw vaultFailure('The vault is locked. Unlock it before you add files.', { path })
       }
+    },
+    async protect(features, paths, options) {
+      const path = await findThreat(paths, [...vaults.keys()], lookWith(features, options))
+      if (path !== undefined) throw new BackendError('unsupported', 'This is not possible inside of a vault.', { path })
     },
     removed(path) {
       const gone = (vault: string) => vault === path || isDescendant(vault, path)
       for (const [known, vault] of vaults) if (gone(known)) { vaults.delete(known); vault.retire() }
-      for (const known of [...locked.keys()]) if (gone(known)) locked.delete(known)
+      for (const known of [locked, seen]) for (const vault of [...known.keys()]) if (gone(vault)) known.delete(vault)
     },
   }
 
@@ -83,6 +86,7 @@ export function createVaultService(dependencies: VaultServiceDependencies = {}):
     vaults.get(vault.directory.path)?.retire()
     vaults.set(vault.directory.path, vault)
     locked.delete(vault.directory.path)
+    seen.delete(vault.directory.path)
     return info(vault)
   }
   function lock(path: string): void {
@@ -94,7 +98,7 @@ export function createVaultService(dependencies: VaultServiceDependencies = {}):
   }
   function rejectNested(directory: PathRef): void {
     const outer = registry.at(directory.path)
-    if (outer && outer.directory.path !== directory.path) throw new BackendError('unsupported', 'Vaults inside of vaults are not supported.', { path: directory.path })
+    if ((outer && outer.directory.path !== directory.path) || registry.unlocked().some(v => isDescendant(v.directory.path, directory.path))) throw new BackendError('unsupported', 'Vaults inside of vaults are not supported.', { path: directory.path })
   }
 
   /** Rejects metadata that lacks a seed seen before: it was replaced by an older or a forged version. */
@@ -142,17 +146,22 @@ export function createVaultService(dependencies: VaultServiceDependencies = {}):
 
   return {
     wrap(session) {
-      if (inner.has(session)) return session
-      let wrapper = wrapped.get(session)
+      const raw = bare(session)
+      let wrapper = wrapped.get(raw)
       if (!wrapper) {
-        wrapper = wrapSession(session, registry)
-        wrapped.set(session, wrapper)
-        inner.set(wrapper, session)
+        wrapper = wrapSession(raw, registry)
+        wrapped.set(raw, wrapper)
+        inner.set(wrapper, raw)
       }
       return wrapper
     },
-    unwrap: session => inner.get(session) ?? session,
-    detect: (directory, items) => !registry.at(directory.path) && items.some(i => i.type === 'file' && MARKERS.includes(i.name)),
+    unwrap: bare,
+    protect: (session, paths, options) => registry.protect(session.features, paths, options),
+    detect(directory, items) {
+      const found = !registry.at(directory.path) && items.some(i => i.type === 'file' && MARKERS.includes(i.name))
+      if (found) seen.add(directory.path)
+      return found
+    },
     unlock(session, directory, passphrase, signal) {
       return located(directory.path, async () => {
         rejectNested(directory)
@@ -176,7 +185,7 @@ export function createVaultService(dependencies: VaultServiceDependencies = {}):
         for await (const items of io.features.list(directory, signalOf(options))) {
           if (items.some(i => MARKERS.includes(i.name))) throw new BackendError('conflict', 'The folder already contains a vault.')
           // They would stay as they are, but nobody could see them in the vault. What an interrupted attempt has left does no harm.
-          if (items.some(i => !STORED.test(i.name))) throw new BackendError('conflict', 'The folder is not empty. Create the vault in a new folder and move the files into it.')
+          if (items.some(i => !isStored(i.name))) throw new BackendError('conflict', 'The folder is not empty. Create the vault in a new folder and move the files into it.')
         }
         const keys = newMasterKeys()
         const config: { cipherCombo: CipherCombo; shorteningThreshold: number } = { cipherCombo: format === 8 ? 'SIV_GCM' : 'SIV_CTRMAC', shorteningThreshold: DEFAULT_THRESHOLD }

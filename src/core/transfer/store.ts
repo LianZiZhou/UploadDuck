@@ -16,7 +16,7 @@ import type { Origin } from './origins.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt, sourceKey, uploadRecordPath } from './run.ts'
-import { Samples } from './samples.ts'
+import { SAMPLE, Samples } from './samples.ts'
 import { defaultAttributes } from './settings.ts'
 import { meter } from './streams.ts'
 
@@ -34,6 +34,10 @@ export interface UploadState extends Partial<ResumeRecord> {
   before: Pick<Facts, 'size' | 'modified'> | null
   /** The previous version was moved away. */
   archived?: boolean
+  /** Where the file was continued last. Everything in front of this position is stored. */
+  intact?: number
+  /** Parts in which gaps may have been when the file was continued. */
+  seams?: [number, number][]
   savedAt: number
 }
 
@@ -63,6 +67,9 @@ interface Job {
   hash: Checksum | undefined
   /** What was compared with the stored part of the file. */
   samples: Samples | undefined
+  /** See `UploadState`. */
+  intact: number
+  seams: [number, number][]
 }
 
 /** Uploads one file: in parts when the server offers that, otherwise as one stream that is continued after failures. */
@@ -98,7 +105,8 @@ function changedError({ way, local, remote }: Unit, cause?: unknown): BackendErr
 /** A state that another version of the program has written is none. */
 export async function readState(record: JsonFile<UploadState>): Promise<UploadState | undefined> {
   const state = await record.read()
-  return state && [state.source, state.target, state.path].every(v => typeof v === 'string') && (state.parts === undefined || Array.isArray(state.parts)) ? state : undefined
+  return state && [state.source, state.target, state.path].every(v => typeof v === 'string') && (state.parts === undefined || Array.isArray(state.parts))
+    && (state.seams === undefined || Array.isArray(state.seams)) ? state : undefined
 }
 
 async function prepare(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<Job> {
@@ -112,6 +120,7 @@ async function prepare(run: Run, unit: Unit, file: FileProgress, origin: Origin)
   const job: Job = {
     run, unit, file, origin, target, size, record, saved: valid ? found : undefined, before: unit.existing ?? null, written: undefined, begun: false, atOnce: false,
     archived: !!valid && (!found.before || !!found.archived), refused: false, hash: undefined, samples: undefined,
+    intact: (valid && found.intact) || 0, seams: (valid && found.seams) || [],
   }
   if (found) run.uploads.add(localBasename(record.path))
   if (found?.upload && own && !valid) await abandon(job, found.upload)
@@ -255,15 +264,34 @@ async function storedFile(job: Job, session: Session, file: PathRef): Promise<Wr
   return { ref: refOf(now), attributes: now.attributes }
 }
 
-/** How much of the file an interrupted attempt or another program has stored. */
-async function storedBytes(job: Job, session: Session, source: UploadSource, written: PathRef): Promise<number> {
+/**
+ * Where a file that an interrupted attempt or another program has begun can be continued. Servers that store blocks in any
+ * order may have left gaps in front of the end, which neither the size nor the last bytes show.
+ */
+async function resumeAt(job: Job, session: Session, source: UploadSource, written: PathRef): Promise<number> {
   const { run, unit, target, saved, size } = job, now = (await look(session, written, run.signal))?.attributes
   const before = saved ? saved.before : unit.existing
   if (!now?.size || now.size > size!) return 0
   // The attempt may have failed before it touched the previous version, which must not become the beginning of the new one.
   if (written === target && before && !job.archived && unit.decision !== 'append' && now.size === before.size && (now.modified === undefined || now.modified === before.modified)) return 0
+  const window = session.features.writeWindow ?? 0
+  // Going back again and again would lose ground when the connection always breaks early.
+  const length = Math.max(0, now.size - window, job.intact <= now.size ? job.intact : 0)
   job.samples ??= new Samples(written, source, run.signal)
-  return job.samples.beginning(session, now.size)
+  job.samples.forgetEnds()
+  const start = await job.samples.beginning(session, length)
+  if (start && window) {
+    const end = Math.min(size!, now.size + SAMPLE), last = job.seams.at(-1)
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end); else job.seams.push([start, end])
+  }
+  job.intact = start
+  return start
+}
+
+/** Whether the places at which the file was continued are right now. Requests of a broken connection can arrive late and damage them. */
+async function seamsHold({ run, seams, samples }: Job, session: Session): Promise<boolean> {
+  for (const [from, to] of seams) if (await samples!.same(session, from, to) !== true) return false
+  return true
 }
 
 // ---- one stream
@@ -283,13 +311,19 @@ async function writeStream(job: Job): Promise<WriteResult | undefined> {
     const resumable = size !== undefined && size >= RESUMABLE && run.deps.resumeSupported(session.host.protocol)
     const written = destination(job, session, append && resumable)
     let demanded: number | undefined
-    while (!result) {
-      let start = demanded ?? (resumable && !refused && (append || n || job.saved) ? await storedBytes(job, session, source, written) : 0)
+    while (!result || !await seamsHold(job, session)) {
+      if (result) {
+        run.deps.log.warn('A continued upload was damaged on the server and starts over', { path: target.path })
+        result = undefined
+        refused = true
+      }
+      let start = demanded ?? (resumable && !refused && (append || n || job.saved) ? await resumeAt(job, session, source, written) : 0)
       if (start > (size ?? 0)) start = 0
+      if (!start) { job.intact = 0; job.seams = [] }
       durable = Math.max(durable, start)
       file.reset(start)
       const options = await writeOptions(job, session)
-      if (resumable) await remember(job, {})
+      if (resumable) await remember(job, { intact: start, seams: job.seams })
       if (start && start === size) {
         const item = await features.stat(written, { signal: run.signal })
         result = { ref: refOf(item), attributes: item.attributes }
@@ -307,7 +341,7 @@ async function writeStream(job: Job): Promise<WriteResult | undefined> {
         job.atOnce = !start
         if (hasher) job.hash = { algorithm, hash: hasher.digest() }
       } catch (e) {
-        const next = continuation(toBackendError(e), start)
+        const next = continuation(toBackendError(e), start, !!session.features.writeWindow)
         if (next === undefined || next === start) throw e
         demanded = next
         refused ||= next === 0
@@ -317,12 +351,16 @@ async function writeStream(job: Job): Promise<WriteResult | undefined> {
   }), { position: () => durable })
 }
 
-/** Other offset to try after a refusal: servers may not support appending, vaults only at the end of an encrypted chunk. */
-function continuation(e: BackendError, start: number): number | undefined {
+/**
+ * Other offset to try after a refusal: servers may not support appending, or not `within` the present file, and vaults only
+ * at the end of an encrypted chunk.
+ */
+function continuation(e: BackendError, start: number, within: boolean): number | undefined {
   if (!start) return undefined
   const demanded = e.code === 'conflict' ? /^resume:(\d+)$/.exec(String(e.status))?.[1] : undefined
-  if (demanded !== undefined) return Number(demanded)
-  return e.code === 'unsupported' || e.code === 'invalid-argument' ? 0 : undefined
+  // Behind the position that was asked for there may be gaps.
+  if (demanded !== undefined) return Number(demanded) <= start ? Number(demanded) : 0
+  return ['unsupported', 'invalid-argument', ...within ? ['conflict', 'access-denied', 'interoperability'] : []].includes(e.code) ? 0 : undefined
 }
 
 // ---- parts
@@ -480,12 +518,17 @@ async function matches(job: Job, reported: Checksum): Promise<boolean> {
 /** Whether the existing target is what an interrupted upload of this very file has left there. */
 export async function isUnfinished(run: Run, unit: Unit, origin: Origin): Promise<boolean> {
   const target = unit.target ?? unit.remote, { size, modified } = unit.source, stored = unit.existing?.size
-  if (size === undefined || stored === undefined || stored >= size) return false
+  // The full size proves nothing: the record is deleted when a file is complete.
+  if (size === undefined || stored === undefined || stored > size) return false
   const state = await readState(new JsonFile<UploadState>(uploadRecordPath(run, target.path), run.deps.log))
   if (state?.path !== target.path || state.source !== sourceKey(run, unit) || state.size !== size || state.modified !== modified) return false
   // Somebody may have replaced the file since.
   let samples: Samples | undefined
-  return !stored || await attempt(run, () => origin.use(run.signal, (session, source) => (samples ??= new Samples(target, source, run.signal)).beginning(session, stored))) > 0
+  return !stored || attempt(run, () => origin.use(run.signal, async (session, source) => {
+    const intact = stored - (session.features.writeWindow ?? 0)
+    samples ??= new Samples(target, source, run.signal)
+    return intact > 0 ? await samples.beginning(session, intact) > 0 : await samples.same(session, 0, stored, true) === true
+  }))
 }
 
 /** Short stable name for the temporary copy of a file. */

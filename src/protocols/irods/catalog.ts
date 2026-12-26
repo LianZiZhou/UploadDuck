@@ -115,15 +115,20 @@ export class Catalog {
     return row.COLL_TYPE === LINK ? makeItem(row.COLL_NAME, 'symlink', attributes, { linkTarget: row.COLL_INFO1, linkTargetType: 'directory' }) : makeItem(row.COLL_NAME, 'directory', attributes)
   }
 
-  /** Describes the newest intact replica, or the newest one when none is intact. Locked ones still have the previous contents. */
+  /**
+   * Describes the newest intact replica; locked ones still have the previous contents. When there is neither, the file is
+   * incomplete. Its date is that of the interruption and must not be shown: a synchronisation would take the rest for a
+   * newer version, and replace the original with it.
+   */
   #file(directory: string, replicas: Replica[]): RemoteItem {
     const [good, locked] = [replicas.filter(r => r.DATA_REPL_STATUS === GOOD), replicas.filter(isLocked)]
     const best = (good.length ? good : locked.length ? locked : replicas).reduce((a, b) => Number(b.DATA_MODIFY_TIME) > Number(a.DATA_MODIFY_TIME) ? b : a)
     const path = joinPath(directory, best.DATA_NAME)
     const checksum = parseChecksum(best.DATA_CHECKSUM)
-    const size = good.length || locked.length ? Number(best.DATA_SIZE) : this.#usable(path, Number(best.DATA_SIZE))
+    const complete = good.length + locked.length > 0
+    const size = complete ? Number(best.DATA_SIZE) : this.#usable(path, Number(best.DATA_SIZE))
     return makeItem(path, 'file', {
-      ...(size !== undefined && { size }), ...times(best.DATA_CREATE_TIME, best.DATA_MODIFY_TIME), ...this.#owner(best.DATA_OWNER_NAME, best.DATA_OWNER_ZONE),
+      ...(size !== undefined && { size }), ...times(best.DATA_CREATE_TIME, complete ? best.DATA_MODIFY_TIME : ''), ...this.#owner(best.DATA_OWNER_NAME, best.DATA_OWNER_ZONE),
       ...(checksum && { checksum }),
       custom: {
         'irods.replicas': String(replicas.length), 'irods.status': STATUS[best.DATA_REPL_STATUS] ?? best.DATA_REPL_STATUS, 'irods.resource': best.DATA_RESC_HIER,

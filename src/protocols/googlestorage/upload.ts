@@ -111,15 +111,20 @@ async function* prepend(first: Buffer[], rest: AsyncIterable<Buffer>): AsyncGene
 /** Resumable upload session: continues after connection failures with the first byte that the server has not stored. */
 async function uploadInSession(api: StorageApi, target: Location, chunks: AsyncGenerator<Buffer>, o: UploadSettings, options: WriteOptions): Promise<ObjectResource> {
   const { signal } = options
-  const start = (acl: AclParameters) => api.send({
-    method: 'POST', url: uploadUrl(target.bucket), buckets: [target.bucket], ...withSignal(signal),
+  const sessionOf = (response: HttpResponse): UploadSession => {
+    const location = response.header('location')
+    if (!location) throw new BackendError('interoperability', 'The server did not return the address of the upload session')
+    return new UploadSession(api, new URL(location, api.origin), signal)
+  }
+  const start = (acl: AclParameters) => api.repeat(() => api.send({
+    method: 'POST', url: uploadUrl(target.bucket), buckets: [target.bucket], retries: 0, ...withSignal(signal),
+    // Canceled in this moment, the session exists although its address has not arrived yet.
+    late: async response => { await response.discard(); sessionOf(response).cancel() },
     query: { uploadType: 'resumable', name: target.key, ...acl.query, fields: OBJECT_FIELDS },
     headers: { 'x-upload-content-type': o.settings.contentType }, json: { ...o.settings, ...acl.settings, name: target.key },
-  })
+  }), signal)
   const response = o.acl ? await api.withAcl(target.bucket, () => start(aclParameters(o.acl)), () => start(aclParameters(undefined))) : await start(aclParameters(undefined))
-  const location = response.header('location')
-  if (!location) throw new BackendError('interoperability', 'The server did not return the address of the upload session')
-  const session = new UploadSession(api, new URL(location, api.origin), signal)
+  const session = sessionOf(response)
   try {
     const hasher = createHasher('crc32c')
     let size = 0

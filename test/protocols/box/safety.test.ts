@@ -133,6 +133,23 @@ it('repeats a commit that the server could not carry out', async () => {
   expect(sha1(mock.at('/large.bin')!.versions[0]!.data)).toBe(sha1(data))
 })
 
+it('discards a session that was opened while the upload was canceled', async () => {
+  // Too large for a single request. The content is not read before there is a session.
+  const size = 60_000_000
+  mock.file('/old.bin', 'old')
+  for (const [i, start] of [
+    (signal: AbortSignal) => f.multipart!.create(file('/new.bin'), { size, signal }),
+    (signal: AbortSignal) => f.write!(file('/old.bin'), bufferStream('x'), { size, signal }),
+  ].entries()) {
+    const abort = new AbortController()
+    // The server carries out the request, but nobody waits for the id of the session anymore.
+    mock.onRequest = line => { if (/^POST .*upload_sessions$/.test(line)) abort.abort() }
+    await expect(start(abort.signal)).rejects.toMatchObject({ code: 'canceled' })
+    await expect.poll(() => mock.count(/^DELETE .*upload_sessions/)).toBe(i + 1)
+    expect([mock.count(/^POST .*upload_sessions$/), mock.sessions.size]).toEqual([i + 1, 0])
+  }
+})
+
 it('stops waiting for a login in the browser when it is canceled', async () => {
   const session = await open({ oauth: { refresh: () => new Promise<never>(() => {}) } })
   mock.token = 'other'

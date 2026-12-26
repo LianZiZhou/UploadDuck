@@ -1,5 +1,6 @@
 import type { DeleteFeature, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
+import { untilAborted } from '../../core/session/gate.ts'
 import { mapLimit, sleep, throwIfAborted } from '../../core/util/async.ts'
 import { isDescendant, isRoot, keyOf, makeItem, volumeOf } from '../../core/util/paths.ts'
 import { hasChildren } from './browse.ts'
@@ -161,17 +162,25 @@ async function copySegments(store: SwiftStore, from: ObjectPlace, to: ObjectPlac
   const container = await createSegmentsContainer(store, to, signal)
   const prefix = segmentPrefix(to.key, info.size)
   const copies = segments.map((_, i) => ({ region: to.region, container, key: segmentName(prefix, i + 1) }))
+  const running: Promise<unknown>[] = []
   let joining = false
   try {
     const entries = await mapLimit(segments, 4, async (segment, i) => {
-      const etag = await serverCopy(store, segment, copies[i]!, signal && { signal })
+      throwIfAborted(signal)
+      const copy = serverCopy(store, segment, copies[i]!)
+      running.push(copy)
+      const etag = await untilAborted(copy, signal)
       return { path: `/${container}/${copies[i]!.key}`, size_bytes: segment.size, ...(etag && { etag }) }
     })
     joining = true
     await putManifest(store, to, entries, info.headers, signal)
   } catch (e) {
     // After a timeout the server may still be joining the copies.
-    if (!joining || !uncertain(e)) await discardSegments(store, [{ owner: to, segments: copies, signatures: [] }], AbortSignal.timeout(10_000))
+    if (!joining || !uncertain(e)) {
+      // The server finishes what it has begun. Copies that appear after the deletion would stay for ever.
+      const discarded = Promise.allSettled(running).then(() => discardSegments(store, [{ owner: to, segments: copies, signatures: [] }], AbortSignal.timeout(10_000)))
+      if (!signal?.aborted) await discarded
+    }
     throw e
   }
 }

@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream, mkdirSync, writeFileSync } from 'node:fs'
+import { createReadStream, createWriteStream, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -199,9 +199,11 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
           const stopped = queue.queue.list().find(x => x.id === id)!
           expect(stopped.state).toBe('stopped')
           expect(stopped.transferred).toBeLessThan(data.size)
+          const left = kind === 'download' ? statSync(local, { throwIfNoEntry: false })?.size : await using(target, session => session.features.stat(remote).then(i => i.attributes.size, () => undefined))
           await queue.queue.restart(id, 'resume')
           const done = await queue.queue.wait(id)
-          expect({ state: done.state, error: done.error }, queue.log.slice(-20).join('\n')).toEqual({ state: 'complete', error: undefined })
+          const story = () => [`${kind}: ${stopped.transferred} of ${data.size} bytes transferred, ${left ?? 'nothing'} stored when it was stopped`, ...queue.log.slice(-20)].join('\n')
+          expect({ state: done.state, error: done.error }, story()).toEqual({ state: 'complete', error: undefined })
         }
         expect(await digestOf(createReadStream(copy))).toEqual({ hash: data.digest(), size: data.size })
       } finally { await queue.close() }

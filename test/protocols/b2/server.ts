@@ -106,6 +106,8 @@ export class B2Server {
   readonly buckets: MockBucket[] = []
   readonly calls: LoggedCall[] = []
   readonly faults: Fault[] = []
+  /** Sees every call before it is carried out. */
+  onCall: ((operation: string) => void | Promise<void>) | undefined
   readonly #tokens = new Map<string, { key: Key; expired: boolean }>()
   readonly #downloads = new Map<string, { bucket: string; prefix: string; expires: number }>()
   readonly #targets = new Map<string, UploadTarget>()
@@ -264,6 +266,7 @@ export class B2Server {
     let body: Record<string, any>
     try { body = JSON.parse(text) } catch { throw bad('Invalid JSON') }
     this.calls.push({ operation, version, body, headers: request.headers })
+    await this.onCall?.(operation)
     if (this.#fault(operation, request, response, 'before')) return
     const key = this.#session(request.headers.authorization)
     this.#validate(fields, body)

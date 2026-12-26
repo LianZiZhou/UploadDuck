@@ -334,6 +334,20 @@ describe('upload', () => {
     expect(mock.uploads.size).toBe(0)
     expect(mock.find(root.drive, 'x')?.data.length).toBeUndefined()
   })
+  it('discards a session that was opened while the upload was canceled', async () => {
+    const { mock, f } = await setup()
+    for (const [i, start] of [
+      (signal: AbortSignal) => f.multipart!.create(file('/My Files/x'), { size: 2 * UNIT, signal }),
+      (signal: AbortSignal) => f.write!(file('/My Files/x'), bufferStream('content'), { size: 7, modified: 1000, signal }),
+    ].entries()) {
+      const controller = new AbortController()
+      // The server carries out the request, but nobody waits for the address of the session anymore.
+      mock.intercept = r => { if (r.path.endsWith('/createUploadSession')) controller.abort(); return undefined }
+      await expect(start(controller.signal)).rejects.toMatchObject({ code: 'canceled' })
+      await expect.poll(() => mock.requests(/^DELETE .*\/up/).length).toBe(i + 1)
+      expect([mock.requests(/createUploadSession/).length, mock.uploads.size]).toEqual([i + 1, 0])
+    }
+  })
   it('notices within the usual time that the server stopped answering, except after the last range', async () => {
     const { mock, f, root } = await setup('business', undefined, { options: { 'onedrive.upload.multipart.size': String(UNIT), 'connection.timeout.seconds': '1' } })
     const data = randomBytes(2 * UNIT)

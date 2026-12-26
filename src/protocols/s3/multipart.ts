@@ -4,6 +4,8 @@ import type { Checksum, MultipartFeature, MultipartUpload, OpOptions, PartOption
 import { BackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { childrenOf, escapeXml, textOf } from '../../core/net/xml.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { retry, throwIfAborted } from '../../core/util/async.ts'
 import { chunked } from '../../core/util/streams.ts'
 import { asS3Checksum, checksumFrom, hexToBase64, md5FromEtag, unquote } from './checksum.ts'
 import type { S3Checksum } from './checksum.ts'
@@ -39,16 +41,30 @@ export async function createUpload(s: S3Session, file: PathRef, options: WriteOp
 }
 
 /** `checksum` is the algorithm every part has to come with. */
-export async function startUpload(s: S3Session, file: PathRef, headers: Record<string, string>, checksum: S3Checksum | undefined, options: OpOptions): Promise<MultipartUpload> {
+export function startUpload(s: S3Session, file: PathRef, headers: Record<string, string>, checksum: S3Checksum | undefined, { signal }: OpOptions): Promise<MultipartUpload> {
   // One checksum of the whole object can be verified after a download, one of all part checksums cannot.
   const checksums = checksum ? { 'x-amz-checksum-algorithm': checksum.toUpperCase(), ...(checksum.startsWith('crc') && { 'x-amz-checksum-type': 'FULL_OBJECT' }) } : {}
-  const { root, response } = await s.document({ method: 'POST', ...objectOf(file), query: { uploads: '' }, headers: { ...headers, ...checksums }, ...(options.signal && { signal: options.signal }) })
-  const id = textOf(root, 'UploadId')
-  if (!id) throw new BackendError('interoperability', 'Server did not return an upload id', { path: file.path })
-  const time = Date.parse(response.header('date') ?? '')
-  const state = { ...(checksum && { checksum }), ...(!etagIsMd5(response) && { encrypted: 'true' }) }
-  // The clock of the server, because the date is compared with that of the finished file.
-  return { id, file: { path: file.path, type: file.type }, createdAt: Number.isFinite(time) ? time : s.now().getTime(), ...(Object.keys(state).length > 0 && { state }) }
+  const open = async (): Promise<MultipartUpload> => {
+    const { root, response } = await s.document({ method: 'POST', ...objectOf(file), query: { uploads: '' }, headers: { ...headers, ...checksums }, retries: 0 })
+    const id = textOf(root, 'UploadId')
+    if (!id) throw new BackendError('interoperability', 'Server did not return an upload id', { path: file.path })
+    const time = Date.parse(response.header('date') ?? '')
+    const state = { ...(checksum && { checksum }), ...(!etagIsMd5(response) && { encrypted: 'true' }) }
+    // The clock of the server, because the date is compared with that of the finished file.
+    return { id, file: { path: file.path, type: file.type }, createdAt: Number.isFinite(time) ? time : s.now().getTime(), ...(Object.keys(state).length > 0 && { state }) }
+  }
+  return retry(async () => {
+    // Neither a login nor the search for the bucket has to go on after a cancellation.
+    await s.credentials?.get(signal)
+    await s.bucketRegion(objectOf(file).bucket, signal)
+    throwIfAborted(signal)
+    const opening = open()
+    try { return await untilAborted(opening, signal) } catch (e) {
+      // Canceled in this moment, the upload exists although its id has not arrived yet. It would stay and cost money.
+      if (signal?.aborted) s.cleanUp(opening.then(upload => discardUpload(s, upload))).catch(() => {})
+      throw e
+    }
+  }, { retries: s.options.getNumber('connection.retry', 1), delay: 500, ...(signal && { signal }) })
 }
 
 function requiredChecksum(upload: MultipartUpload): { required?: S3Checksum } {
@@ -133,7 +149,7 @@ export async function completeUpload(s: S3Session, upload: MultipartUpload, part
 
 export async function abortUpload(s: S3Session, upload: MultipartUpload, options: OpOptions = {}): Promise<void> {
   try {
-    await s.send({ method: 'DELETE', ...objectOf(upload.file), query: { uploadId: upload.id }, ...(options.signal && { signal: options.signal }) })
+    await s.cleanUp(s.send({ method: 'DELETE', ...objectOf(upload.file), query: { uploadId: upload.id }, ...(options.signal && { signal: options.signal }) }))
   } catch (e) { if (!hasCode(e, 'NoSuchUpload')) throw e }
 }
 

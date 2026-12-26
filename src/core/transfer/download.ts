@@ -25,6 +25,8 @@ import { closed, localSource } from './streams.ts'
 
 const BLOCK = 512 * 1024
 const LARGEST_SEGMENT = 64 * 1024 * 1024
+/** Milliseconds between two saves of the position. */
+const SAVE = 2000
 
 /** Stored next to a partial file. */
 interface PartialState {
@@ -33,6 +35,8 @@ interface PartialState {
   /** Size of the segments and how many bytes of each are complete. Absent when the data is contiguous. */
   segment?: number
   done?: number[]
+  /** How much of contiguous data was certainly on the disk. After a power failure the file can be longer and have gaps. */
+  stored?: number
 }
 
 /** Unfinished downloads keep the data next to the target, so that the target never holds an incomplete file. */
@@ -250,8 +254,8 @@ async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, 
   const identity = identityOf(unit)
   let have = append || (keep && !run.fresh) ? await stat(partial).then(s => s.size, () => 0) : 0
   const saved = have && !append ? await state.read() : undefined
-  let start = append ? have : saved?.identity === identity ? have : 0
-  if (size !== undefined && start > size) start = 0
+  let start = append ? have : saved?.identity === identity ? saved.done ? have : Math.min(have, Number(saved.stored) || 0) : 0
+  if (size !== undefined && have > size) start = 0
   let segments = !single && run.options.getBoolean('queue.download.segments', true) && run.workers.size > 1 && size !== undefined && size >= run.options.getNumber('queue.download.segments.threshold', 10_485_760)
   if (!append && (have || segments) && await askWhole(run, unit)) { keep = segments = false; have = start = 0 }
   let plan = start && !append && size !== undefined ? savedSegments(saved, size, start) : undefined
@@ -268,6 +272,7 @@ async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, 
   try {
     handle = await open(partial, start ? 'r+' : 'w+', mode).catch(e => { throw localError(e, partial) })
     const data = handle
+    if (!plan) await data.truncate(start)
     if (size !== undefined && keep && (segments || plan)) {
       const parts = plan ?? divide(run, size, start)
       try {
@@ -286,9 +291,13 @@ async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, 
         await handle.truncate(0)
       }
     }
-    if (keep) await state.save(() => ({ identity }))
-    const fetched = await fetchStream(run, unit, file, partial, handle, start)
-    await flush(handle, partial)
+    const save = async (stored: number) => {
+      if (!keep) return
+      await flush(data, partial)
+      await state.save(() => ({ identity, stored }))
+    }
+    const fetched = await fetchStream(run, unit, file, partial, data, start, save)
+    if (!keep) await flush(data, partial)
     return fetched
   } catch (e) {
     await handle?.close().catch(() => undefined)
@@ -298,13 +307,17 @@ async function fetch(run: Run, unit: Unit, file: FileProgress, partial: string, 
   } finally { await handle?.close() }
 }
 
-async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: string, handle: FileHandle, start: number): Promise<Fetched> {
+async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: string, handle: FileHandle, start: number, save: (stored: number) => Promise<void>): Promise<Fetched> {
   const wanted = run.down.checksum ? unit.source.checksum?.algorithm : undefined
   let stored = start
   let hasher = wanted && !start ? createHasher(wanted) : undefined
   file.reset(start)
+  await save(start)
+  let savedAt = Date.now()
   const restart = async () => {
     stored = 0
+    // The old position must not vouch for the new data.
+    await save(0)
     hasher = wanted && createHasher(wanted)
     file.reset()
     await truncate(path, 0).catch(e => { throw localError(e, path) })
@@ -319,7 +332,10 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
       await restart()
       return read(session)
     }
-    const writer = new BlockWriter(handle, path, offset, bytes => { stored += bytes })
+    const writer = new BlockWriter(handle, path, offset, bytes => {
+      stored += bytes
+      if (Date.now() - savedAt > SAVE) { savedAt = Date.now(); save(stored).catch(() => undefined) }
+    })
     await receive(run, stream, writer, file, { signal: run.signal, ...(hasher && { hash: (data: Uint8Array) => hasher!.update(data) }) })
     if (stored === size) return
     // The connection ended early, or the size of the file has changed since it was listed.
@@ -333,13 +349,13 @@ async function fetchStream(run: Run, unit: Unit, file: FileProgress, path: strin
     }
     unit.source = factsOf(now)
   }
-  await attempt(run, async n => {
+  try { await attempt(run, async n => {
     if (n && unit.source.size === undefined) await restart()
     await run.source.use(run.signal, async session => {
       if (n && stored && (await readsWhole(run, session, unit) || await changed(run, session, unit))) await restart()
       await read(session)
     })
-  }, { position: () => unit.source.size === undefined || unit.whole ? 0 : stored })
+  }, { position: () => unit.source.size === undefined || unit.whole ? 0 : stored }) } finally { await save(stored) }
   // A file that is rewritten while it is read arrives as a mixture; one that has only grown does not.
   if (stored >= RESUMABLE && await attempt(run, () => run.source.use(run.signal, session => changed(run, session, unit, stored)))) return { resumed: false, replaced: true }
   return { resumed: start > 0, ...(hasher && unit.source.checksum && { hash: hasher.digest() }) }
@@ -393,7 +409,7 @@ async function fetchSegments(run: Run, unit: Unit, file: FileProgress, path: str
       const stream = await session.features.read(refOf(unit.remote), { offset: i * segment + from, length: limit, signal })
       const writer = new BlockWriter(handle, path, i * segment + from, bytes => {
         done[i]! += bytes
-        if (Date.now() - savedAt > 2000) { savedAt = Date.now(); void save() }
+        if (Date.now() - savedAt > SAVE) { savedAt = Date.now(); save().catch(() => undefined) }
       })
       await receive(run, stream, writer, file, { signal, limit })
       if (done[i]! < length(i)) throw new BackendError('connection-lost', 'The connection was closed before the file was complete', { path: unit.remote.path })

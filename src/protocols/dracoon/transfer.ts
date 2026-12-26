@@ -7,7 +7,8 @@ import type { MultipartFeature, MultipartUpload, PartOptions, PathRef, ReadOptio
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
 import type { HttpClient } from '../../core/net/http.ts'
-import { runOnce, sleep } from '../../core/util/async.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { retry, runOnce, sleep, throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, refOf } from '../../core/util/paths.ts'
 import { abortable, bufferStream, emptyStream } from '../../core/util/streams.ts'
 import { briefly, checkedUrl, rangeOf } from '../storegate/shared.ts'
@@ -148,14 +149,23 @@ export class Transfers {
       // Fails before any data is sent when there is no key pair.
       await this.#keys.publicKey(signal)
     }
-    const channel = await this.#http.json<UploadChannel>({
-      method: 'POST', url: '/nodes/files/uploads', ...(signal && { signal }),
+    const request = {
+      method: 'POST', url: '/nodes/files/uploads', retries: 0,
       json: {
         parentId: parent.id, name: basename(file.path), ...(size !== undefined && { size }), ...(this.#direct && { directS3Upload: true }),
         ...(modified !== undefined && { timestampModification: formatDate(modified) }), ...(created !== undefined && { timestampCreation: formatDate(created) }),
         ...(previous && attributesOf(previous)), ...fromMetadata(metadata ?? {}),
       },
-    })
+    }
+    const channel = await retry(async () => {
+      throwIfAborted(signal)
+      const opening = this.#http.json<UploadChannel>(request)
+      try { return await untilAborted(opening, signal) } catch (e) {
+        // Canceled in this moment, the channel exists although its id has not arrived yet.
+        if (signal?.aborted) opening.then(({ uploadId }) => this.#abort(uploadId, AbortSignal.timeout(10_000))).catch(() => undefined)
+        throw e
+      }
+    }, retryOptions(this.#http, signal))
     return { id: channel.uploadId, file: refOf(file), direct: this.#direct, ...(channel.token && { token: channel.token }), ...(size !== undefined && { size }), ...(encrypted && { key: generateFileKey() }) }
   }
 

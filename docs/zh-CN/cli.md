@@ -37,6 +37,8 @@ uduck --download sftp://user@example.net/~/backup/report.pdf ~/Downloads/
 
 **保险库。** 用 `--copy` 或 `--move` 移出保险库的文件会以解密的形式存储，而且必须先由人在终端中同意。在脚本中请改用 `--download` 和 `--upload`。
 
+**关闭检测时的保险库。** 如果首选项 `cryptomator.vault.autodetect` 或 `cryptomator.enable` 为 `false`，`uduck` 会把保险库当作普通文件夹，并显示其中的加密文件。此时 `--delete` 和 `--move` 会直接处理这些文件，而且不会发出警告。缺少文件夹 `d`（旧版保险库还包括 `m`）时，保险库的内容就会丢失；缺少 `vault.cryptomator`、`masterkey.cryptomator` 或 `vault.uvf` 时，保险库无法打开。请只移动或删除完整的保险库文件夹。
+
 ## 地址
 
 - `sftp://user@example.net/folder/file`：服务器由您指定的协议。
@@ -118,7 +120,7 @@ Windows PowerShell 5.1 会破坏包含引号的参数，以及包含空格并以
 
 ### 中断的传输
 
-再次运行同一条命令即可继续中断的下载。继续上传时请加上 `--existing resume`。中断后服务器上会留下什么，参见[已知限制](known-limits.md#中断的传输)。
+再次运行同一条命令即可继续中断的下载。继续上传时请加上 `--existing resume`，但**目前不要用于 SFTP**：由于一个缺陷，文件可能损坏而没有错误消息。使用 SFTP 时请用 `--existing overwrite`。中断后服务器上会留下什么，参见[已知限制](known-limits.md#中断的传输)。
 
 ### 编辑器
 

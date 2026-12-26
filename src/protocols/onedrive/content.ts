@@ -9,6 +9,8 @@ import { pipeline as pipelineAsync } from 'node:stream/promises'
 import type { MultipartFeature, MultipartUpload, OptionReader, PathRef, ReadOptions, WriteAttributes, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { throwIfAborted } from '../../core/util/async.ts'
 import { createHasher } from '../../core/util/checksum.ts'
 import type { Hasher } from '../../core/util/checksum.ts'
 import { basename, dirname, encodeRfc3986, joinPath } from '../../core/util/paths.ts'
@@ -117,9 +119,15 @@ async function createSession(env: Env, file: PathRef, size: number, options: Wri
   if (size > MAX_FILE) throw new BackendError('quota-exceeded', 'OneDrive and SharePoint accept files of up to 250 GB', { path: file.path })
   const info = fileSystemInfo(options)
   const item = { '@microsoft.graph.conflictBehavior': 'replace', ...(info && { fileSystemInfo: info }), ...(env.personal && { fileSize: size }) }
-  const session = await withFileUrl(env, file, options.exists === true, url => env.graph.json<UploadSession>({
-    method: 'POST', url: `${url}/createUploadSession`, json: { item }, ...(signal && { signal }),
-  }), signal)
+  const session = await withFileUrl(env, file, options.exists === true, async url => {
+    throwIfAborted(signal)
+    const opening = env.graph.json<UploadSession>({ method: 'POST', url: `${url}/createUploadSession`, json: { item }, ...(signal && { pauseSignal: signal }) })
+    try { return await untilAborted(opening, signal) } catch (e) {
+      // Canceled in this moment, the session exists although its address has not arrived yet.
+      if (signal?.aborted) opening.then(late => cancelSession(env.graph, late.uploadUrl!, AbortSignal.timeout(10_000))).catch(() => undefined)
+      throw e
+    }
+  }, signal)
   if (!session?.uploadUrl) throw new BackendError('interoperability', 'The server did not return an upload address', { path: file.path })
   return session.uploadUrl
 }

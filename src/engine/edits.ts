@@ -1,7 +1,7 @@
 import type { Host, RemoteItem } from '../core/contracts/index.ts'
 import type { OpenEdit } from '../core/editor/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../core/errors.ts'
-import { dirname, isDescendant } from '../core/util/paths.ts'
+import { basename, dirname, isDescendant } from '../core/util/paths.ts'
 import type { BrowserId } from '../shared/api.ts'
 import type { Browsers } from './browsers.ts'
 import type { Connection } from './connection.ts'
@@ -28,7 +28,10 @@ export class Edits {
     connection.retain(opened)
     let opening = true
     const check = () => {
-      if (opened.vault !== undefined && !vaults.service.find(opened.vault)) throw new BackendError('vault-failure', 'The vault of the file is locked. Unlock it and save the file again', { path: opened.path })
+      if (opened.vault === undefined ? vaults.around(opened.path) !== undefined : !vaults.isOpen(opened.vault)) {
+        // A stored file that was opened before its vault would overwrite another one, or be encrypted twice.
+        throw new BackendError('vault-failure', opened.vault === undefined ? `The file ${basename(opened.path)} does not exist any more.` : 'The vault of the file is locked. Unlock it and save the file again', { path: opened.path })
+      }
     }
     let uploading: AbortSignal | undefined
     try {
@@ -37,8 +40,8 @@ export class Edits {
           host, descriptor, size: 1, close: async () => {},
           // Uploads do not depend on the window. They may happen long after it is gone.
           use: async (fn, o) => opening
-            ? connection.pool.use(s => { task.running(); return fn(s) }, o)
-            : activities.run(undefined, `Uploading ${item.name}`, t => { uploading = t.signal; return connection.upload(pool => pool.use(s => { t.running(); return fn(opened.vault === undefined ? s : whileOpen(s, check)) }, { ...o, signal: t.signal })) }),
+            ? connection.pool.use(s => { task.running(); return fn(whileOpen(s, check)) }, o)
+            : activities.run(undefined, `Uploading ${item.name}`, t => { uploading = t.signal; return connection.upload(pool => pool.use(s => { t.running(); return fn(whileOpen(s, check)) }, { ...o, signal: t.signal })) }),
         }, item, {
           signal: task.signal, ...(application && { editor: application }),
           onUploaded: file => this.#browsers.changed(host, { folders: [dirname(file.path)] }),
@@ -48,6 +51,8 @@ export class Edits {
           onError: e => this.#report(id, item, e),
         })
         opened.edit = edit
+        // Locked while the program was being started: nothing readable may stay behind.
+        try { check() } catch (e) { await edit.close(); throw e }
         this.#browsers.track(connection, edit)
         void edit.closed.then(() => { this.#open.delete(opened) })
       })
