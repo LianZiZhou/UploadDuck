@@ -10,7 +10,8 @@ else {
   let server: Smb3Server
   const jan = (day: number) => Date.UTC(2024, 0, day)
   beforeAll(async () => {
-    server = await Smb3Server.start()
+    // In random order, as Windows and Samba carry out parallel writes.
+    server = await Smb3Server.start({ shuffle: 0.03 })
     await server.put('dfs', 'link', { directory: true, referral: ['\\127.0.0.1\\data'] })
     for (const [i, contents] of ['one', 'second'].entries()) {
       await server.put('data', 'snapshots/changed.txt', { text: contents, written: jan(1 + i) - 5000 })

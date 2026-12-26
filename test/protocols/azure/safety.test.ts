@@ -24,6 +24,16 @@ const names = async (path: string) => (await listAll(s, folder(path))).map(i => 
 /** Loses the answers to the first `times` executions of `operation`. */
 const lose = (operation: string, times = 1) => { mock.lose = o => o === operation && times-- > 0 }
 
+it('tells which uploads can be seen before they are complete', async () => {
+  const kinds: unknown[] = []
+  for (const type of ['BLOCK_BLOB', 'APPEND_BLOB', 'PAGE_BLOB']) {
+    const { session } = await mock.connect({ options: { 'azure.upload.blobtype': type } })
+    kinds.push(session.features.marksIncomplete)
+    await session.close()
+  }
+  expect(kinds).toEqual([true, false, false])
+})
+
 describe('answers that get lost', () => {
   it('do not turn a rename into a failure', async () => {
     mock.put('fs', 'a', 'content'); mock.put('fs', 'd/x', 'x')

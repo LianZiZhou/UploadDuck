@@ -1,7 +1,9 @@
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { Prompts } from '../core/auth/prompts.ts'
 import type { Host, PathRef, SessionPool, TransferPrompter, TransferQueue, TransferRequest, TransferSnapshot } from '../core/contracts/index.ts'
+import { MARKERS } from '../core/cryptomator/approach.ts'
 import { BackendError, isCanceled, toBackendError } from '../core/errors.ts'
 import { createTransferQueue } from '../core/transfer/index.ts'
 import { sanitizeLocalName } from '../core/transfer/names.ts'
@@ -29,12 +31,20 @@ const isStored = (host: Host) => host.custom?.[STORED] !== undefined
 /** Unlocked vaults that have to do with `paths`. */
 const openVaults = (connection: Connection | undefined, paths: string[]) => connection ? [...new Set([...connection.vaults.containing(paths), ...connection.vaults.within(paths)])] : []
 /** What a transfer has to do with on one of its servers. For folders that receive files, the path of something in them. */
-function pathsAt(host: Host, { kind, roots, host: source, targetHost }: TransferSnapshot): string[] {
-  const inside = ({ path, type }: PathRef) => type === 'file' ? path : joinPath(path, '-')
-  return roots.flatMap(({ remote, target }) => [
-    ...(sameServer(host, source) ? [kind === 'upload' || kind === 'sync' ? inside(remote) : remote.path] : []),
-    ...(target && sameServer(host, targetHost ?? source) ? [inside(target)] : []),
-  ])
+async function pathsAt(host: Host, { kind, roots, host: source, targetHost }: TransferSnapshot): Promise<string[]> {
+  // The stored files of a whole vault belong into its copy as they are. What is around it counts nevertheless.
+  const inside = ({ path, type }: PathRef, isVault: boolean) => type === 'file' || isVault ? path : joinPath(path, '-')
+  const paths: string[] = []
+  for (const { remote, local, target } of roots) {
+    const writes = kind === 'upload' || kind === 'sync'
+    if (sameServer(host, source)) paths.push(writes ? inside(remote, local !== undefined && await isLocalVault(local)) : remote.path)
+    if (target && sameServer(host, targetHost ?? source)) paths.push(inside(target, isStored(source)))
+  }
+  return paths
+}
+async function isLocalVault(folder: string): Promise<boolean> {
+  for (const name of MARKERS) if (await stat(join(folder, name)).then(s => s.isFile(), () => false)) return true
+  return false
 }
 /** Whether the vaults of a connection are in the state that a transfer needs. */
 const suits = ({ vaults: { service } }: Connection, host: Host) => vaultsOf(host).every(v => service.find(v) !== undefined) && lockedOf(host).every(v => service.find(v) === undefined)
@@ -209,7 +219,7 @@ export class Transfers {
       const vaults = vaultsOf(host), locked = lockedOf(host)
       await this.#openVaults(connection, vaults, signal)
       if (!isStored(host) && this.#snapshots.has(transfer.id)) {
-        const found = await this.#context.activities.run(undefined, 'Preparing {0}'.replace('{0}', () => transfer.name), task => connection.vaults.approach(connection.remote(task), pathsAt(host, transfer)), signal)
+        const found = await this.#context.activities.run(undefined, 'Preparing {0}'.replace('{0}', () => transfer.name), async task => connection.vaults.approach(connection.remote(task), await pathsAt(host, transfer)), signal)
         for (const { path } of found) {
           if (locked.includes(path)) continue
           // Whoever wants to see the encrypted files does not get the others mixed with them: the vault refuses those.

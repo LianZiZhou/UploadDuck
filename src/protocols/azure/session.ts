@@ -164,6 +164,8 @@ export class AzureSession extends BaseSession {
     const writable: Partial<SessionFeatures> = {
       checksumAlgorithm: 'md5',
       write: (file, source, o) => writeBlob(client, file, source, o, settings),
+      // Blocks are invisible until they are committed. The other types show what has arrived.
+      marksIncomplete: settings.type === 'BlockBlob',
       touch: async (file, o = {}) => {
         const { ref, attributes } = await createBlob(client, file, o, settings)
         return makeItem(ref.path, 'file', attributes)

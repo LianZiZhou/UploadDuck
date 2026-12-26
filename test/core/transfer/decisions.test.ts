@@ -158,6 +158,31 @@ describe('synchronisation', () => {
     expect(remoteTree(h.server, '/data')).toEqual({ 'a.txt': 'a', 'b.txt': 'newer' })
   })
 
+  it('keeps mode, owner and group of the files that it replaces', async () => {
+    for (const preferences of [{}, { 'queue.upload.permissions.default': 'true', 'queue.upload.permissions.file.default': '644' }, { 'queue.upload.permissions.change': 'false' }]) {
+      const h: Harness = start({ preferences: preferences as Record<string, string>, features: f => ({ ...f, permissions: { ...f.permissions!, setOwner: async (p, owner) => { h.server.nodes.get(p.path)!.attributes.owner = owner }, setGroup: async (p, group) => { Object.assign(h.server.nodes.get(p.path)!.attributes, { group, mode: 0o644 }) } } }) })
+      h.server.put('/data/run.sh', 'old', { modified: old, mode: 0o755, owner: 'www', group: 'staff' }); put(h.local('data', 'run.sh'), 'newer', recent)
+      expect((await h.run(sync(h, { sync: 'mirror' }))).state).toBe('complete')
+      expect(h.server.text('/data/run.sh')).toBe('newer')
+      expect([preferences, h.server.nodes.get('/data/run.sh')!.attributes]).toMatchObject([preferences, { mode: 0o755, owner: 'www', group: 'staff', modified: recent }])
+    }
+  })
+
+  it('replaces files in place where incomplete ones are marked, and repairs them the next time', async () => {
+    const torn = new Set<string>(), text = 'precious '.repeat(200_000), written = new Set<string>()
+    const mark = <T extends { path: string; attributes: object }>(i: T): T => torn.has(i.path) ? { ...i, attributes: { ...i.attributes, size: undefined, modified: undefined } } : i
+    const h: Harness = start({ size: 1, features: (f, s) => { const g = gradual(() => h)(f, s); return { ...g, marksIncomplete: true,
+      stat: async (p, o) => mark(await g.stat(p, o)), list: async function* (p, o) { for await (const c of g.list(p, o)) yield c.map(mark) },
+      write: async (p, source, o) => { torn.add(p.path); written.add(p.path); const r = await g.write!(p, source, o); torn.delete(p.path); return r } } } })
+    h.server.put('/data/a.txt', 'old', { modified: old }); put(h.local('data', 'a.txt'), text, recent)
+    const { id } = await h.queue.add({ host: h.host(), ...sync(h, { sync: 'mirror' }), bandwidth: MiB })
+    await until(() => h.queue.list()[0]!.transferred > 100_000)
+    await h.queue.stop(id)
+    expect([...torn]).toEqual(['/data/a.txt'])
+    expect((await h.run(sync(h, { sync: 'mirror' }))).state).toBe('complete')
+    expect([readFileSync(h.local('data', 'a.txt'), 'utf8') === text, h.server.text('/data/a.txt') === text, [...written]]).toEqual([true, true, ['/data/a.txt']])
+  })
+
   it('does not claim to be complete when a folder or file could not be compared', async () => {
     const h = start({ features: f => ({ ...f, checksum: async p => { if (p.path.endsWith('locked.txt')) throw new BackendError('login-failure'); return undefined } }) })
     h.server.put('/data/broken/x.txt', 'x'); h.server.put('/data/ok.txt', 'ok'); put(h.local('data', 'broken', 'mine.txt'), 'mine')

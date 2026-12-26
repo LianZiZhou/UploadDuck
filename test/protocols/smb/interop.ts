@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { PathRef, Session } from '../../../src/core/contracts/index.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
@@ -93,6 +94,23 @@ export function smbInterop(open: () => Promise<Session>, root: string, extras: E
       await expect(append('missing', 5)).rejects.toMatchObject({ code: 'not-found' })
       expect(await names(base)).not.toContain('missing')
     })
+    it('continues interrupted uploads without gaps', async () => {
+      const data = randomBytes(40 * MiB), f = file(at('interrupted'))
+      const pieces = (from: number) => Readable.from((function* () { for (let i = from; i < data.length; i += MiB / 4) yield data.subarray(i, i + MiB / 4) })(), { objectMode: false })
+      for (let i = 0; i < 8; i++) {
+        const first = await open(), window = first.features.writeWindow!
+        await first.features.delete!.run([f]).catch(() => undefined)
+        const writing = first.features.write!(f, pieces(0), { size: data.length, signal: AbortSignal.timeout(10 + i * 15) }).catch((e: { code: string }) => { expect(e.code).toBe('canceled') })
+        await writing
+        await first.close()
+        const size = await session.features.stat(f).then(x => x.attributes.size!, () => 0)
+        const offset = Math.max(0, size - window)
+        // Whatever the server has carried out, gaps are only allowed within the window.
+        if (offset) expect((await readAll(await session.features.read(f, { length: offset }))).equals(data.subarray(0, offset))).toBe(true)
+        await session.features.write!(f, pieces(offset), { size: data.length - offset, ...(offset && { append: true, offset }) })
+        expect((await readAll(await session.features.read(f))).equals(data)).toBe(true)
+      }
+    }, 120_000)
     it('protects a locked file from others', async () => {
       const f = file(at('locked'))
       await put(session, at('locked'), 'before')

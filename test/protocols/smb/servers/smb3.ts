@@ -64,7 +64,7 @@ export interface Smb3File { name: string; size: number; attributes: number; sha2
 export interface Smb3Report {
   /** What a client must not do. */
   violations: string[]
-  stats: { commands: Record<string, number>; signed: number; encrypted: number; canceled: number; oplock_acks: number; dialects: number[]; max_charge: number; max_parallel: number; auth: string[]; compounds: number }
+  stats: { commands: Record<string, number>; signed: number; encrypted: number; canceled: number; oplock_acks: number; dialects: number[]; max_charge: number; max_parallel: number; auth: string[]; compounds: number; /** Sessions that a login has ended. */ replaced: number }
   /** Files that are still open. */
   opens: number
 }

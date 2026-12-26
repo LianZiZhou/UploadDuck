@@ -121,6 +121,31 @@ describe.skipIf(!hasPython)('independent servers', () => {
         expect(Object.keys(tree(h.local('copy')))).toEqual(['a.txt', 'large.bin', 'sub/', 'sub/b.txt'])
       }, 90_000)
 
+      it('keeps the permissions of files that a synchronisation replaces', async t => {
+        const first = await withSession(peer, async s => ({ mode: s.features.permissions !== undefined }))
+        if (!first.mode) return t.skip()
+        const roots = [{ remote: at('modes', 'directory'), local: h.local('modes') }], sync = () => h.run({ kind: 'sync', sync: 'mirror', host: peer.host, roots })
+        put(h.local('modes', 'run.sh'), 'first', Date.UTC(2023, 4, 5))
+        expect((await sync()).state).toBe('complete')
+        await withSession(peer, s => s.features.permissions!.set(at('modes/run.sh', 'file'), 0o755))
+        put(h.local('modes', 'run.sh'), 'second version', Date.UTC(2100, 0, 1))
+        await h.preferences.set('queue.upload.permissions.default', 'true')
+        // The peers remember permissions by path, unlike a file system. So the new file is asked before it takes the old place.
+        const renamed: (number | undefined)[] = [], create = peer.create
+        peer.create = host => {
+          const session = create(host)
+          return new Proxy(session, { get(target, key) {
+            const value: unknown = Reflect.get(target, key, target)
+            if (key !== 'features') return typeof value === 'function' ? value.bind(target) as unknown : value
+            const { features } = target
+            return { ...features, move: { ...features.move!, run: async (from, to, o) => { renamed.push((await features.stat(from)).attributes.mode); return features.move!.run(from, to, o) } } } satisfies Session['features']
+          } })
+        }
+        try { expect((await sync()).state).toBe('complete') } finally { peer.create = create; await h.preferences.set('queue.upload.permissions.default', undefined) }
+        expect(renamed).toEqual([0o755])
+        expect((await withSession(peer, s => s.features.stat(at('modes/run.sh', 'file')))).attributes).toMatchObject({ size: 14, mode: 0o755 })
+      }, 60_000)
+
       it('continues a large upload and a large download after a stop', async () => {
         put(h.local('big.bin'), big)
         const events = h.events

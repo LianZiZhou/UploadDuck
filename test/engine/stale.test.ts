@@ -2,6 +2,7 @@ import { mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { PathRef, RemoteItem } from '../../src/core/contracts/index.ts'
+import { BackendError } from '../../src/core/errors.ts'
 import { refOf } from '../../src/core/util/paths.ts'
 import { file, folder, startEngine, testHost, until } from './support.ts'
 import type { Harness, TestServer, Window } from './support.ts'
@@ -157,6 +158,21 @@ describe('transfers that are repeated', () => {
   })
 })
 
+it('a local copy of a vault is uploaded as it is, also over the one that is there, and not encrypted once more', async () => {
+  const local = join(h.support, 'Local', 'v'), stored = (root: string) => Object.fromEntries(s.paths(root + '/').filter(p => s.nodes.get(p)!.type === 'file').map(p => [p.slice(root.length), s.nodes.get(p)!.data.toString('base64')]))
+  await w.call('files.lockVault', w.id, folder('/v'))
+  for (const [name, data] of Object.entries(stored('/v'))) { const path = join(local, name); await mkdir(dirname(path), { recursive: true }); await writeFile(path, Buffer.from(data, 'base64')) }
+  await w.call('browser.disconnect', w.id)
+  const t = h.window('t', 'transfers')
+  t.answer(passphrase, passphrase)
+  for (let i = 0; i < 2; i++) {
+    const { id } = await t.call('transfers.add', { kind: 'upload', host: testHost(), exists: 'overwrite', roots: [{ remote: folder('/backup'), local }] }, t.id)
+    await until(() => expect(t.of('transfer.changed').findLast(x => x.id === id)?.state).toBe('complete'))
+    expect(stored('/backup')).toEqual(stored('/v'))
+  }
+  expect(t.prompts).toEqual([])
+})
+
 it('a copy does not go into a folder that has got another meaning', async () => {
   const d = await item(w, '/v', 'd'), two = await h.connect({ hostname: 'two' })
   h.server('two').put('/x.txt', 'clear text')
@@ -251,6 +267,21 @@ describe('stored files that were seen before anybody knew about the vault', () =
     expect(stored).toMatchObject({ vault: { path: '/v', unlocked: false } })
     await refused(stored!)
   })
+})
+
+it('an outage while a vault is being opened does not show its encrypted files', async () => {
+  const fresh = await h.connect()
+  fresh.answer(passphrase, passphrase)
+  s.before = (op, path) => { if (op === 'read' && path.startsWith('/v/')) throw new BackendError('connection-lost') }
+  await expect(fresh.call('browser.list', fresh.id, folder('/v'))).rejects.toMatchObject({ code: 'connection-lost' })
+  s.before = undefined
+  expect((await fresh.call('browser.list', fresh.id, folder('/v'))).map(i => i.name).sort()).toEqual(['d', 'precious.txt'])
+})
+it('an encrypted folder that is opened stays one', async () => {
+  const fresh = await h.connect()
+  fresh.answer(() => null)
+  const d = (await fresh.call('browser.list', fresh.id, folder('/v'))).find(i => i.name === 'd')!
+  expect((await fresh.call('browser.list', fresh.id, refOf(d))).map(i => i.name)).not.toContain('mine.txt')
 })
 
 it('a listing of stored files is not taken for the open vault while its passphrase is being saved', async () => {

@@ -23,7 +23,7 @@ export interface TransferDeps {
 }
 
 /** What is known about one side of a file. */
-export type Facts = Pick<ItemAttributes, 'size' | 'modified' | 'created' | 'checksum' | 'etag' | 'mode' | 'contentType' | 'metadata'> & { folder: boolean }
+export type Facts = Pick<ItemAttributes, 'size' | 'modified' | 'created' | 'checksum' | 'etag' | 'mode' | 'owner' | 'group' | 'contentType' | 'metadata'> & { folder: boolean }
 
 /** One file or folder to transfer. Plain data, because it may wait on disk. */
 export interface Unit {
@@ -62,11 +62,12 @@ export interface Unit {
 }
 
 export function factsOf(item: { type: string; attributes: ItemAttributes }, folder = item.type !== 'file'): Facts {
-  const { size, modified, created, checksum, etag, mode, contentType, metadata } = item.attributes
+  const { size, modified, created, checksum, etag, mode, owner, group, contentType, metadata } = item.attributes
   return {
     folder,
     ...(size !== undefined && !folder && { size }), ...(modified !== undefined && { modified }), ...(created !== undefined && { created }),
     ...(checksum && { checksum }), ...(etag !== undefined && { etag }), ...(mode !== undefined && { mode }),
+    ...(owner !== undefined && { owner }), ...(group !== undefined && { group }),
     ...(contentType !== undefined && { contentType }), ...(metadata && { metadata }),
   }
 }

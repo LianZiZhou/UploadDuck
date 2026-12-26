@@ -44,8 +44,9 @@ def verify_response(key, server_challenge, client_challenge, time, pairs):
 
 spnego._ntlm.compute_response_v2 = verify_response
 violations = []
-stats = {'commands': {}, 'signed': 0, 'encrypted': 0, 'canceled': 0, 'oplock_acks': 0, 'dialects': [], 'max_charge': 0, 'auth': [], 'max_parallel': 0, 'compounds': 0}
+stats = {'commands': {}, 'signed': 0, 'encrypted': 0, 'canceled': 0, 'oplock_acks': 0, 'dialects': [], 'max_charge': 0, 'auth': [], 'max_parallel': 0, 'compounds': 0, 'replaced': 0}
 connections = set()
+known_sessions = {}
 server_guid = uuid.uuid4()
 volumes = {name.lower(): Volume(config['capacity']) for name in config['shares']}
 
@@ -81,7 +82,8 @@ class Session:
         self.id, self.preauth = sid, preauth
         self.context = None
         self.keys = None
-        self.valid = self.expired = self.encrypt = False
+        self.valid = self.expired = self.encrypt = self.ended = False
+        self.user = None
         self.trees, self.opens, self.nonces = {}, {}, set()
 
 
@@ -219,9 +221,10 @@ class Connection(socketserver.BaseRequestHandler):
             r.begun = self.sessions[r.sid].opens[r.body[16:32]][0]
         except KeyError:
             return self.queue.put(requests)
+        session = self.sessions[r.sid]
         def run():
             time.sleep(seconds)
-            if self in connections or random.random() < 0.5:
+            if not session.ended and (self in connections or not config['shuffle'] or random.random() < 0.5):
                 self.process(requests)
         threading.Thread(target=run, daemon=True).start()
 
@@ -605,6 +608,12 @@ class Connection(socketserver.BaseRequestHandler):
             session.expired = False
         else:
             session.valid = True
+            session.user = user.lower()
+            previous = known_sessions.get(m['previous_session_id'].get_value())
+            if previous and previous.valid and previous.user == session.user:
+                previous.valid, previous.ended = False, True
+                stats['replaced'] += 1
+            known_sessions[session.id] = session
             if not flags:
                 self.derive(session, context.session_key)
                 session.encrypt = config['encrypt_session'] and self.cipher != 0
@@ -1104,7 +1113,7 @@ def control(command):
         config.update(command['config'])
     elif kind == 'reset':
         violations.clear()
-        stats.update({'commands': {}, 'dialects': [], 'auth': []}, **{k: 0 for k in ('signed', 'encrypted', 'canceled', 'oplock_acks', 'max_charge', 'max_parallel', 'compounds')})
+        stats.update({'commands': {}, 'dialects': [], 'auth': []}, **{k: 0 for k in ('signed', 'encrypted', 'canceled', 'oplock_acks', 'max_charge', 'max_parallel', 'compounds', 'replaced')})
     elif kind == 'disconnect':
         for connection in list(connections):
             connection.disconnect()

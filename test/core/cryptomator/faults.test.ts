@@ -117,7 +117,7 @@ async function read(path: string, session: Session): Promise<{ files: Record<str
     for (const i of items) if (i.type === 'directory') await visit(i.path); else files[i.path.slice(path.length + 1)] = (await readAll(await session.features.read(i))).toString()
   }
   await visit(path)
-  return { files, problems }
+  return { files, problems: late ? problems.filter(p => !EMPTIED.test(p)) : problems }
 }
 /** Contents of a vault, or nothing when there is none. */
 async function readVault(path: string): Promise<{ files: Record<string, string>; problems: string[] }> {
@@ -198,8 +198,13 @@ const SCENARIOS: Record<string, Scenario> = {
   },
 }
 
+/** A request that is carried out after everything else can leave an emptied container, which is reported but holds nothing. */
+const EMPTIED = /entry is incomplete|File not found|does not exist/i
+let late = false
+
 async function attempt(s: Scenario, plan?: Plan): Promise<{ failed: boolean; requests: number }> {
   store.arm()
+  late = plan?.fault === 'late'
   store.objects = new Map(s.before())
   const w = await open(s.vault)
   store.arm(plan)

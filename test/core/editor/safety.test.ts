@@ -139,6 +139,60 @@ describe('uploading', () => {
     expect(server.text('/d/a.txt')).toBe('one')
   })
 
+  /** The connection breaks after the server has got a request; it carries out deletions only when the next attempt is done. */
+  it.each([['directly', 'false', 'write'], ['through a temporary file', 'true', 'move']])('survives a deletion that the server carries out late: %s', async (_how, temporary, last) => {
+    server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt', setup({ 'versioning.enable': 'true', 'editor.upload.temporary': temporary }))
+    let lost = 0, late: (() => Promise<unknown>) | undefined
+    const step = <A extends unknown[], R>(name: string, puts: (...a: A) => boolean, fn: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+      const result = await fn(...a)
+      if (name !== last || !puts(...a)) return result
+      if (++lost === 1) throw new BackendError('connection-lost')
+      await late?.()
+      late = undefined
+      return result
+    }
+    adapt = f => ({
+      ...f, write: step('write', target => target.path === '/d/a.txt', f.write!), move: { ...f.move!, run: step('move', (_from, to) => to.path === '/d/a.txt', f.move!.run) },
+      delete: { ...f.delete!, run: async (items, o) => { if (lost === 1 && !late) { late = () => f.delete!.run(items, o).catch(() => undefined); throw new BackendError('connection-lost') } return f.delete!.run(items, o) } },
+    })
+    await writeFile(e.localPath, 'two')
+    await until(() => expect(e.uploaded.length + e.errors.length).toBe(1))
+    expect([server.text('/d/a.txt'), e.uploaded.length, e.errors.length]).toEqual(['two', 1, 0])
+    // The version from before is kept, and nothing else is left behind.
+    const rest = [...server.nodes].filter(([p, n]) => n.type === 'file' && p !== '/d/a.txt')
+    expect(rest.map(([p, n]) => [p.startsWith('/d/.duckversions/'), n.data.toString()])).toEqual([[true, 'one']])
+  })
+  it.each(['true', 'false'])('puts everything back when no attempt succeeds, temporary file: %s', async temporary => {
+    server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt', setup({ 'versioning.enable': 'true', 'editor.upload.temporary': temporary }))
+    adapt = f => ({ ...f, write: async (target, content, o) => { if (target.path === '/d/a.txt') throw new BackendError('connection-lost'); return f.write!(target, content, o) }, move: { ...f.move!, run: async (from, to, o) => { if (to.path === '/d/a.txt' && !from.path.includes('.duckversions')) throw new BackendError('connection-lost'); return f.move!.run(from, to, o) } } })
+    await writeFile(e.localPath, 'two')
+    await until(() => expect(e.errors.map(x => x.code)).toEqual(['connection-lost']))
+    expect([...server.nodes].filter(([, n]) => n.type === 'file').map(([p, n]) => [p, n.data.toString()])).toEqual([['/d/a.txt', 'one']])
+    adapt = f => f
+    expect(await readFile(e.localPath, 'utf8')).toBe('two')
+  })
+
+  it('does not put an older version in place of the file when that could not be saved as one', async () => {
+    server.put('/d/.duckversions/a-20230906102017.762.txt', 'years ago'); server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt', setup({ 'versioning.enable': 'true', 'editor.upload.temporary': 'false' }))
+    adapt = f => ({ ...f, write: async () => { throw new BackendError('quota-exceeded') }, move: { ...f.move!, run: async (from, to, o) => { if (from.path === '/d/a.txt') throw new BackendError('access-denied'); return f.move!.run(from, to, o) } } })
+    await writeFile(e.localPath, 'two')
+    await until(() => expect(e.errors.map(x => x.code)).toEqual(['quota-exceeded']))
+    await settle()
+    expect([server.text('/d/a.txt'), server.text('/d/.duckversions/a-20230906102017.762.txt')]).toEqual(['one', 'years ago'])
+  })
+  it('finds the old file when the answer to its saving as a version was lost', async () => {
+    server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt', setup({ 'versioning.enable': 'true', 'editor.upload.temporary': 'false', 'connection.retry': '0' }))
+    let lost = false
+    adapt = f => ({ ...f, move: { ...f.move!, run: async (from, to, o) => { const r = await f.move!.run(from, to, o); if (from.path === '/d/a.txt' && !lost) { lost = true; throw new BackendError('connection-lost') } return r } } })
+    await writeFile(e.localPath, 'two')
+    await until(() => expect(e.errors.map(x => x.code)).toEqual(['connection-lost']))
+    expect(server.text('/d/a.txt')).toBe('one')
+  })
+
   it('never keeps the editor from saving while it reads the file', async () => {
     server.put('/d/a.txt', 'one')
     const e = await open('/d/a.txt'), next = join(dirname(e.localPath), 'next.tmp')
@@ -195,7 +249,7 @@ it('survives an upload that ends before its file was opened', async () => {
   const uncaught: unknown[] = [], listeners = process.listeners('uncaughtException')
   process.removeAllListeners('uncaughtException').on('uncaughtException', e => { uncaught.push(e) })
   try {
-    const replacing = t.pool.use(s => replaceFile(s, { path: '/d/a.txt', type: 'file' }, current, { path: join(temp, 'missing'), size: 3 }, { options, versioning: createCustomVersioning(() => options), temporaryId: 'x' }))
+    const replacing = t.pool.use(s => replaceFile(s, { path: '/d/a.txt', type: 'file' }, current, { path: join(temp, 'missing'), size: 3 }, { options, versioning: createCustomVersioning(() => options), temporaryId: 'x', progress: {} }))
     await expect(replacing).rejects.toMatchObject({ code: 'access-denied' })
     await new Promise(r => setTimeout(r, 100))
   } finally { process.removeAllListeners('uncaughtException'); for (const l of listeners) process.on('uncaughtException', l) }

@@ -134,8 +134,8 @@ export class SyncPlan {
     } else {
       const comparison = one ? undefined : await compareFiles({ facts: remoteFacts, stored: storedChecksum(this.#run, this.#run.source, pair.remote) }, { facts: localFacts, hash: algorithm => hashFile(pair.local, algorithm, this.#run.signal) })
       if (comparison?.same) return
-      // An interrupted upload leaves a file that is newer than the complete one.
-      if (comparison?.newer === 1 && await this.#isUnfinished(pair)) comparison.newer = -1
+      // An interrupted upload leaves a file that is newer than the complete one, or has no date.
+      if (comparison && comparison.newer !== -1 && await this.#isUnfinished(pair)) comparison.newer = -1
       this.#include(parent)
       this.#entries.set(pair.id, { ...rest, ...facts, folder: false, ...(comparison && { comparison }) })
     }

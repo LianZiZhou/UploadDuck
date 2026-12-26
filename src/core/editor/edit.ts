@@ -8,6 +8,7 @@ import type { FSWatcher } from 'chokidar'
 import type { Host } from '../contracts/host.ts'
 import type { PathRef, RemoteItem } from '../contracts/item.ts'
 import type { CustomVersioning, PreferenceStore, SessionPool } from '../contracts/services.ts'
+import type { Session } from '../contracts/session.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { sanitizeLocalName } from '../transfer/names.ts'
 import { Mutex, sleep } from '../util/async.ts'
@@ -15,7 +16,8 @@ import { isDescendant, refOf } from '../util/paths.ts'
 import { hashStream } from '../util/streams.ts'
 import type { EditOptions } from './index.ts'
 import { removeWorkingCopy, writeRecord } from './leftovers.ts'
-import { currentRef, replaceFile, sameRevision, statOrUndefined } from './replace.ts'
+import { currentRef, replaceFile, sameRevision, statOrUndefined, undoReplace } from './replace.ts'
+import type { Progress } from './replace.ts'
 
 export interface EditSessionOptions {
   pool: SessionPool
@@ -242,14 +244,15 @@ export class EditSession {
       // Asked without occupying a connection.
       if (!await onConflict(this.#o.file, current)) { this.#declined = source.hash; return }
     }
-    const temporaryId = randomUUID()
-    let repeated = false
+    const temporaryId = randomUUID(), progress: Progress = {}
+    const options = (session: Session) => ({ options: preferences.forHost(session.host, session.descriptor), versioning, temporaryId, progress })
     const uploaded = await pool.use(async session => {
-      const o = { options: preferences.forHost(session.host, session.descriptor), versioning, temporaryId, repeated }
       // The lost attempt may have given the file a new id.
-      const { fileId: _, ...place } = file, target: PathRef = repeated ? place : file
-      repeated = true
-      return session.features.stat(await replaceFile(session, target, current, source, o))
+      const { fileId: _, ...place } = file, target: PathRef = progress.repeated ? place : file
+      try { return await session.features.stat(await replaceFile(session, target, current, source, options(session))) } finally { progress.repeated = true }
+    }).catch(async (e: unknown) => {
+      await pool.use(session => undoReplace(session, file, options(session))).catch(() => undefined)
+      throw e
     })
     this.#file = currentRef({ ...file, ...refOf(uploaded) })
     this.#remote = uploaded

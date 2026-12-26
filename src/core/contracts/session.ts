@@ -58,6 +58,11 @@ export interface SessionFeatures {
    * first byte that is not confirmed to the last one sent, not of the number of requests. Absent: stored in order.
    */
   writeWindow?: number
+  /**
+   * An interrupted `write` never looks like a finished file: the previous one stays in its place, or `stat` and listings show
+   * neither size nor date. Synchronisations then replace files in place, which keeps their metadata and access rights.
+   */
+  marksIncomplete?: boolean
   mkdir?(directory: PathRef, options?: MkdirOptions): Promise<RemoteItem>
   /** Creates an empty file. The caller falls back to `write` with an empty stream. */
   touch?(file: PathRef, options?: WriteAttributes & OpOptions): Promise<RemoteItem>

@@ -122,7 +122,8 @@ export class Browser {
 
   async #read(remote: Remote, directory: PathRef, versions: boolean, onUnreadable: NonNullable<ListOptions['onUnreadable']>): Promise<RemoteItem[]> {
     const { cache, vaults } = this.connection
-    await this.enter(remote, directory.path)
+    // Whoever opens an encrypted folder wants to see that one, and not the folder of the same name in the open vault.
+    if (directory.vault?.unlocked !== false) await this.enter(remote, directory.path)
     const generation = cache.generation, open = vaults.service.find(directory.path)?.directory.path
     let pending: RemoteItem[] = []
     const flush = () => {
@@ -147,7 +148,8 @@ export class Browser {
         clearInterval(timer)
         let opened = false
         try { opened = await vaults.unlock(remote, directory, this.prompts) } catch (e) {
-          if (remote.signal.aborted) throw e
+          // After an outage the listing is repeated as a whole. Nobody has asked for encrypted names.
+          if (remote.signal.aborted || toBackendError(e).retriable) throw e
           this.#context.hub.emitTo(this.id, 'browser.error', { browser: this.id, error: toBackendError(e).toJSON() })
         }
         if (opened) {

@@ -13,6 +13,9 @@ import { vaultFailure } from './primitives.ts'
 import { signalOf } from './vault.ts'
 import type { Io, Vault } from './vault.ts'
 
+/** Clear text in one chunk; the Unified Vault Format has a little less. */
+const MAX_CHUNK = 32 * 1024
+
 /** Vaults known to the service. */
 export interface Registry {
   /** Unlocked vault that contains `path` or starts there. */
@@ -93,8 +96,9 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
       await registry.guard(f, ref.path, options)
       return f.write!(ref, source, options)
     }),
-    // Encryption only adds to distances, so what is safe on the server is safe here.
-    writeWindow: f.writeWindow,
+    // A gap in the encrypted file makes its whole chunk unreadable. The second chunk covers the header and what encryption adds.
+    writeWindow: f.writeWindow && f.writeWindow + 2 * MAX_CHUNK,
+    marksIncomplete: f.marksIncomplete,
     mkdir: f.mkdir && (async (ref, options) => {
       const vault = inside(ref)
       if (vault) return operations.mkdir(vault, io, ref, options)

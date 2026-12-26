@@ -10,7 +10,7 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 
 ### Interrupted transfers
 
-> **Defect in uploads with SFTP, not corrected yet.** If you stop an SFTP upload and continue it later, the finished file can have a gap in the middle that contains wrong data, **and UploadDuck reports the upload as complete**. In a test with the server SFTPGo this happened in 1 of 30 stopped uploads. Do not continue stopped SFTP uploads for now: upload the file again and choose *Overwrite*. If you have continued one before, compare the file with the original or upload it again. Uploads that ran without being stopped are not affected.
+> **Defect in uploads with SFTP. The correction is in the source code since 26 December 2026, 10:40, but has not been tested enough yet.** If you stopped an SFTP upload and continued it later, the finished file could have a gap in the middle that contains wrong data, **and UploadDuck reports the upload as complete**. In a test with the server SFTPGo this happened in 1 of 30 stopped uploads. Until the correction is confirmed, do not continue stopped SFTP uploads: upload the file again and choose *Overwrite*. If you have continued one before, compare the file with the original or upload it again. Uploads that ran without being stopped are not affected.
 
 **On servers such as FTP, SFTP, SMB and WebDAV, an upload can replace the old file from the first byte.** It is normally written under its final name. If it is interrupted, an incomplete file lies there and the old one is gone.
 
@@ -18,7 +18,9 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 | --- | --- |
 | Upload to such a server | An incomplete file under the final name |
 | Upload with a temporary name (see below) | `report.txt-` and a long identifier. The old file stays until the new one is complete. |
-| Synchronization with FTP, SFTP, WebDAV, SMB, iRODS, Azure and the local disk | `report.txt-`, a long identifier and `.duckpart`. The old file stays, unless the server does not allow renaming. |
+| Synchronization with FTP, SFTP, WebDAV, SMB and the local disk | `report.txt-`, a long identifier and `.duckpart`. The old file stays, unless the server does not allow renaming. The same applies to append and page blobs on Azure, and to iRODS before version 4.2.9. |
+| Synchronization with iRODS 4.2.9 or later | An incomplete file under the final name. The old one is gone, but the server marks the new one as incomplete, so that nobody takes it for a finished file. |
+| Upload to Azure as block blob, the default | The old file stays until the new one is complete. |
 | Upload in parts, for example to Amazon S3 | No visible file and the old one unchanged, but the parts are stored and **may cost money** |
 | Download | `report.txt.duckpart` and `report.txt.duckpart.json`. The file under the final name is never incomplete. |
 
@@ -27,9 +29,13 @@ What to do:
 - Continue the transfer in the window **Transfers**, or upload the file again. With SFTP, only upload it again.
 - Turn on **Edit > Preferences > Transfers > Upload with temporary filename** if other people or programs read the files while you upload them, or if the old file must not be lost.
 - Do not write to the same file with the application and with `uduck` at the same time. Only the transfers of one program wait for each other.
-- When you remove a transfer from the list, UploadDuck deletes its temporary files and parts from the server. It tries this for up to a minute and does not ask for a password. If it does not succeed, they stay. For Amazon S3, a lifecycle rule for the bucket can delete incomplete uploads.
+- When you remove a transfer from the list, UploadDuck deletes its temporary files and parts from the server. It tries this for up to a minute and does not ask for a password. If it does not succeed, they stay.
+- **An upload, or a copy on the server, that is canceled at the very end or while the application quits can leave unfinished parts on Amazon S3 and Backblaze B2, which may cost money.** Choose **View > Show Hidden Files**: UploadDuck then shows them as grayed out files, and you can delete them. A lifecycle rule of the bucket that cancels incomplete uploads removes them automatically.
+- **Google Cloud Storage** also keeps the parts of unfinished uploads without a time limit and [charges for their storage](https://docs.cloud.google.com/storage/docs/multipart-uploads). UploadDuck cannot show them there. Give the bucket a [lifecycle rule](https://docs.cloud.google.com/storage/docs/lifecycle) with the action `AbortIncompleteMultipartUpload` and the condition `age`, for example in the Google Cloud console.
 
-**A continued file can be wrong in rare cases.** Before it continues a file, UploadDuck compares the first and the last 64 KB of the existing part with the source. If they differ or cannot be read, it starts from the beginning. It does not notice a difference that lies only in between, for example if the source was changed there after the interruption. With the action *Resume*, files of the same size are skipped, unless a checksum shows that they differ. If in doubt, choose *Overwrite*.
+**A continued file can be wrong in rare cases.** Before it continues a file, UploadDuck compares the first and the last 64 KB of the existing part with the source. If they differ or cannot be read, it starts from the beginning. Servers for SFTP and SMB may store data in any order, so UploadDuck does not trust the last 4 MB (SFTP) or 8 MB (SMB) before the interruption and sends them again. It does not notice a difference that lies only in the middle of the older part, for example if the source was changed there, or if another program had begun the file. With the action *Resume*, files of the same size are skipped, unless a checksum shows that they differ. If in doubt, choose *Overwrite*.
+
+**What a synchronization and an upload with a temporary name do not keep.** The new file takes the place of the old one by renaming. UploadDuck sets permissions, owner and group again if the server allows it. Some properties of the old file are lost: custom properties on WebDAV, an access control list of its own on SMB and on a local Windows disk (the file gets the list of its folder), and extended attributes and access control lists on SFTP. If they matter, upload these files with *Overwrite* and without a temporary name instead. This writes into the existing file, but an interruption then leaves it incomplete.
 
 ### Links on Samba servers
 

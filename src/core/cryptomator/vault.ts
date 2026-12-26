@@ -320,16 +320,21 @@ export class Vault {
     return all
   }
   #delete(io: Io, refs: PathRef[], options?: OpOptions): Promise<void> { return io.features.delete!.run(refs, signalOf(options)) }
-  /** Removes the container of an entry that has nothing but its name. */
-  async tidy(io: Io, slot: Slot): Promise<void> {
+  /**
+   * Removes the container of an entry that has nothing but its name. `left`: the entry has another name now, or was to get one.
+   * What is still in the container may go later, when the server carries out a request whose answer got lost; so look again.
+   */
+  async tidy(io: Io, slot: Slot, left = false): Promise<void> {
     const { container } = slot
     if (!container || !io.features.delete) return
+    let used = false
     const done = await this.#cleanUp(io, async options => {
-      if ((await this.#contents(io, container, options)).some(i => i.name !== LONG_NAME)) return
+      used = (await this.#contents(io, container, options)).some(i => i.name !== LONG_NAME)
+      if (used) return
       if (await this.#isEmptied(io, slot, options)) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
       if (slot.long?.beside) await this.#delete(io, [this.ref(slot.long.path)], options)
     })
-    if (done) this.#leftovers.delete(container); else this.#leftovers.add(container)
+    if (done && !(used && left)) this.#leftovers.delete(container); else this.#leftovers.add(container)
   }
   /** Ends an interrupted removal of `refs` where nothing or only a name is left, which would be reported as unreadable. */
   async tidyAll(io: Io, refs: PathRef[]): Promise<void> {

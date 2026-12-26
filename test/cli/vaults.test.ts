@@ -1,11 +1,11 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { cpSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { createVaultService } from '../../src/core/cryptomator/index.ts'
 import { descriptors } from '../../src/protocols/local/descriptor.ts'
 import { protocol } from '../../src/protocols/local/index.ts'
 import { createTestContext, testHost } from '../support/context.ts'
-import { bundle, converse, createHome, PROFILE, python, startFtp, startS3 } from './support.ts'
+import { bundle, converse, createHome, PROFILE, python, startFtp, startS3, startSftp } from './support.ts'
 import type { Home, PythonServer } from './support.ts'
 
 /** Moving and copying unlocked vaults. The FTP server cannot copy, so that every file passes through uduck; S3 copies by itself. */
@@ -139,6 +139,36 @@ describe.skipIf(!python)('vaults that are moved and copied', () => {
     }
     expect(existsSync(join(ftp.root, 'taken'))).toBe(false)
     await opens(run, url('/v/'))
+  })
+
+  it('do not lose their keys', async () => {
+    for (const name of ['masterkey.cryptomator', 'vault.cryptomator', ...(process.platform === 'linux' ? [] : ['Masterkey.Cryptomator'])]) {
+      for (const env of [{ UDUCK_VAULT_PASSPHRASE: 'correct' }, {}] as Record<string, string>[]) for (const args of [['--delete', '-y', url(`/v/${name}`)], ['--move', '-y', url(`/v/${name}`), url('/taken')]]) {
+        const result = await home.run(args, { env: { UDUCK_PASSWORD: 'quack', 'connection.unsecure.warning': 'false', ...env } })
+        expect(result.code, `${args.join(' ')}: ${result.stderr}`).toBeGreaterThan(1)
+        expect(result.stderr).not.toContain('Unexpected error')
+        expect(stored('v'), args.join(' ')).toEqual(original)
+      }
+    }
+    expect((await run('--delete', '-y', url('/v/*.cryptomator'))).code).toBe(5)
+    expect(stored('v')).toEqual(original)
+  })
+
+  it.runIf(process.platform === 'win32')('are not reached through the names that Windows has for the contents of a folder', async () => {
+    const sftp = await startSftp()
+    try {
+      cpSync(join(ftp.root, 'v'), join(sftp.root, 'v'), { recursive: true })
+      home.file('secret.txt', 'NEW CLEAR')
+      const at = `sftp://user@127.0.0.1:${sftp.port}/v`, o = { env: { UDUCK_PASSWORD: 'secret', UDUCK_VAULT_PASSPHRASE: 'correct' } }
+      const files = () => readdirSync(join(sftp.root, 'v'), { recursive: true, encoding: 'utf8' }).filter(n => statSync(join(sftp.root, 'v', n)).isFile())
+      for (const name of ['d::$INDEX_ALLOCATION', 'd:$I30:$INDEX_ALLOCATION']) {
+        const before = files()
+        expect((await home.run(['--delete', '-y', `${at}/${name}/`], o)).code).not.toBe(0)
+        expect(files()).toEqual(before)
+        await home.run(['--upload', '-y', `${at}/${name}/`, 'secret.txt'], o)
+        expect(files().some(n => readFileSync(join(sftp.root, 'v', n)).includes('NEW CLEAR'))).toBe(false)
+      }
+    } finally { await sftp.stop() }
   })
 
   describe('are opened when a wildcard leads into them', () => {

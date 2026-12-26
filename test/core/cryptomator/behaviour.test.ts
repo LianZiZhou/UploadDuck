@@ -531,12 +531,23 @@ describe('borders of the vault', () => {
     const url = { kind: 'web' as const, url: 'u', label: 'l' }
     const share = { password: false, recipientSearch: true, download: { supported: () => true, create: async () => url } }
     for (const encrypted of [false, true, undefined]) {
-      const raw = { ...altered(await memorySession(new MemoryServer()), f => ({ ...f, share, writeWindow: 5 })), ...(encrypted !== undefined && { encrypted }) }
+      const raw = { ...altered(await memorySession(new MemoryServer()), f => ({ ...f, share, writeWindow: 5, marksIncomplete: true })), ...(encrypted !== undefined && { encrypted }) }
       const session = createVaultService().wrap(raw)
       expect(session.encrypted).toBe(encrypted)
-      expect(session.features.writeWindow).toBe(5)
+      expect(session.features.writeWindow).toBe(5 + 65_536)
+      expect(session.features.marksIncomplete).toBe(true)
       expect(session.features.share).toMatchObject({ password: false, recipientSearch: true })
       expect([session.features.share!.upload, session.features.share!.recipients, session.ping]).toEqual([undefined, undefined, undefined])
+    }
+  })
+  it('does not make up the size and date of a file when the server reports none', async () => {
+    const LONG_FILE = 'long '.repeat(40)
+    const hide = <T extends { type: string; attributes: object }>(i: T): T => i.type === 'file' ? { ...i, attributes: { etag: 'e' } } : i
+    const o = await newVault({ raw: s => altered(s, f => ({ ...f, stat: async (r, x) => hide(await f.stat(r, x)), async *list(d, x) { for await (const c of f.list(d, x)) yield c.map(hide) } })) })
+    for (const name of ['short', LONG_FILE]) {
+      await put(o.session, '/vault/' + name, 'x')
+      const listed = (await listAll(o.session, folder('/vault'))).find(i => i.name === name)!
+      for (const { attributes } of [listed, await o.session.features.stat(file('/vault/' + name))]) expect([attributes.size, attributes.modified, 'size' in attributes]).toEqual([undefined, undefined, false])
     }
   })
   it('reads and restores previous versions', async () => {

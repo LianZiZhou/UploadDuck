@@ -56,12 +56,14 @@ const withBuffer = (fixed: Buffer, ...buffer: Buffer[]): Buffer => {
 }
 const bigint = (n: number): bigint => BigInt(n)
 
-export function sessionSetup(token: Buffer, securityMode: number): Operation {
+/** `previous` is a session of the same user whose connection was lost, which the server ends now. */
+export function sessionSetup(token: Buffer, securityMode: number, previous: bigint): Operation {
   const b = body(25)
   b[3] = securityMode
   b.writeUInt32LE(1, 4) // Capabilities: DFS
   b.writeUInt16LE(HEADER + b.length, 12)
   b.writeUInt16LE(token.length, 14)
+  b.writeBigUInt64LE(previous, 16)
   return { command: Command.SESSION_SETUP, body: withBuffer(b, token) }
 }
 

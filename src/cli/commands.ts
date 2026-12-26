@@ -171,6 +171,7 @@ const move: Run = async (context, args) => {
     if (isFolder(source)) throw new BackendError('conflict', 'A file with the name of the folder already exists', { path: target.path })
     if (action === 'cancel' || (action === undefined && !await mayReplace(context, target.path))) throw new BackendError('conflict', 'The target already exists', { path: target.path })
   }
+  await from.protect([source.path])
   // Keeps vaults encrypted, and asks before files leave one.
   await relocate({ remote: from.remote, vaults: from.vaults, prompts: context.prompts, caseSensitive, replace: true }, 'move', [{ source: refOf(source), target }])
   info(context, `Moved ${printable(source.path)} to ${printable(target.path)}`)
@@ -210,6 +211,7 @@ const remove: Run = async (context, args) => {
   }
   // A link is deleted itself, never what it leads to.
   const trash = context.preferences.forHost(server.pool.host, server.pool.descriptor).getBoolean('browser.delete.trash', true)
+  await server.protect(items.map(i => i.path))
   await deleteTree(server.remote, items.map(refOf), trash)
   for (const item of items) info(context, `Deleted ${printable(item.path)}`)
 }

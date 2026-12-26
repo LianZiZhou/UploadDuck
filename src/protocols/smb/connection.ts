@@ -102,6 +102,7 @@ export class Connection {
   #error: BackendError | undefined
   #lastActivity = Date.now()
   #watchdog: NodeJS.Timeout | undefined
+  readonly #ended = new AbortController()
   readonly #outgoing: Buffer[] = []
   #flushing = false
   /** Partially received length prefix and message. */
@@ -121,6 +122,8 @@ export class Connection {
   }
 
   get closed(): boolean { return this.#error !== undefined }
+  /** Aborts with the error when the connection ends, for work that has no request under way. */
+  get ended(): AbortSignal { return this.#ended.signal }
 
   destroy(e: BackendError): void {
     if (this.#error) return
@@ -131,6 +134,7 @@ export class Connection {
     this.#pending.clear()
     this.#waiting = []
     for (const p of failed) p.reject(e)
+    this.#ended.abort(e)
     this.#onClose(e)
   }
 

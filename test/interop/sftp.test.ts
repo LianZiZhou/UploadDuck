@@ -1,12 +1,12 @@
 import { createHmac } from 'node:crypto'
-import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import net from 'node:net'
+import { createReadStream, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { file, listAll } from '../support/conformance.ts'
-import { opensshSftpServer, available as python, startServer } from '../protocols/sftp/server.ts'
+import { brittle } from './brittle.ts'
 import { installed } from './install.ts'
+import { opensshInstalled, startOpenssh } from './openssh.ts'
 import { dataFolder } from './process.ts'
 import { startRclone } from './rclone.ts'
 import { digestOf, mib, Sample } from './sample.ts'
@@ -33,17 +33,6 @@ function oneTimeCode(secret: string, now: number): string {
   return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0')
 }
 
-/** Forwards connections until `cut`, which resets them like a broken network. */
-async function brittle(port: number): Promise<{ port: number; cut(): void; close(): Promise<void> }> {
-  const sockets = new Set<net.Socket>()
-  const server = net.createServer(near => {
-    const far = net.connect(port, '127.0.0.1')
-    for (const [a, b] of [[near, far], [far, near]] as const) { sockets.add(a); a.pipe(b); a.on('error', () => b.destroy()); a.on('close', () => { sockets.delete(a); b.destroy() }) }
-  })
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
-  const cut = () => { for (const s of sockets) s.resetAndDestroy() }
-  return { port: (server.address() as net.AddressInfo).port, cut, close: () => { cut(); return new Promise(done => server.close(() => done())) } }
-}
 /** What is left of an upload that ends in the middle has to be a true beginning of the file, or resuming would hide the damage. */
 function interruptions(name: string, start: () => Promise<Target>): void {
   describe(`${name} interruptions`, () => {
@@ -167,18 +156,6 @@ describe.skipIf(!installed('rclone'))('rclone', () => {
   interop('rclone SFTP', () => startRclone('sftp'), WINDOWS)
 })
 
-/** Transport and login are those of asyncssh here; only the SFTP server is the one of OpenSSH. */
-describe.skipIf(!python || !opensshSftpServer)('sftp-server of OpenSSH', () => {
-  const start = async (): Promise<Target> => {
-    const folder = dataFolder('openssh')
-    const disk = join(folder, 'files')
-    mkdirSync(disk)
-    const server = await startServer({ root: disk, password: duck.password, sftpServer: opensshSftpServer })
-    const base = '/' + disk.replaceAll('\\', '/').replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase())
-    return {
-      protocol: 'sftp', credentials: duck, disk, root: process.platform === 'win32' ? base : disk, host: { port: server.port },
-      async close() { await server.stop(); rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) },
-    }
-  }
-  interop('OpenSSH sftp-server', start, WINDOWS)
+describe.skipIf(!opensshInstalled)('sftp-server of OpenSSH', () => {
+  interop('OpenSSH sftp-server', startOpenssh, WINDOWS)
 })

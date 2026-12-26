@@ -129,6 +129,8 @@ export class IrodsSession extends BaseSession {
       stat: (item, options = {}) => catalog.stat(item, options.signal),
       read: (file, options = {}) => readObject(connection, file.path, options, config.bufferSize).catch(e => this.#explain(e, file.path, options)),
       write: (file, source, options) => this.#write(file, source, options).catch(e => this.#explain(e, file.path, options)),
+      // Older servers show what an interrupted upload has left like any other file.
+      marksIncomplete: connection.atLeast(4, 2, 9),
       // Verified by the server when the file is closed; SHA-256 is the default of all supported versions.
       checksumAlgorithm: 'sha256',
       mkdir: async (directory, options = {}) => {

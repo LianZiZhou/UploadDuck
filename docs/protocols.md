@@ -96,7 +96,7 @@ Not tested: vsftpd, ProFTPD, Pure-FTPd, IIS and other widespread servers.
 | Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Servers: SFTP server of OpenSSH, asyncssh. **Continuing a stopped upload can damage the file**, see below |
 | With a shell on the server | Commands, checksums, creating and unpacking archives (tar, zip) | Shell of Git for Windows; `zip` replaced by a test program |
 
-Longer tests with other servers have shown a [defect](known-limits.md#interrupted-transfers): an upload that was stopped and then continued can have a gap in the middle. Until it is corrected and the tests are repeated, their results are not listed here.
+Longer tests with other servers have shown a [defect](known-limits.md#interrupted-transfers): an upload that was stopped and then continued can have a gap in the middle. It has been corrected since. Until the correction is confirmed and the tests are repeated, their results are not listed here.
 
 The SFTP server of OpenSSH ran behind asyncssh, which did the login. Not tested: a complete OpenSSH server with its own login. FIDO2 keys without an agent are not supported.
 

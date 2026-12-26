@@ -26,6 +26,7 @@ describe('SFTP servers that work in parallel', () => {
   let stuck: ((offset: number) => boolean) | undefined
   let stuckFor = 300
   let stuckFails = false
+  let cutDelay = 0
   let onCut: (() => 'refused' | void) | undefined
   let onWrite: ((client: Connection, written: number) => void) | undefined
   let server: InstanceType<typeof ssh2.Server>
@@ -73,7 +74,10 @@ describe('SFTP servers that work in parallel', () => {
         store(name, offset, copy)
         answer(() => sftp.status(id, OK))
       }
-      if (stuck?.(offset)) return void setTimeout(() => later(stuckFails ? () => answer(() => sftp.status(id, FAILURE)) : run), stuckFor)
+      if (stuck?.(offset)) {
+        const late = stuckFails ? () => answer(() => sftp.status(id, FAILURE)) : run
+        return void setTimeout(() => later(late), stuckFor)
+      }
       later(run)
       onWrite?.(client, written += data.length)
     })
@@ -83,12 +87,15 @@ describe('SFTP servers that work in parallel', () => {
       else sftp.status(id, data ? END_OF_FILE : FAILURE)
     })))
     sftp.on('FSTAT', (id, handle) => later(() => answer(() => { const name = path(handle); if (name === undefined) sftp.status(id, FAILURE); else sftp.attrs(id, attributes(name)) })))
-    sftp.on('FSETSTAT', (id, handle, { size }) => later(() => {
+    sftp.on('FSETSTAT', (id, handle, { size }) => {
+      // The file is open already when the work begins, so that closing the handle does not stop it.
       const name = path(handle)
-      if (size !== undefined && onCut?.() === 'refused') return answer(() => sftp.status(id, FAILURE))
-      if (name !== undefined && size !== undefined) { const old = files.get(name)!; files.set(name, size <= old.length ? Buffer.from(old.subarray(0, size)) : Buffer.concat([old, Buffer.alloc(size - old.length)])) }
-      answer(() => sftp.status(id, name === undefined ? FAILURE : OK))
-    }))
+      setTimeout(later, size === undefined ? 0 : cutDelay, () => {
+        if (size !== undefined && onCut?.() === 'refused') return answer(() => sftp.status(id, FAILURE))
+        if (name !== undefined && size !== undefined) { const old = files.get(name)!; files.set(name, size <= old.length ? Buffer.from(old.subarray(0, size)) : Buffer.concat([old, Buffer.alloc(size - old.length)])) }
+        answer(() => sftp.status(id, name === undefined ? FAILURE : OK))
+      })
+    })
     sftp.on('CLOSE', (id, handle) => later(() => { handles.delete(handle.toString()); answer(() => sftp.status(id, OK)) }))
   }
   beforeAll(async () => {
@@ -198,29 +205,38 @@ describe('SFTP servers that work in parallel', () => {
       await session.close()
     }
   }, 60_000)
-  it('does not cut the file later on when the server takes too long', async () => {
-    const data = sample(3_000_000, 3)
+  // The late block is stored, or it fails, so that there would be something to cut.
+  it.each([false, true])('leaves the next upload alone when an answer comes late (failing: %s)', async fails => {
+    const data = sample(3_000_000, 3), other = sample(400_000, 4), path = `/late-${fails}`
     let cuts = 0
     onCut = () => { cuts++ }
     stuck = offset => offset === 5 * BLOCK
-    stuckFor = 7000
-    // Then there is something to cut, but too late.
-    stuckFails = true
+    stuckFor = 6000
+    stuckFails = fails
     const controller = new AbortController()
     onWrite = (_, written) => { if (written > 1_000_000) controller.abort() }
     const session = await open(), started = Date.now()
-    await expect(session.features.write!(file('/late'), source(data), { size: data.length, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
-    expect(Date.now() - started).toBeLessThan(6500)
-    onWrite = undefined; stuck = undefined; stuckFails = false
-    // The next upload waits for the late block, which would otherwise end up in the new file.
-    const other = sample(100_000, 4)
-    await session.features.write!(file('/late'), source(other), { size: other.length })
-    expect(files.get('/late')!.equals(other)).toBe(true)
-    await new Promise(r => setTimeout(r, 500))
-    expect([files.get('/late')!.equals(other), cuts]).toEqual([true, 0])
-    onCut = undefined
+    await expect(session.features.write!(file(path), source(data), { size: data.length, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+    expect(Date.now() - started).toBeLessThan(5800)
+    onWrite = undefined; stuck = undefined
+    await session.features.write!(file(path), source(other), { size: other.length })
+    // By then the late block has been answered.
+    await new Promise(r => setTimeout(r, Math.max(0, started + 6800 - Date.now())))
+    expect([firstDifference(files.get(path)!, other), files.get(path)!.length, cuts]).toEqual([-1, other.length, 0])
+    onCut = undefined; stuckFor = 300; stuckFails = false
     await session.close()
   }, 20_000)
+  it('waits for a cut that was sent before the upload was cancelled', async () => {
+    files.set('/slow-cut', Buffer.alloc(900_000, 'old'))
+    cutDelay = 600
+    const session = await open(), other = sample(800_000, 7)
+    await expect(session.features.write!(file('/slow-cut'), source(sample(900_000, 8), 300_000), { append: true, offset: 300_000, size: 600_000, signal: AbortSignal.timeout(100) })).rejects.toMatchObject({ code: 'canceled' })
+    await session.features.write!(file('/slow-cut'), source(other), { size: other.length })
+    await new Promise(r => setTimeout(r, 900))
+    expect([files.get('/slow-cut')!.length, files.get('/slow-cut')!.equals(other)]).toEqual([other.length, true])
+    cutDelay = 0
+    await session.close()
+  })
   it('starts again where files cannot be cut', async () => {
     onCut = () => 'refused'
     files.set('/fixed', Buffer.alloc(1000, 'old'))

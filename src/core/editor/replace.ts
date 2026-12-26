@@ -34,16 +34,25 @@ export interface ReplaceOptions {
   versioning: CustomVersioning
   /** Part of the name of the temporary file, the same for all attempts of one upload. */
   temporaryId: string
+  /** What the attempts of one upload have done so far; one object for all of them. */
+  progress: Progress
+}
+export interface Progress {
   /** An earlier attempt has failed and may have done a part of the work. */
   repeated?: boolean
+  /** Uploaded, but not in its place yet. */
+  temporary?: PathRef
+  /** The old file is among the versions, or may be there because the answer was lost. */
+  archived?: 'yes' | 'maybe'
 }
 
 /**
  * Uploads a local file over `file`, keeps what the server knows about it and returns its new address. `current` is undefined
- * when it was deleted meanwhile.
+ * when it was deleted meanwhile. Leaves everything as it is when it fails, for the next attempt; the last one is followed by
+ * `undoReplace`.
  */
 export async function replaceFile(session: Session, file: PathRef, current: RemoteItem | undefined, source: { path: string; size: number }, o: ReplaceOptions): Promise<PathRef> {
-  const { features, descriptor } = session, { versioning } = o
+  const { features, descriptor } = session, { versioning, progress } = o
   if (!features.write) throw new BackendError('unsupported', 'The connection is read-only', { path: file.path })
   const write = async (target: PathRef, exists: boolean, attributes: Partial<WriteOptions>): Promise<PathRef> => {
     const content = createReadStream(source.path)
@@ -61,21 +70,13 @@ export async function replaceFile(session: Session, file: PathRef, current: Remo
   }
   /** Keeps the current file as a version while `replace` puts the new one in its place. */
   const keepingVersion = async <T>(replace: () => Promise<T>): Promise<T> => {
-    const present = current && versioning.enabled(session, file) ? await statOrUndefined(session, file) : undefined
+    const present = current && progress.archived !== 'yes' && versioning.enabled(session, file) ? await statOrUndefined(session, file) : undefined
     // The earlier attempt has moved the old file already, or even stored the new one.
-    if (!present || (o.repeated && !sameRevision(present.attributes, current!.attributes))) return replace()
+    if (!present || (progress.repeated && !sameRevision(present.attributes, current!.attributes))) return replace()
+    progress.archived = 'maybe'
     await versioning.save(session, file)
-    try { return await replace() } catch (e) {
-      // Nothing is lost, but the file would be missing at its place.
-      await restore().catch(() => undefined)
-      throw e
-    }
-  }
-  const restore = async () => {
-    const [latest] = await versioning.list(session, file)
-    if (!latest) return
-    if (await statOrUndefined(session, file)) await features.delete!.run([file])
-    await versioning.revert(session, latest)
+    progress.archived = 'yes'
+    return replace()
   }
 
   // Servers with plain files show half-written content during an upload. Renaming would replace a link by a file.
@@ -83,14 +84,18 @@ export async function replaceFile(session: Session, file: PathRef, current: Remo
   const indirect = current?.type === 'file' && (descriptor.category === 'server' || descriptor.category === 'local')
     && o.options.getBoolean('editor.upload.temporary', true) && features.delete && features.move?.supported(temporary, file)
   if (indirect) {
+    const exists = progress.temporary !== undefined
+    progress.temporary = temporary
     try {
-      await write(temporary, o.repeated === true, attributes)
+      await write(temporary, exists, attributes)
       await keepingVersion(() => features.move!.run(temporary, file, { overwrite: true }))
+      delete progress.temporary
       return currentRef(file)
     } catch (e) {
-      await features.delete!.run([temporary]).catch(() => undefined)
-      // The folder may not allow new files although the file itself is writable.
+      // The folder may not allow new files although the file itself is writable. The server has answered, so that no other
+      // request is on its way.
       if (!['access-denied', 'unsupported', 'conflict'].includes(toBackendError(e).code)) throw e
+      await features.delete!.run([temporary]).then(() => { delete progress.temporary }, () => undefined)
     }
   }
   const direct = () => write(file, current !== undefined, attributes)
@@ -99,4 +104,22 @@ export async function replaceFile(session: Session, file: PathRef, current: Remo
     if (toBackendError(e).code !== 'access-denied') throw e
     return direct()
   }
+}
+
+/**
+ * Puts everything back after the last attempt has failed. Never between two attempts: a server may carry out a deletion late,
+ * when its connection is long broken, and would delete what the next attempt has stored.
+ */
+export async function undoReplace(session: Session, file: PathRef, { versioning, progress }: ReplaceOptions): Promise<void> {
+  const { features } = session
+  if (progress.temporary) await features.delete?.run([progress.temporary]).catch(() => undefined)
+  if (!progress.archived) return
+  const present = await statOrUndefined(session, file)
+  // As long as the file is there, it may be the old one, and the latest version much older.
+  if (present && progress.archived === 'maybe') return
+  // Nothing is lost, but the file would be missing at its place.
+  const [latest] = await versioning.list(session, file)
+  if (!latest) return
+  if (present) await features.delete!.run([file])
+  await versioning.revert(session, latest)
 }

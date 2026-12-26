@@ -84,6 +84,14 @@ export function expectStatus(reply: Reply, path: string, ...accepted: number[]):
 /** File names can contain line breaks, which would look like other entries of the log. */
 const printable = (text: string): string => text.replace(/[\u0000-\u001f\u007f]/g, c => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)
 
+/**
+ * Sessions whose connection was lost, by server and user. The server may not know that yet and still carry out what it has
+ * received, such as writes to a file that is uploaded again. It ends them when the user logs in again.
+ */
+const lost = new Map<string, bigint[]>()
+/** Servers with a session that is logged in and not logged off. */
+const active = new Set<Server>()
+
 /** A server with an authenticated session and its connected shares. */
 export class Server {
   /** Name or address as given by the user or a DFS referral. */
@@ -126,7 +134,8 @@ export class Server {
     const socket = await this.#context.connector.connect({ host: this.host, port: this.#port, ...(signal && { signal }) })
     this.#trees.clear()
     this.#validated = false
-    this.#connection = new Connection(socket, { log: this.#context.log, timeout: this.#settings.timeout, onClose: this.#onClose })
+    const onClose = (e: BackendError) => { this.#remember(); this.#onClose(e) }
+    this.#connection = new Connection(socket, { log: this.#context.log, timeout: this.#settings.timeout, onClose })
     try {
       await this.#negotiate(signal)
     } catch (e) {
@@ -217,20 +226,32 @@ export class Server {
     this.#identity = identity
     try {
       await this.#authenticate(false, signal)
+      active.add(this)
+      lost.set(this.#account, (lost.get(this.#account) ?? []).filter(id => id !== this.#connection.sessionId))
     } catch (e) {
       this.#connection.destroy(toBackendError(e))
       throw e
     }
   }
 
+  get #account(): string { return `${this.address} ${this.#identity.domain}\\${this.#identity.user}`.toLowerCase() }
+  #remember(): void {
+    if (!active.delete(this)) return
+    const id = this.#connection.sessionId
+    // A server that was started again may have given the same number to a newer session.
+    if ([...active].some(s => s.#account === this.#account && s.#connection.sessionId === id)) return
+    lost.set(this.#account, [...(lost.get(this.#account) ?? []).slice(-15), id])
+  }
+
   async #authenticate(renew: boolean, signal?: AbortSignal): Promise<void> {
     const c = this.#connection, n = this.#negotiated, identity = this.#identity
+    const previous = renew ? undefined : lost.get(this.#account)?.shift()
     const ntlm = new NtlmClient(identity, this.host)
     let token: Buffer = initToken(ntlm.negotiate())
     let hash = n.hash
     this.#context.transcript('request', `SESSION_SETUP ${identity.user === '' ? '(anonymous)' : identity.domain ? `${identity.domain}\\${identity.user}` : identity.user}`)
     for (;;) {
-      const [reply] = await c.exchange([sessionSetup(token, this.#securityMode())], { signal, capture: true })
+      const [reply] = await c.exchange([sessionSetup(token, this.#securityMode(), previous ?? 0n)], { signal, capture: true })
       const { status, packet, request, sessionId } = reply!
       const more = status === Status.MORE_PROCESSING_REQUIRED
       if (!more) this.#context.transcript('response', statusName(status))
@@ -383,7 +404,7 @@ export class Server {
     if (this.closed) return
     // Files of canceled uploads are still being cut and closed; the end of the session would prevent that.
     if (this.#endings.size) await within(ENDING_TIMEOUT, Promise.all(this.#endings))
-    if (this.#connection.sessionId) await within(LOGOFF_TIMEOUT, this.#connection.exchange([empty(Command.LOGOFF)]))
+    if (active.has(this)) await within(LOGOFF_TIMEOUT, this.#connection.exchange([empty(Command.LOGOFF)]).then(() => { active.delete(this) }))
     this.#connection.destroy(new BackendError('connection-lost', 'The session is closed'))
   }
 }

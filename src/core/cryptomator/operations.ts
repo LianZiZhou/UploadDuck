@@ -294,7 +294,7 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
     if (slot.long) await vault.prepare(io, { path: slot.path, long: slot.long }, options)
     try {
       await move.run(from.container === undefined && type === 'file' ? await vault.content(io, { ...source, type }, options) : place(from), place(slot), { ...signalOf(options), ...(type === 'file' && overwrite) })
-    } catch (e) { await vault.tidy(io, from); throw e }
+    } catch (e) { await vault.tidy(io, from, true); throw e }
     if (from.long?.beside) await io.features.delete!.run([vault.ref(from.long.path)], signalOf(options))
     return
   }
@@ -303,7 +303,7 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
       await target(vault, io, { path: to.path, type }, options, async content => { await move!.run(await vault.content(io, { ...source, type }, options), content, { ...signalOf(options), ...overwrite }) })
     } finally {
       // What is left of the old name is empty once the file has the new one, also when only the answer got lost.
-      await vault.tidy(io, from)
+      await vault.tidy(io, from, true)
     }
     return
   }
@@ -313,7 +313,7 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
   try { await vault.discardEntry(io, from, options) } catch (e) {
     // Whoever deletes one of two names of a folder deletes the contents of both.
     if (await vault.isComplete(io, from)) await vault.discardEntry(io, slot)
-    else await vault.tidy(io, from)
+    else await vault.tidy(io, from, true)
     throw e
   }
 }

@@ -265,6 +265,7 @@ export class SftpSession extends BaseSession {
       const offset = append ? options.offset ?? (await this.#exists(sftp, path, o))?.size ?? 0 : 0
       // Appending uses explicit offsets, as some servers do not implement the flag.
       const handle = await sftp.open(encoded, OPEN.write | OPEN.create | (append ? 0 : OPEN.truncate), mode === undefined ? {} : { mode: mode & 0o7777 }, o)
+      let cut = Promise.resolve()
       const upload = new Upload(sftp, handle, { path, offset, pending: this.context.options.getNumber('sftp.write.maxunconfirmed', 64), ...(signal && { signal }) })
       try {
         if (append) {
@@ -273,7 +274,8 @@ export class SftpSession extends BaseSession {
           if (present < offset) throw new BackendError('conflict', 'The file on the server is shorter than expected, so that the upload cannot be continued there', { path, status: `resume:${present}` })
           // First, because after an interruption the rest of the old file would pass for uploaded data.
           if (present > offset) {
-            await sftp.fsetstat(handle, { size: offset }, o).catch((e: BackendError) => {
+            cut = sftp.fsetstat(handle, { size: offset }, { path })
+            await untilAborted(cut, signal).catch((e: BackendError) => {
               if (signal?.aborted || e.retriable) throw e
               throw new BackendError('conflict', 'The server cannot shorten files, so that the upload has to start again', { path, status: 'resume:0', cause: e })
             })
@@ -283,7 +285,7 @@ export class SftpSession extends BaseSession {
         if (size !== undefined && written !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${written}`, { path })
       } catch (e) {
         const late = AbortSignal.timeout(SETTLE_LIMIT)
-        const settled = upload.settle(late).then(() => sftp.close(handle)).catch(() => {}).finally(() => { if (unsettled.get(place) === settled) unsettled.delete(place) })
+        const settled = cut.catch(() => {}).then(() => upload.settle(late)).then(() => sftp.close(handle)).catch(() => {}).finally(() => { if (unsettled.get(place) === settled) unsettled.delete(place) })
         unsettled.set(place, settled)
         await untilAborted(settled, late).catch(() => {})
         throw e

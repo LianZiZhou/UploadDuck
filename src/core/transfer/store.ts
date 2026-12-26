@@ -195,7 +195,7 @@ function destination(job: Job, session: Session, append: boolean): PathRef {
   const { run, unit, target } = job, { move } = session.features
   const chosen = run.options.getBoolean('queue.upload.file.temporary', false)
   // An incomplete file on the server is newer than the complete one here, so that the next synchronisation would download it.
-  const needed = run.request.kind === 'sync' && !run.direct && !unit.direct && run.deps.resumeSupported(session.host.protocol)
+  const needed = run.request.kind === 'sync' && !session.features.marksIncomplete && !run.direct && !unit.direct && run.deps.resumeSupported(session.host.protocol)
   const begun = job.saved && job.saved.path !== target.path ? job.saved.path : undefined
   if (append || run.bulk || !(chosen || needed || begun)) return job.written = target
   const format = chosen ? run.options.getString('queue.upload.file.temporary.format', '{0}-{1}') : '{0}-{1}' + PARTIAL
@@ -228,13 +228,16 @@ async function writeOptions(job: Job, session: Session): Promise<WriteOptions> {
   }
 }
 
-function wantedMode({ run, unit, origin }: Job): number | undefined {
+function wantedMode({ run, unit, origin, before, written, target }: Job): number | undefined {
   const { file, preserve } = run.up.permissions
+  // A synchronisation is about contents: a script that is replaced stays executable.
+  if (run.request.kind === 'sync' && before?.mode !== undefined) return before.mode
   if (file !== undefined) return file
-  if (!preserve) return undefined
+  // Renaming would replace the permissions together with the file.
+  if (!preserve) return written && written.path !== target.path ? before?.mode : undefined
   // Windows has no permission bits that would mean anything on a server.
   const own = unit.way === 'up' && origin.local && process.platform === 'win32' ? undefined : unit.source.mode
-  return own ?? unit.existing?.mode
+  return own ?? before?.mode
 }
 
 /** Checksum of the complete file that the server compares with what it received. */
@@ -486,7 +489,16 @@ async function complete(job: Job, stored: WriteResult): Promise<void> {
         run.deps.log.info(`Cannot set the ${what} of an uploaded file`, { path: target.path, error: error.message })
       }
     }
-    if (mode !== undefined && stored.attributes.mode !== mode) await quietly('permissions', permissions?.set(stored.ref, mode, { signal: run.signal }))
+    // Renaming makes the file a new one, which belongs to whoever is logged in.
+    let accounts = false
+    for (const [kind, change] of job.written !== target ? [['owner', permissions?.setOwner], ['group', permissions?.setGroup]] as const : []) {
+      const name = job.before?.[kind]
+      if (name === undefined || !change || name === stored.attributes[kind]) continue
+      accounts = true
+      await quietly(kind, change.call(permissions, stored.ref, name, { signal: run.signal }))
+    }
+    // Changing the owner can remove some of the permissions.
+    if (mode !== undefined && (accounts || stored.attributes.mode !== mode)) await quietly('permissions', permissions?.set(stored.ref, mode, { signal: run.signal }))
     if (modified !== undefined && (run.up.timestamps || run.request.kind === 'sync') && !(Math.abs((stored.attributes.modified ?? 0) - modified) < 1000)) {
       await quietly('modification date', timestamps?.set(stored.ref, { modified }, { signal: run.signal }))
     }
@@ -519,9 +531,11 @@ async function matches(job: Job, reported: Checksum): Promise<boolean> {
 export async function isUnfinished(run: Run, unit: Unit, origin: Origin): Promise<boolean> {
   const target = unit.target ?? unit.remote, { size, modified } = unit.source, stored = unit.existing?.size
   // The full size proves nothing: the record is deleted when a file is complete.
-  if (size === undefined || stored === undefined || stored > size) return false
+  if (size === undefined || !unit.existing || (stored !== undefined && stored > size)) return false
   const state = await readState(new JsonFile<UploadState>(uploadRecordPath(run, target.path), run.deps.log))
   if (state?.path !== target.path || state.source !== sourceKey(run, unit) || state.size !== size || state.modified !== modified) return false
+  // Servers that mark incomplete files show no size.
+  if (stored === undefined) return true
   // Somebody may have replaced the file since.
   let samples: Samples | undefined
   return !stored || attempt(run, () => origin.use(run.signal, async (session, source) => {

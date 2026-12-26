@@ -314,7 +314,10 @@ export async function writeContents(file: OpenFile, source: Readable, offset: nu
   const stop = new AbortController()
   const fail = (e: unknown) => { failure ??= toBackendError(e); source.destroy(failure); stop.abort() }
   const onAbort = () => fail(new BackendError('canceled'))
+  const { ended } = server.connection
+  const onEnd = () => fail(ended.reason)
   signal?.addEventListener('abort', onAbort, { once: true })
+  ended.addEventListener('abort', onEnd, { once: true })
   if (signal?.aborted) onAbort()
   try {
     const chunks = chunked(source, size)
@@ -347,6 +350,7 @@ export async function writeContents(file: OpenFile, source: Readable, offset: nu
     throw failure ?? toBackendError(e)
   } finally {
     signal?.removeEventListener('abort', onAbort)
+    ended.removeEventListener('abort', onEnd)
   }
 }
 

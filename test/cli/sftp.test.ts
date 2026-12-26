@@ -205,7 +205,10 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
     expect(readFileSync(remote(`${top}/b.txt`), 'utf8')).toBe('b')
   })
 
-  /** Resuming compares the beginning and the end of what is there. A mark between them shows whether it is transferred again. */
+  /**
+   * Resuming keeps what was certainly stored when the program was killed, and compares the beginning and the end of that. A
+   * mark between them shows whether it is transferred again.
+   */
   const MARK = 500_000
   const mark = (path: string) => { const data = readFileSync(path); data[MARK] = 0x21; writeFileSync(path, data) }
   function expectMarked(path: string, content: Buffer) {
@@ -216,12 +219,14 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
   }
 
   it('continues an interrupted download', async () => {
-    const content = Buffer.alloc(6 * 1024 * 1024, 'x')
+    const content = Buffer.alloc(8 * 1024 * 1024, 'x')
     store(`${top}/big.bin`, content)
     const args = ['--download', url(`/${top}/big.bin`), './']
     const { child, result } = home.start([...args, '-y', '--throttle', '1500000'], { env: { UDUCK_PASSWORD: 'secret' } })
     const part = home.file('big.bin.duckpart')
-    await expect.poll(() => existsSync(part) && readFileSync(part).length, { timeout: 15_000 }).toBeGreaterThan(1024 * 1024)
+    // The position is recorded every few seconds.
+    const recorded = () => { try { return (JSON.parse(readFileSync(part + '.json', 'utf8')) as { stored?: number }).stored ?? 0 } catch { return 0 } }
+    await expect.poll(recorded, { timeout: 15_000 }).toBeGreaterThan(1024 * 1024)
     child.kill('SIGKILL')
     await result
     expect(existsSync(home.file('big.bin'))).toBe(false)
@@ -231,11 +236,12 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
   })
 
   it('continues an interrupted upload', async () => {
-    const content = Buffer.alloc(6 * 1024 * 1024, 'y')
+    const content = Buffer.alloc(8 * 1024 * 1024, 'y')
     const args = ['--upload', url(`/${top}/`), home.file('big.bin', content)]
     const { child, result } = home.start([...args, '-y', '--throttle', '1500000'], { env: { UDUCK_PASSWORD: 'secret' } })
     const target = remote(`${top}/big.bin`)
-    await expect.poll(() => existsSync(target) && readFileSync(target).length, { timeout: 15_000 }).toBeGreaterThan(1024 * 1024)
+    // The last megabytes are sent again, because the server may have stored them with gaps.
+    await expect.poll(() => existsSync(target) && readFileSync(target).length, { timeout: 15_000 }).toBeGreaterThan(5 * 1024 * 1024)
     child.kill('SIGKILL')
     await result
     expect(readFileSync(target).length).toBeLessThan(content.length)
