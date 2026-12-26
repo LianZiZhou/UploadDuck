@@ -188,6 +188,20 @@ describe('uploads', () => {
     await expect.poll(() => f.server.uploads.size).toBe(0)
     expect(f.server.child('a.bin')).toBeUndefined()
   })
+  it('discards a session that was opened while the upload was canceled', async () => {
+    const abort = new AbortController()
+    // The server carries out the request, but nobody waits for the address of the session anymore.
+    f.server.intercept = r => { if (r.method === 'POST' && r.path.startsWith('/upload')) abort.abort(); return undefined }
+    const { write, multipart } = f.s.features
+    await expect(write!(file('/My Drive/a.bin'), bufferStream(randomBytes(9 * MIB)), { size: 9 * MIB, signal: abort.signal })).rejects.toMatchObject({ code: 'canceled' })
+    const deleted = () => f.server.requests.filter(r => r.method === 'DELETE').length
+    await expect.poll(deleted).toBe(1)
+    const second = new AbortController()
+    f.server.intercept = r => { if (r.method === 'POST' && r.path.startsWith('/upload')) second.abort(); return undefined }
+    await expect(multipart!.create(file('/My Drive/a.bin'), { size: 9 * MIB, signal: second.signal })).rejects.toMatchObject({ code: 'canceled' })
+    await expect.poll(deleted).toBe(2)
+    expect(f.server.uploads.size).toBe(0)
+  })
   it('compares checksums', async () => {
     for (const algorithm of ['md5', 'sha1', 'sha256'] as const) {
       const hash = createHash(algorithm).update('data').digest('hex')

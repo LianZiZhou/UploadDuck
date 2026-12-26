@@ -87,7 +87,13 @@ async function begin(api: DriveApi, target: Target, size: number | undefined, si
   const response = await api.request({
     method: target.method, url: target.url, ids: target.ids, query: { uploadType: 'resumable', supportsAllDrives: true, fields: RESULT_FIELDS },
     headers: { 'x-upload-content-type': target.contentType, 'x-upload-content-length': size }, json: target.metadata, ...(signal && { signal }),
+    // Canceled in this moment, the session exists although its URI has not arrived yet.
+    late: async answer => discardSession(api, await sessionUri(answer)),
   })
+  return sessionUri(response)
+}
+
+async function sessionUri(response: HttpResponse): Promise<string> {
   await response.discard()
   const session = response.header('location')
   if (!session) throw new BackendError('interoperability', 'Google Drive did not open an upload session')

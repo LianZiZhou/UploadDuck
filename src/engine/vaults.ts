@@ -96,7 +96,7 @@ export class VaultAccess {
     let problem = saved === undefined ? undefined : await attempt(saved)
     if (saved !== undefined && problem === undefined) return true
     for (;;) {
-      const message = `${problem === undefined ? '' : problem + '. '}Provide your passphrase to unlock the Cryptomator Vault ${basename(path)}`
+      const message = `${problem === undefined ? '' : problem + '\n'}Provide your passphrase to unlock the Cryptomator Vault ${basename(path)}`
       const answer = await prompts.ask({ kind: 'text', title: 'Unlock Vault', message, secret: true, ...offer }, remote.signal)
       if (!answer) { this.#declined.add(path); this.#known.set(path, 'locked'); return false }
       problem = await attempt(answer.value)

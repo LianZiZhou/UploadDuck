@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Duplex } from 'node:stream'
 import type { Host, ProtocolDescriptor, SessionContext } from '../../core/contracts/index.ts'
@@ -130,6 +131,6 @@ function runProxyCommand(command: string, context: SessionContext): Duplex {
   const stream = Duplex.from({ readable: child.stdout, writable: child.stdin } as unknown as AsyncIterable<Buffer>)
   child.on('error', e => stream.destroy(e))
   // On Windows only the shell would end, and not the program it has started.
-  stream.on('close', () => { if (process.platform !== 'win32') child.kill(); else if (child.pid && child.exitCode === null) spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()) })
+  stream.on('close', () => { if (process.platform !== 'win32') child.kill(); else if (child.pid && child.exitCode === null) spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()) })
   return stream
 }

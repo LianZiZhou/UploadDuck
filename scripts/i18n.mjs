@@ -485,6 +485,8 @@ const widthOf = text => [...text].reduce((sum, c) => sum + (/[\u1100-\u11ff\u2e8
 const placeholders = text => [...new Set(text.match(/\{\d+\}/g) ?? [])].sort().join(' ')
 /** Folder names, options, commands and variables: the user has to find or type them exactly like this. */
 const LITERAL = /\bMy Drive\b|\bGroups(?= folder)|(?<=folder )Groups\b|\bUploadDuck\b|\bKRB5CCNAME\b|\bTERMINAL\b|\b(kinit|ssh-add|imcoll)\b|(?<![\w/])\.duckversions|~\/[\w./-]*\w|\b(?!e\.g)[a-z][a-z0-9]*(?:[._][a-z0-9]+)+\b|\b[A-Z]+(?:_[A-Z]+)+\b/g
+/** Texts that need a left-to-right mark in Hebrew and are only shown where visibleText() is not used: the hint for regular expressions. */
+const MARKED = /^The expression has to match the whole name\./
 const END = [[/(\.\.\.|…)$/, 'the dots at the end'], [/[:：]$/, 'the colon at the end']]
 
 /** Compares a catalogue with the texts. Errors break the user interface, warnings are worth a look. */
@@ -504,7 +506,7 @@ export function checkCatalogue(tag, catalogue, texts, scopes) {
     for (const [pattern, what] of END) if (pattern.test(source) !== pattern.test(value)) say(errors, `only one text has ${what}`)
     for (const word of new Set(withoutMnemonic(source).match(LITERAL) ?? [])) if (!withoutMnemonic(value).includes(word)) say(errors, `${word} has to stay`)
     // The interface shows direction marks and other invisible characters as U+FFFD, see visibleText() in src/ui/kit/text.ts.
-    if (/[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffd]/.test(value)) say(errors, 'invisible or damaged character')
+    if (/[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffd]/.test(MARKED.test(source) ? value.replaceAll('\u200e', '') : value)) say(errors, 'invisible or damaged character')
     const limit = known.get(source)?.limit
     if (limit && widthOf(withoutMnemonic(value)) > Math.max(limit, widthOf(withoutMnemonic(source)))) say(warnings, `wider than ${limit} pixels`)
     if (value === source && / \p{L}+ /u.test(source)) say(warnings, 'not translated')

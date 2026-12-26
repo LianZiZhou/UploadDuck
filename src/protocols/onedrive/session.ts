@@ -95,7 +95,7 @@ export class OneDriveSession extends BaseSession {
       this.#tokens = await this.context.oauth.authorize(this.host, this.descriptor, this.#oauth, options)
     } catch (e) {
       if (!this.#groups || !(e instanceof BackendError) || !NOT_GRANTED.has(e.status)) throw e
-      throw new BackendError(e.code, `${e.message}. ${GROUPS_HINT}`, { status: e.status!, cause: e })
+      throw new BackendError(e.code, `${e.message}\n${GROUPS_HINT}`, { status: e.status!, cause: e })
     }
   }
 

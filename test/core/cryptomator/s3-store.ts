@@ -7,10 +7,15 @@ import type { Connector } from '../../../src/core/contracts/index.ts'
 /**
  * How a request fails. `unsent`: no connection, the server learns nothing. `reset`: the connection breaks before the request
  * is carried out, `unanswered`: afterwards. `cut`: the connection breaks in the middle of the answer. `short`: a document ends
- * too early, without a length that would tell. `busy`: 503 SlowDown, `aborted`: 409 OperationAborted.
+ * too early, without a length that would tell. `busy`: 503 SlowDown, `aborted`: 409 OperationAborted. `late`: the connection
+ * breaks, but the server carries the request out later, when others have been answered in between.
  */
-export const FAULTS = ['unsent', 'reset', 'unanswered', 'cut', 'busy', 'short', 'aborted'] as const
+export const FAULTS = ['unsent', 'reset', 'unanswered', 'cut', 'busy', 'short', 'aborted', 'late'] as const
 export type Fault = (typeof FAULTS)[number]
+/** `count` requests from `at` on fail; `Infinity` is a server that does not come back. */
+export interface Plan { at: number; count: number; fault: Fault }
+/** Requests that are answered before a late one is carried out. */
+const DELAY = 5
 
 interface Stored { data: Buffer; headers: Record<string, string>; modified: number }
 const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -24,11 +29,13 @@ export class S3Store {
   /** Requests since the last call of `arm`. */
   requests = 0
   log: string[] = []
-  #plan: { at: number; always: boolean; fault: Fault } | undefined
+  #plan: Plan | undefined
+  #late: { after: number; run(): void }[] = []
   readonly #server = http.createServer((req, res) => { void this.#answer(req, res) })
 
-  /** Starts to count. Request `at` fails, and with `always` all that follow. */
-  arm(plan?: { at: number; always: boolean; fault: Fault }): void { this.requests = 0; this.log = []; this.#plan = plan }
+  /** Starts to count, after everything that was late has been carried out. */
+  arm(plan?: Plan): void { this.#catchUp(Infinity); this.requests = 0; this.log = []; this.#plan = plan }
+  #catchUp(now: number): void { const due = this.#late.filter(l => l.after <= now); this.#late = this.#late.filter(l => l.after > now); for (const l of due) l.run() }
   snapshot(): Map<string, Stored> { return new Map(this.objects) }
 
   /** Every request uses a connection of its own, therefore connections can be counted and refused instead of requests. */
@@ -50,7 +57,8 @@ export class S3Store {
   }
   #next(): Fault | undefined {
     const at = this.requests++, plan = this.#plan
-    return plan && (plan.always ? at >= plan.at : at === plan.at) ? plan.fault : undefined
+    this.#catchUp(at)
+    return plan && at >= plan.at && at < plan.at + plan.count ? plan.fault : undefined
   }
 
   async #answer(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -61,6 +69,7 @@ export class S3Store {
     try { for await (const c of req) parts.push(c as Buffer) } catch { return }
     this.log.push(`${req.method} ${decodeURIComponent(req.url!)}${req.headers['x-amz-copy-source'] ? ' from ' + decodeURIComponent(String(req.headers['x-amz-copy-source'])) : ''}${fault ? ' <- ' + fault : ''}`)
     if (fault === 'reset') return reset()
+    if (fault === 'late') { this.#late.push({ after: this.requests + DELAY, run: () => { this.#handle(req, Buffer.concat(parts)) } }); return reset() }
     const { status, headers = {}, body = '' } = fault === 'busy' ? { status: 503, body: '<Error><Code>SlowDown</Code></Error>' } : fault === 'aborted' ? { status: 409, body: '<Error><Code>OperationAborted</Code></Error>' } : this.#handle(req, Buffer.concat(parts))
     if (fault === 'unanswered') return reset()
     const data = Buffer.from(body as string)

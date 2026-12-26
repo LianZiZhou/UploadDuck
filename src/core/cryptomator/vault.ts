@@ -322,10 +322,8 @@ export class Vault {
     const { container } = slot
     if (!container || !io.features.delete) return Promise.resolve()
     return this.#cleanUp(io, async options => {
-      const items = await this.#contents(io, container, options)
-      if (items.some(i => i.name !== LONG_NAME)) return
-      const present = items.length || await io.features.stat(this.ref(container, 'directory'), options).catch((e: unknown) => { if (isNotFound(e)) return undefined; throw e })
-      if (present) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
+      if ((await this.#contents(io, container, options)).some(i => i.name !== LONG_NAME)) return
+      if (await this.#isEmptied(io, slot, options)) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
       if (slot.long?.beside) await this.#delete(io, [this.ref(slot.long.path)], options)
     })
   }
@@ -574,9 +572,22 @@ export class Vault {
     // A folder type is not taken for granted: removing a link must never remove the folder it leads to.
     const folder = isFolder(item) ? await this.#child(io, parent, name, options) : undefined
     if (folder) yield* this.#storage(io, folder, options, new Set([this.layout.root.path]))
-    const type = folder ? 'directory' : await this.#removable(io, item, options)
+    let type: NodeType
+    try { type = folder ? 'directory' : await this.#removable(io, item, options) } catch (e) {
+      const rest = this.layout.slot(parent, name, 'directory')
+      if (!isNotFound(e) || !await this.#isEmptied(io, rest, options)) throw e
+      // An interrupted removal has got as far as this. What is left would be reported as unreadable from now on.
+      yield* this.#entryFiles(io, rest, this.ref(rest.path), options)
+      return
+    }
     const slot = this.layout.slot(parent, name, type)
     yield* this.#entryFiles(io, slot, type === 'file' && !slot.container ? await this.content(io, { ...item, type }, options) : this.ref(slot.path), options)
+  }
+  /** Whether the container of an entry is there, but holds nothing except its name. */
+  async #isEmptied(io: Io, { container }: Slot, options?: OpOptions): Promise<boolean> {
+    if (container === undefined) return false
+    const items = await this.#contents(io, container, options)
+    return items.every(i => i.name === LONG_NAME) && (items.length > 0 || this.#exists(io, this.ref(container, 'directory'), options))
   }
   /** Type of an entry that is no folder. Another client may have put a folder in its place, whose contents would be lost. */
   async #removable(io: Io, item: PathRef, options?: OpOptions): Promise<NodeType> {

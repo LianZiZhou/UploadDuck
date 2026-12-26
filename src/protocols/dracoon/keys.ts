@@ -119,7 +119,7 @@ export class KeyRing {
       const { password } = await this.#prompt('Set Decryption Password', reason, false)
       throwIfAborted(signal)
       const problem = await this.checkPassword(password ?? '', signal)
-      if (problem) { reason = `${problem} ${first}`; continue }
+      if (problem) { reason = `${problem}\n${first}`; continue }
       const repeated = await this.#prompt('Set Decryption Password', 'Repeat the decryption password.', true)
       throwIfAborted(signal)
       if (!password || repeated.password !== password) { reason = 'The passwords do not match.\n' + first; continue }

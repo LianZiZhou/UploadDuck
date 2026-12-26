@@ -8,6 +8,27 @@ What UploadDuck cannot do, does differently than you may expect, or what nobody 
 
 Keep a copy of files that you cannot replace. UploadDuck is new, and most services were only imitated in the tests, see [below](#never-tried).
 
+### Interrupted transfers
+
+**On servers such as FTP, SFTP, SMB and WebDAV, an upload can replace the old file from the first byte.** It is normally written under its final name. If it is interrupted, an incomplete file lies there and the old one is gone.
+
+| Transfer | What an interruption leaves |
+| --- | --- |
+| Upload to such a server | An incomplete file under the final name |
+| Upload with a temporary name (see below) | `report.txt-` and a long identifier. The old file stays until the new one is complete. |
+| Synchronization with FTP, SFTP, WebDAV, SMB, iRODS, Azure and the local disk | `report.txt-`, a long identifier and `.duckpart`. The old file stays, unless the server does not allow renaming. |
+| Upload in parts, for example to Amazon S3 | No visible file and the old one unchanged, but the parts are stored and **may cost money** |
+| Download | `report.txt.duckpart` and `report.txt.duckpart.json`. The file under the final name is never incomplete. |
+
+What to do:
+
+- Continue the transfer in the window **Transfers**, or upload the file again.
+- Turn on **Edit > Preferences > Transfers > Upload with temporary filename** if other people or programs read the files while you upload them, or if the old file must not be lost.
+- Do not write to the same file with the application and with `uduck` at the same time. Only the transfers of one program wait for each other.
+- When you remove a transfer from the list, UploadDuck deletes its temporary files and parts from the server. It tries this for up to a minute and does not ask for a password. If it does not succeed, they stay. For Amazon S3, a lifecycle rule for the bucket can delete incomplete uploads.
+
+**A continued file can be wrong in rare cases.** Before it continues a file, UploadDuck compares the first and the last 64 KB of the existing part with the source. If they differ or cannot be read, it starts from the beginning. It does not notice a difference that lies only in between, for example if the source was changed there after the interruption. With the action *Resume*, files of the same size are skipped, unless a checksum shows that they differ. If in doubt, choose *Overwrite*.
+
 ### Links on Samba servers
 
 A symbolic link on a Samba server looks like an ordinary folder to every SMB program, because the server follows the link itself. **If you delete the folder that contains the link, the files that the link points to are deleted as well.** With its default settings Samba only follows links whose target is inside the same share.
@@ -78,6 +99,7 @@ If the data policy of a bucket keeps only one version of a file, the gateway ref
 - **Logins through a token service without encryption:** the addresses in the options `s3.sts.endpoint`, `s3.kms.endpoint` and the other `s3.….endpoint` options must begin with `https://`, except for servers on your own computer. Logins with a role or with OpenID Connect therefore do not work with a server, for example MinIO, that only offers `http://`. Access keys do work there. Set up a certificate on the server.
 - **SharePoint:** the folder *Groups* appears only after you have switched on the option `sharepoint.groups.enable`.
 - **Connection profiles:** there is no online list, only the included profiles and files that you install. You can enter the address of a list in the option `profiles.registry.url`. Icons in profiles are ignored.
+- **Default permissions for uploads** never change access control lists. For Amazon S3 and Google Cloud Storage, use the options `s3.default.acl` and `googlestorage.acl.default`.
 - **Vaults:** a vault that you rename or move stays encrypted. Cyberduck stores its files decrypted.
 
 ### Windows and macOS

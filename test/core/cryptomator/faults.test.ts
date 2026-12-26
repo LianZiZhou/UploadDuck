@@ -17,15 +17,21 @@ import { FakeCredentials } from '../../engine/support.ts'
 import { KEYS, plain } from '../../protocols/s3/peer.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
 import { FAULTS, S3Store } from './s3-store.ts'
-import type { Fault } from './s3-store.ts'
+import type { Plan } from './s3-store.ts'
 
 /**
- * What the browser does with a vault on an object store, while request k fails: once, or together with all that follow.
+ * What the browser does with a vault on an object store while request k fails: alone, with some that follow, or with all.
  * Whatever happens, an operation has to report a failure or to be complete, and no file may be lost.
- * VAULT_FAULTS=all tries every fault with every request, which takes many minutes. Otherwise a selection is spread evenly.
+ * VAULT_FAULTS=single, burst or late tries every request, which takes many minutes. Otherwise a selection is spread evenly.
  */
-const ALL = process.env.VAULT_FAULTS === 'all'
+const ALL = process.env.VAULT_FAULTS
 const SELECTED = 28
+/** Requests are repeated up to three times, and operations once more: outages that end within, between and after that. */
+const KINDS: Record<string, Omit<Plan, 'at'>[]> = {
+  single: FAULTS.filter(f => f !== 'late').flatMap(fault => [1, Infinity].map(count => ({ fault, count }))),
+  burst: (['unsent', 'unanswered', 'busy'] as const).flatMap(fault => [3, 7, 14].map(count => ({ fault, count }))),
+  late: [1, 4].map(count => ({ fault: 'late', count })),
+}
 const LONG = 'long '.repeat(40) + '.txt'
 const B = '/bucket', V = `${B}/v`
 const folder = (path: string): PathRef => ({ path, type: 'directory' }), file = (path: string): PathRef => ({ path, type: 'file' })
@@ -190,7 +196,7 @@ const SCENARIOS: Record<string, Scenario> = {
   },
 }
 
-async function attempt(s: Scenario, plan?: { at: number; always: boolean; fault: Fault }): Promise<{ failed: boolean; requests: number }> {
+async function attempt(s: Scenario, plan?: Plan): Promise<{ failed: boolean; requests: number }> {
   store.arm()
   store.objects = new Map(s.before())
   const w = await open(s.vault)
@@ -201,7 +207,7 @@ async function attempt(s: Scenario, plan?: { at: number; always: boolean; fault:
   store.arm()
   try { await (failed ? s.safe() : s.complete(result, w)) } catch (e) {
     const shown = log.slice(plan ? Math.max(0, plan.at - 4) : 0).slice(0, 14).map(l => '  ' + l.slice(0, 240)).join('\n')
-    throw new Error(`${plan ? `${plan.fault} at request ${plan.at}${plan.always ? ' and after' : ''}` : 'without a fault'}, ${failed ? 'failure reported' : 'success reported'}: ${(e as Error).message.slice(0, 700)}\n${shown}`)
+    throw new Error(`${plan ? `${plan.fault} at request ${plan.at}, ${plan.count} in a row` : 'without a fault'}, ${failed ? 'failure reported' : 'success reported'}: ${(e as Error).message.slice(0, 700)}\n${shown}`)
   } finally { await w.close() }
   return { failed, requests }
 }
@@ -213,16 +219,18 @@ describe.each(Object.keys(STORES))('a vault on an object store, %s', name => {
     expect(failed).toBe(false)
     const problems: string[] = []
     let recovered = 0, runs = 0
-    const plans = Array.from({ length: requests }, (_, at) => [false, true].flatMap(always => FAULTS.map(fault => ({ at, always, fault })))).flat()
-    // The step has no factor in common with the kinds of plans, so that all of them take their turn.
+    const kinds = ALL ? KINDS[ALL]! : Object.values(KINDS).flat()
+    const plans = Array.from({ length: requests }, (_, at) => kinds.map(kind => ({ at, ...kind }))).flat()
+    // The step has no factor in common with the number of kinds, so that all of them take their turn.
+    const divisor = (a: number, b: number): number => b ? divisor(b, a % b) : a
     let step = ALL ? 1 : Math.max(1, Math.floor(plans.length / SELECTED))
-    while (step > 1 && (step % 2 === 0 || step % FAULTS.length === 0)) step++
+    while (divisor(step, kinds.length) > 1) step++
     for (let i = 0; i < plans.length; i += step) {
       const plan = plans[i]!
       runs++
-      try { if (!(await attempt(s, plan)).failed && !plan.always) recovered++ } catch (e) { problems.push((e as Error).message) }
+      try { if (!(await attempt(s, plan)).failed) recovered++ } catch (e) { problems.push((e as Error).message) }
     }
-    if (ALL) console.log(`${name} | ${scenario} | ${requests} requests, ${runs} runs, ${recovered} single faults overcome, ${problems.length} problems`)
+    if (ALL) console.log(`${name} | ${scenario} | ${requests} requests, ${runs} runs, ${recovered} overcome, ${problems.length} problems`)
     expect(problems.slice(0, 6).join('\n\n')).toBe('')
   }, ALL ? 3_600_000 : 60_000)
 })

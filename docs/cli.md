@@ -118,7 +118,7 @@ Without a terminal `uduck` never waits for an answer. It ends with an error that
 
 ### Interrupted transfers
 
-The same command continues an interrupted download. For an upload add `--existing resume`.
+The same command continues an interrupted download. For an upload add `--existing resume`. [Known limits](known-limits.md#interrupted-transfers) says what an interruption leaves on the server.
 
 ### Editor
 

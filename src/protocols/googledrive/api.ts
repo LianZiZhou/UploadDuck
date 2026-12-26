@@ -26,6 +26,8 @@ export interface ApiRequest extends Omit<HttpRequest, 'retries'> {
   slow?: boolean
   /** Files the request refers to; their resource keys are sent along. */
   ids?: string[]
+  /** For requests that leave something behind on the server: they are not cut off by the signal, and `late` gets the answer nobody waits for. */
+  late?: (response: HttpResponse) => Promise<void>
 }
 export interface BatchCall { method: string; url: string; query?: HttpRequest['query']; json?: unknown; ids?: string[] }
 export type BatchResult<T> = { value: T; error?: undefined } | { value?: undefined; error: BackendError }
@@ -124,21 +126,23 @@ export class DriveApi {
   }
 
   async request(options: ApiRequest): Promise<HttpResponse> {
-    const { repeat = 'always', slow, ids, ...request } = options
+    const { repeat = 'always', slow, ids, late, signal, ...request } = options
     const keys = (ids ?? []).flatMap(id => { const key = this.resourceKeys.get(id); return key ? [`${id}/${key}`] : [] })
     if (keys.length) request.headers = { ...request.headers, 'x-goog-drive-resource-keys': keys.join(',') }
     if (slow) request.timeout = Math.max(SLOW, this.#context.options.getNumber('connection.timeout.seconds', 30) * 1000)
     for (let attempt = 0; ; attempt++) {
-      throwIfAborted(request.signal)
+      throwIfAborted(signal)
+      const sending = this.#http.request({ ...request, retries: 0, ...(signal && !late && { signal }) })
       try {
         // A login in the browser may be pending, which does not end with the request.
-        return await untilAborted(this.#http.request({ ...request, retries: 0 }), request.signal)
+        return await untilAborted(sending, signal)
       } catch (e) {
+        if (late && signal?.aborted) sending.then(late).catch(() => {})
         const error = toBackendError(e)
         const allowed = repeat === 'always' || (repeat === 'throttled' && isThrottled(error))
         if (!allowed || attempt >= this.retries(error)) throw error
         this.#context.log.info('Repeat Google Drive request', { attempt: attempt + 1, reason: error.message })
-        await sleep(error.retryAfter ?? backoff(attempt), request.signal)
+        await sleep(error.retryAfter ?? backoff(attempt), signal)
       }
     }
   }

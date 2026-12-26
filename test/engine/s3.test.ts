@@ -52,36 +52,40 @@ describe.skipIf(!available)('vaults on S3', () => {
     const [local, remote] = portPair()
     engine.connectWindow(remote, id, 'browser')
     const client = createRpcClient<EngineMethods, EngineEvents>(local)
-    const prompts: PromptRequest[] = [], answers: unknown[] = []
+    const prompts: PromptRequest[] = [], answers: unknown[] = [], unreadable: string[] = []
+    client.on('browser.message', m => { if (m.message.includes('could not be read')) unreadable.push(m.message) })
     client.on('prompt', p => {
       prompts.push(p)
       if (p.kind !== 'text' && !answers.length) unexpected.push('message' in p ? p.message : p.kind)
       void client.call('prompt.respond', p.id, (p.kind === 'text' ? { value: 'correct', save: false } : answers.shift() ?? { ok: false }) as never)
     })
-    return { ...client, prompts, answers, id, connect: () => client.call('browser.connect', id, { uuid: id, protocol: 's3', vendor: 'test', hostname: '127.0.0.1', port: peer.port, username: KEYS.username! }, KEYS) }
+    return { ...client, prompts, answers, unreadable, id, connect: () => client.call('browser.connect', id, { uuid: id, protocol: 's3', vendor: 'test', hostname: '127.0.0.1', port: peer.port, username: KEYS.username! }, KEYS) }
   }
   /** All objects below a folder with their contents, read by a session that knows nothing about vaults. */
   async function objects(path: string): Promise<Record<string, string>> {
     const found: Record<string, string> = {}
-    for (const i of await listAll(store, folder(path)).catch(() => [])) {
+    // A folder without objects does not exist. Everything else is a failure of this test.
+    for (const i of await listAll(store, folder(path)).catch((e: { code?: string }) => { if (e.code === 'not-found') return []; throw e })) {
       if (i.type === 'file') found[i.path.slice(path.length)] = (await readAll(await features.read(i))).toString('base64')
       else for (const [k, v] of Object.entries(await objects(i.path))) found[i.path.slice(path.length) + k] = v
     }
     return found
   }
+  const LONG = `${'long '.repeat(40)}.txt`
   /** A vault with a file, a nested one, an empty file and one with a long name. */
   async function fill(w: ReturnType<typeof open>, at: string): Promise<void> {
     await w.call('files.mkvault', w.id, folder(B), at, { passphrase: 'correct' })
     const { bufferStream } = await import('../../src/core/util/streams.ts')
-    for (const [name, text] of [['a.txt', 'clear text'], ['d/b.txt', 'more clear text'], [`d/${'long '.repeat(40)}.txt`, 'long'], ['empty', '']]) await features.write!(file(`${B}/src/${name}`), bufferStream(text!), { size: text!.length })
+    for (const [name, text] of [['a.txt', 'clear text'], ['d/b.txt', 'more clear text'], [`d/${LONG}`, 'long'], ['empty', '']]) await features.write!(file(`${B}/src/${name}`), bufferStream(text!), { size: text!.length })
     for (const i of await w.call('browser.list', w.id, folder(`${B}/src`))) await w.call('files.move', w.id, [i], folder(`${B}/${at}`))
   }
   const contents = async (w: ReturnType<typeof open>, at: string) => {
     const text = async (path: string) => readFile(await w.call('files.preview', w.id, file(path)), 'utf8')
-    const names = (await w.call('browser.list', w.id, folder(`${at}/d`))).map(i => i.name).sort()
-    return [(await w.call('browser.list', w.id, folder(at))).map(i => i.name).sort(), names.length, await text(`${at}/a.txt`), await text(`${at}/d/b.txt`)]
+    const names = async (path: string) => (await w.call('browser.list', w.id, folder(path))).map(i => i.name).sort()
+    // The folder of the vault comes first, which opens it. Before that, `d` is the folder with the encrypted files.
+    return [await names(at), await names(`${at}/d`), await text(`${at}/a.txt`), await text(`${at}/d/b.txt`), await text(`${at}/d/${LONG}`), w.unreadable]
   }
-  const expected = [['a.txt', 'd', 'empty'], 2, 'clear text', 'more clear text']
+  const expected = [['a.txt', 'd', 'empty'], ['b.txt', LONG], 'clear text', 'more clear text', 'long', []]
 
   /** What a store can do for the engine: everything, copies of single files only, or nothing. */
   const stores: Record<string, (f: SessionFeatures) => SessionFeatures> = {
@@ -93,8 +97,9 @@ describe.skipIf(!available)('vaults on S3', () => {
     const w = open('w')
     await w.connect()
     await fill(w, 'v')
+    expect(await contents(w, `${B}/v`)).toEqual(expected)
+    expect(await objects(`${B}/src`)).toEqual({})
     const before = await objects(`${B}/v`)
-    expect(Object.keys(before).length).toBeGreaterThan(8)
     expect(Object.values(before).some(v => Buffer.from(v, 'base64').includes('clear text'))).toBe(false)
     limits = limit
     await w.call('files.rename', w.id, folder(`${B}/v`), 'renamed')

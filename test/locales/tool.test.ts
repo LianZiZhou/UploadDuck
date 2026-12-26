@@ -69,6 +69,11 @@ describe('checks', () => {
     expect(check('de', [text(source)], { [source]: 'KRB5CCNAME setzen oder sharepoint.gruppen.enable in ~/.ssh/config ausschalten.' }).errors.join()).toContain('sharepoint.groups.enable has to stay')
     expect(check('fr', [text('A&bout UploadDuck')], { 'A&bout UploadDuck': 'À propos d\'UploadDuc&k' }).errors).toEqual([])
   })
+  it('reject characters that the interface shows as U+FFFD', () => {
+    for (const mark of ['\u200e', '\u2068', '\u202e', '\ufeff']) expect(check('he', [text('Size')], { Size: `${mark}גודל` }).errors.join()).toContain('invisible')
+    const hint = 'The expression has to match the whole name. Examples: \\d a digit'
+    expect(check('he', [text(hint)], { [hint]: 'דוגמאות: \u200e\\d ספרה' }).errors).toEqual([])
+  })
   it('find letters used twice', () => {
     const labels = ['&Open', '&Save'], scopes = new Map([['menu', labels]])
     expect(check('de', labels.map(x => text(x)), { '&Open': '&Sehen', '&Save': '&Sichern' }, scopes).errors[0]).toContain('same mnemonic in menu')
