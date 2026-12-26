@@ -340,7 +340,7 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
         await prune(paths.temp, new RegExp(`^uploadduck-copy-${id}-`), -1)
         notify(transfer.snapshot())
       }
-      await prune(join(paths.transfers, 'uploads'), /\.json(\.tmp)?$/, 30 * DAY, name => [...transfers.values()].some(t => t.uploads.has(name)))
+      await prune(join(paths.transfers, 'uploads'), /\.json(\.[\w-]+)?$/, 30 * DAY, name => [...transfers.values()].some(t => t.uploads.has(name)))
       await prune(paths.temp, /^uploadduck-(transfer|copy)-/, 7 * DAY)
     },
     async close() {

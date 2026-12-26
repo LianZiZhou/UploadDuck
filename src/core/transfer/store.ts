@@ -10,7 +10,7 @@ import { hashFile, sameHash } from './checksum.ts'
 import { isMissing } from './errors.ts'
 import { JsonFile } from './files.ts'
 import type { Facts, Unit } from './model.ts'
-import { factsOf, sibling } from './model.ts'
+import { attemptKey, factsOf, sibling } from './model.ts'
 import { PARTIAL, temporaryName } from './names.ts'
 import type { Origin } from './origins.ts'
 import type { FileProgress } from './progress.ts'
@@ -38,6 +38,8 @@ export interface UploadState extends Partial<ResumeRecord> {
   intact?: number
   /** Parts in which gaps may have been when the file was continued. */
   seams?: [number, number][]
+  /** The file is complete under its temporary name, and it is not known whether the server has renamed it. */
+  publishing?: boolean
   savedAt: number
 }
 
@@ -70,6 +72,12 @@ interface Job {
   /** See `UploadState`. */
   intact: number
   seams: [number, number][]
+  /** Number of the attempt, for the temporary name. */
+  number: number
+  /** Temporary names of earlier attempts, which must not be used again. */
+  older: string[]
+  /** The answer to renaming was lost. The server may still do it. */
+  publishing: boolean
 }
 
 /** Uploads one file: in parts when the server offers that, otherwise as one stream that is continued after failures. */
@@ -120,8 +128,13 @@ async function prepare(run: Run, unit: Unit, file: FileProgress, origin: Origin)
   const job: Job = {
     run, unit, file, origin, target, size, record, saved: valid ? found : undefined, before: unit.existing ?? null, written: undefined, begun: false, atOnce: false,
     archived: !!valid && (!found.before || !!found.archived), refused: false, hash: undefined, samples: undefined,
-    intact: (valid && found.intact) || 0, seams: (valid && found.seams) || [],
+    intact: (valid && found.intact) || 0, seams: (valid && found.seams) || [], publishing: false,
+    number: 0, older: found && !valid && found.path !== found.target ? [found.path] : [],
   }
+  // Attempts of earlier runs are in the journal, those of this one are counted.
+  while (run.journal.has(attemptKey(unit, job.number))) job.number++
+  unit.attempts = (unit.attempts ?? 0) + 1
+  job.number += unit.attempts - 1
   if (found) run.uploads.add(localBasename(record.path))
   if (found?.upload && own && !valid) await abandon(job, found.upload)
   return job
@@ -130,7 +143,7 @@ async function prepare(run: Run, unit: Unit, file: FileProgress, origin: Origin)
 async function storeVersion(job: Job, last: boolean): Promise<void> {
   const { run, target, size, record } = job
   try {
-    const stored = await writeStream(job) ?? await writeParts(job)
+    const stored = await storedBefore(job) ?? await writeStream(job) ?? await writeParts(job)
     try {
       await verify(job, stored, last)
       await complete(job, stored)
@@ -140,12 +153,22 @@ async function storeVersion(job: Job, last: boolean): Promise<void> {
       throw e
     }
   } catch (e) {
-    if (job.written && job.written !== target) { if (job.begun && !run.uploads.has(localBasename(record.path))) await dropTemporary(job) }
+    if (job.written && job.written !== target) { if (job.begun && !job.publishing && !run.uploads.has(localBasename(record.path))) await dropTemporary(job) }
     // Small files are sent again as a whole, but a later transfer has to know that the one on the server is incomplete.
     else if (job.begun && size !== undefined && size < RESUMABLE) await remember(job, {})
     throw e
   }
   if (size === undefined || size >= RESUMABLE || run.uploads.has(localBasename(record.path))) await forget(job)
+}
+
+/** A file that was complete before the answer to renaming it was lost. Writing to it again could end up under the final name. */
+async function storedBefore(job: Job): Promise<WriteResult | undefined> {
+  const { run, target, size, saved } = job
+  if (!saved?.publishing) return undefined
+  const temporary = sibling(target, saved.path, 'file'), item = await attempt(run, () => run.target.use(run.signal, s => look(s, temporary, run.signal)))
+  if (item?.attributes.size === size) { job.written = temporary; job.begun = true; return { ref: refOf(item!), attributes: item!.attributes } }
+  Object.assign(job, { saved: undefined, intact: 0, seams: [] })
+  return undefined
 }
 
 /** Also after the transfer was stopped, but not for long. */
@@ -184,13 +207,16 @@ async function remember(job: Job, change: Partial<UploadState>): Promise<void> {
   await job.record.save(() => job.saved!)
 }
 
-/** The same for every attempt, so that the next one replaces what an interrupted one has left. */
-export function stableId(run: Run, unit: Unit): string {
-  return createHash('sha256').update(JSON.stringify([run.id, unit.id, (unit.target ?? unit.remote).path])).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5')
+/**
+ * Each attempt has a name of its own: servers can carry out a request whose answer was lost much later, and it must not hit
+ * the file of the next attempt. The names can be calculated, so that what a crash has left is found again.
+ */
+export function attemptId(run: Run, unit: Unit, attempt: number): string {
+  return createHash('sha256').update(JSON.stringify([run.id, unit.id, (unit.target ?? unit.remote).path, attempt])).digest('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, '$1-$2-$3-$4-$5')
 }
 
 /** Chooses the name to write to. */
-function destination(job: Job, session: Session, append: boolean): PathRef {
+async function destination(job: Job, session: Session, append: boolean): Promise<PathRef> {
   if (job.written) return job.written
   const { run, unit, target } = job, { move } = session.features
   const chosen = run.options.getBoolean('queue.upload.file.temporary', false)
@@ -199,8 +225,14 @@ function destination(job: Job, session: Session, append: boolean): PathRef {
   const begun = job.saved && job.saved.path !== target.path ? job.saved.path : undefined
   if (append || run.bulk || !(chosen || needed || begun)) return job.written = target
   const format = chosen ? run.options.getString('queue.upload.file.temporary.format', '{0}-{1}') : '{0}-{1}' + PARTIAL
-  const temporary = sibling(target, begun ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, stableId(run, unit))), 'file')
-  return job.written = temporary.path !== target.path && move?.supported(temporary, target) ? temporary : target
+  const named = (attempt: number) => joinPath(dirname(target.path), temporaryName(basename(target.path), format, attemptId(run, unit, attempt)))
+  const temporary = sibling(target, begun ?? named(job.number), 'file')
+  if (temporary.path === target.path || !move?.supported(temporary, target)) return job.written = target
+  if (!begun) {
+    for (let n = 0; n < job.number; n++) job.older.push(named(n))
+    await run.journal.begin(attemptKey(unit, job.number))
+  }
+  return job.written = temporary
 }
 
 /** Keeps the previous version of a file that is about to be replaced. */
@@ -312,7 +344,7 @@ async function writeStream(job: Job): Promise<WriteResult | undefined> {
     if (!features.write) throw new BackendError('unsupported', 'The server does not allow uploads', { path: target.path })
     if (!result && multipartFor(session, job)) return undefined
     const resumable = size !== undefined && size >= RESUMABLE && run.deps.resumeSupported(session.host.protocol)
-    const written = destination(job, session, append && resumable)
+    const written = await destination(job, session, append && resumable)
     let demanded: number | undefined
     while (!result || !await seamsHold(job, session)) {
       if (result) {
@@ -383,7 +415,7 @@ async function uploadParts(job: Job): Promise<WriteResult> {
   const plan = await attempt(run, () => origin.use(run.signal, async session => {
     const feature = session.features.multipart
     if (!feature) throw new BackendError('unsupported', 'The server does not allow uploads in parts', { path: job.target.path })
-    destination(job, session, false)
+    await destination(job, session, false)
     const state = await resumeParts(job, feature) ?? await createParts(job, session, feature)
     return { ...state, parallel: state.upload.parallel ?? feature.parallel }
   }))
@@ -514,11 +546,23 @@ async function publish(job: Job, session: Session, from: PathRef, n: number): Pr
     if (await storedFile(job, session, target)) return
     throw new BackendError('not-found', 'The uploaded file has disappeared before it could be renamed', { path: from.path })
   }
+  // Otherwise the server could still rename the file of an earlier attempt, perhaps an older version, over this one.
+  for (const path of job.older.splice(0)) await removeOlder(job, session, path)
   await archive(job, session)
+  job.publishing = true
+  if (run.uploads.has(localBasename(job.record.path))) await remember(job, { publishing: true })
   try { await session.features.move!.run(from, target, { overwrite: true, signal: run.signal }) } catch (e) {
-    job.refused = !run.options.getBoolean('queue.upload.file.temporary', false) && !run.signal.aborted && !toBackendError(e).retriable
+    if (run.signal.aborted || toBackendError(e).retriable) throw e
+    if (n && isMissing(e) && await storedFile(job, session, target)) return
+    job.publishing = false
+    job.refused = !run.options.getBoolean('queue.upload.file.temporary', false)
     throw e
   }
+}
+
+async function removeOlder({ run, target }: Job, session: Session, path: string): Promise<void> {
+  const left = await look(session, sibling(target, path, 'file'), run.signal)
+  if (left) await session.features.delete?.run([refOf(left)], { signal: run.signal }).catch(e => { if (run.signal.aborted || toBackendError(e).retriable) throw e })
 }
 
 async function matches(job: Job, reported: Checksum): Promise<boolean> {

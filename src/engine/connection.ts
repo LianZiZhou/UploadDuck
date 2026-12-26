@@ -123,7 +123,6 @@ export class Connection {
     return { ...pool, use: (fn, o) => {
       const check = vaultRequest.getStore()?.check
       return pool.use(async plain => {
-        check?.()
         const noted = noticing(plain, this.vaults), session = check ? whileOpen(noted, check) : noted
         return o?.signal ? operation.run(o.signal, () => fn(session)) : fn(session)
       }, o)
@@ -144,7 +143,7 @@ export class Connection {
     return {
       signal: task.signal, parallel: this.concurrent ? Math.max(1, this.options.getNumber('queue.connections.limit', 5)) : 1, temp: this.#context.paths.temp,
       status: text => task.status(text),
-      use: async (fn, o) => this.pool.use(session => { task.running(); return fn(session) }, { ...o, signal: task.signal }),
+      use: async (fn, o) => this.pool.use(session => { task.running(); return fn(session) }, { ...o, signal: o?.signal ?? task.signal }),
     }
   }
 

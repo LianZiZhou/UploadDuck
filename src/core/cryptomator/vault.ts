@@ -24,6 +24,9 @@ const FOLDER_TTL_CHANGE = 5_000
 /** Time in which another client that has started to create the same folder may still replace its id. */
 const YOUNG = 15_000
 const CLEANUP_TIMEOUT = 10_000
+/** Time in which a server may still carry out a removal after the connection was lost, and what is waited for it. */
+const DOUBT = 60_000
+const SETTLE = 3_000
 const MAX_LINKS = 16
 /** File with the full name in the container of a shortened one. */
 const LONG_NAME = 'name.c9s'
@@ -70,6 +73,8 @@ export class Vault {
   readonly #young = new Map<string, number>()
   /** Containers of files that are being uploaded here. They are incomplete, but nothing is wrong with them. */
   readonly filling = new Set<string>()
+  /** Containers whose removal got no answer, with the time. */
+  readonly #doubtful = new Map<string, number>()
   /** Emptied containers that could not be removed. The next listing tries again. */
   readonly #leftovers = new Set<string>()
   #users = 0
@@ -135,12 +140,24 @@ export class Vault {
     const limit = Date.now() - FOLDER_TTL_CHANGE
     for (const [path, { since }] of this.#folders) if (since <= limit) this.#folders.delete(path)
   }
+  /** A removal whose answer got lost may still be carried out, and would take along what was stored in the same container since. */
+  async #settle(io: Io, path: string, slot: Slot, options?: OpOptions): Promise<void> {
+    const { container } = slot
+    if (container === undefined || (this.#doubtful.get(container) ?? 0) < Date.now() - DOUBT) return
+    await sleep(SETTLE, options?.signal)
+    if (!await this.isComplete(io, slot, options)) throw new BackendError('retriable', undefined, { path })
+    const { long } = await this.slot(io, path, 'file', options)
+    if (long) this.#longNames.delete(long.path)
+    await this.repairLongName(io, { ...slot, ...(long && { long }) }, options)
+    this.#doubtful.delete(container)
+  }
   /**
    * Has to be called after something was stored for the entry at `path`. Another client may have replaced a folder above
    * it meanwhile: uploads can take hours, and not every server lets only one client create a folder. The new entry would
    * be out of reach then, so the caller has to repeat the operation.
    */
   async confirm(io: Io, path: string, slot: Slot, options?: OpOptions): Promise<void> {
+    await this.#settle(io, path, slot, options)
     this.renew()
     for (const [storage, time] of this.#young) if (time <= Date.now() - YOUNG) this.#young.delete(storage)
     for (const [known, { folder }] of this.#folders) if (this.#young.has(folder.path)) this.#folders.delete(known)
@@ -328,11 +345,14 @@ export class Vault {
     const { container } = slot
     if (!container || !io.features.delete) return
     let used = false
+    const remove = async (refs: PathRef[], options: OpOptions) => {
+      try { await this.#delete(io, refs, options) } catch (e) { if (toBackendError(e).retriable) this.#doubtful.set(container, Date.now()); throw e }
+    }
     const done = await this.#cleanUp(io, async options => {
       used = (await this.#contents(io, container, options)).some(i => i.name !== LONG_NAME)
       if (used) return
-      if (await this.#isEmptied(io, slot, options)) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
-      if (slot.long?.beside) await this.#delete(io, [this.ref(slot.long.path)], options)
+      if (await this.#isEmptied(io, slot, options)) await remove(await this.#collect(this.tree(io, container, options)), options)
+      if (slot.long?.beside) await remove([this.ref(slot.long.path)], options)
     })
     if (done && !(used && left)) this.#leftovers.delete(container); else this.#leftovers.add(container)
   }

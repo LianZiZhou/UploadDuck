@@ -3,6 +3,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { setImmediate } from 'node:timers/promises'
 import type { Readable } from 'node:stream'
 import type { ListOptions, PathRef, RemoteItem, Session, WriteOptions } from '../core/contracts/index.ts'
 import { privateFolder } from '../core/editor/private-folder.ts'
@@ -21,8 +22,11 @@ export interface Remote {
   readonly parallel: number
   /** Folder for files that pass through this computer. */
   readonly temp: string
-  /** `retries: 0` for steps that must not be repeated after the connection was lost. */
-  use<T>(fn: (session: Session) => Promise<T>, options?: { retries?: number }): Promise<T>
+  /**
+   * `retries: 0` for steps that must not be repeated after the connection was lost. `signal` for tidying up, which has to be done
+   * although the task was cancelled or has failed; it takes the place of the signal of the task.
+   */
+  use<T>(fn: (session: Session) => Promise<T>, options?: { retries?: number; signal?: AbortSignal }): Promise<T>
   status(text: string): void
 }
 
@@ -74,7 +78,7 @@ export async function together<T>(remote: Remote, fn: (remote: Remote) => Promis
   const step: Remote = {
     ...remote,
     use: (run, options) => {
-      const work = slots.use(remote.signal, () => { if (failed) throw new BackendError('canceled'); return remote.use(run, options) })
+      const work = options?.signal ? remote.use(run, options) : slots.use(remote.signal, () => { if (failed) throw new BackendError('canceled'); return remote.use(run, options) })
       const ended = work.catch(() => undefined).finally(() => running.delete(ended))
       running.add(ended)
       return work
@@ -82,7 +86,8 @@ export async function together<T>(remote: Remote, fn: (remote: Remote) => Promis
   }
   try { return await fn(step) } catch (e) {
     failed = true
-    await Promise.all(running)
+    // A step that fails is followed by its tidying up.
+    do { await Promise.all(running); await setImmediate() } while (running.size)
     throw e
   }
 }
@@ -287,6 +292,13 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
     if (size === undefined || bytes === size) return
     throw new BackendError('interoperability', bytes < size ? `Only ${bytes} of ${size} bytes of ${source.name} could be read` : `${source.name} has changed while it was being copied`, { path: source.path })
   }
+  /** The last attempt has left a part of the file, which looks like a whole one. */
+  let partial = false
+  const remove = async (s: Session) => { await s.features.delete?.run([file], { signal: AbortSignal.timeout(CLEANUP_MS) }).catch(() => undefined) }
+  const discard = async (e: unknown): Promise<never> => {
+    if (partial) await remote.use(remove, { retries: 0, signal: AbortSignal.timeout(CLEANUP_MS) }).catch(() => undefined)
+    throw e
+  }
   /** Writes to `target`, which a lost attempt may have left behind incomplete. */
   const write = async (s: Session, repeated: boolean, content: Readable, length: number | undefined): Promise<void> => {
     const counter = new CountingStream()
@@ -296,8 +308,10 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
       await s.features.write!(file, counter, { ...attributes, exists: exists || repeated, ...(length !== undefined && { size: length }) })
       complete(counter.bytes)
     } catch (e) {
-      // A part of a file looks like a whole one. With `conflict` it is the file of somebody else.
-      if (!exists && codeOf(e) !== 'conflict') await s.features.delete?.run([file], { signal: AbortSignal.timeout(CLEANUP_MS) }).catch(() => undefined)
+      // With `conflict` it is the file of somebody else.
+      partial = !exists && codeOf(e) !== 'conflict'
+      // Not while another attempt may follow: the server can carry out a deletion late, and would hit what that one has stored.
+      if (partial && (signal.aborted || !toBackendError(e).retriable)) { partial = false; await remove(s) }
       throw e
     } finally { counter.destroy() }
     if (!verify) return
@@ -311,7 +325,7 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
     if (!s.concurrent) return false
     await write(s, repeated, await s.features.read(source, { signal }), size)
     return true
-  })
+  }).catch(discard)
   if (direct) return
   // One connection cannot read and write at the same time.
   const local = join(await privateFolder(remote.temp), `${COPY_PREFIX}${process.pid}-${randomUUID()}`)
@@ -322,7 +336,7 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
       return output.bytesWritten
     })
     complete(bytes)
-    await change(remote, (s, repeated) => write(s, repeated, createReadStream(local), bytes))
+    await change(remote, (s, repeated) => write(s, repeated, createReadStream(local), bytes)).catch(discard)
   } finally {
     await rm(local, { force: true }).catch(() => undefined)
   }

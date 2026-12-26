@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
-import { appendFileSync, closeSync, createWriteStream, openSync, readFileSync, rmSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
@@ -19,15 +19,15 @@ import type { Target } from './target.ts'
 
 /**
  * Uploads that are interrupted at a random position and continued, with a comparison of every byte. The gaps that made files
- * unusable once appeared in 1 of 30 rounds, so a few rounds prove little: `INTEROP_ROUNDS=stop:100,cut:70,kill:70,server:20,gap:20`.
+ * unusable once appeared in 1 of 30 rounds, so a few rounds prove little: `INTEROP_ROUNDS=stop:100,cut:70,kill:70,server:20,gap:20,sync:10`.
  * The rounds with an artificial gap show that one would be noticed.
  */
 const KINDS = {
   stop: 'the user stops the transfer', cut: 'the connection breaks', kill: 'the program is killed', server: 'the server is killed',
-  gap: 'the stored part has a gap near its end',
+  gap: 'the stored part has a gap near its end', sync: 'a synchronisation is stopped and repeated',
 }
 type Kind = keyof typeof KINDS
-const wanted = new Map((process.env.INTEROP_ROUNDS ?? 'stop:4,cut:3,kill:3,server:1,gap:3').split(',').map(e => { const [kind, count] = e.split(':'); return [kind, Number(count)] }))
+const wanted = new Map((process.env.INTEROP_ROUNDS ?? 'stop:4,cut:3,kill:3,server:1,gap:3,sync:3').split(',').map(e => { const [kind, count] = e.split(':'); return [kind, Number(count)] }))
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 
 /** The program in `client.ts`. */
@@ -49,6 +49,9 @@ function program(order: Order) {
     async quit() { child.stdin.write('quit\n'); await exited },
   }
 }
+
+/** Some servers have nothing in the folder until an upload is complete. */
+const contents = (path: string): Buffer => existsSync(path) ? readFileSync(path) : Buffer.alloc(0)
 
 /** What a server leaves behind that had handled the last requests in another order. */
 function damage(path: string): void {
@@ -77,42 +80,45 @@ function interruptions(name: string, start: () => Promise<Target>, seconds = 3):
       const folder = dataFolder('client'), size = mib(48) + randomInt(100_000)
       const proxy = kind === 'cut' ? await brittle(target.host.port) : undefined
       const { disk = '', kill: _kill, start: _start, close: _close, ...plain } = target
-      const file = `${kind} ${number}.bin`, native = join(disk, file), local = join(folder, 'source.bin')
+      // Both folders of a synchronisation contain nothing else.
+      const base = `${kind} ${number}`, file = 'source.bin', native = join(disk, base, file), local = join(folder, 'local', file)
+      for (const path of [native, local]) mkdirSync(dirname(path), { recursive: true })
       const order: Order = {
-        target: { ...plain, host: { ...target.host, ...(proxy && { port: proxy.port }) } }, folder, local, remote: `${target.root === '/' ? '' : target.root}/${file}`,
-        position: randomInt(mib(2), mib(kind === 'server' ? 30 : 40)), stop: kind === 'stop', 
+        target: { ...plain, host: { ...target.host, ...(proxy && { port: proxy.port }) } }, folder, local, remote: `${target.root === '/' ? '' : target.root}/${base}/${file}`,
+        position: randomInt(mib(2), mib(kind === 'server' ? 30 : 40)), stop: kind === 'stop' || kind === 'sync', mirror: kind === 'sync', 
         // It takes half a second to end a server; the upload has to last longer.
         preferences: { 'connection.retry': kind === 'server' ? '8' : '0', ...(kind === 'server' && { 'queue.upload.bandwidth.bytes': String(mib(16)) }) },
       }
+      await pipeline(new Sample(size, `${name} ${base}`).open(), createWriteStream(local))
+      const whole = readFileSync(local)
       let client = program(order), down = false
       try {
-        await pipeline(new Sample(size, `${name} ${file}`).open(), createWriteStream(local))
-        const whole = readFileSync(local)
         const reached = await client.next()
         if (reached?.event !== 'reached') return undefined
         if (kind === 'cut') proxy!.cut()
         if (kind === 'kill' || kind === 'gap') await client.kill()
         if (kind === 'server') { await target.kill!(); down = true }
-        const interrupted = kind === 'stop' || kind === 'cut' ? await client.next() : undefined
+        const interrupted = order.stop || kind === 'cut' ? await client.next() : undefined
         if (interrupted?.state === 'complete') return undefined
         // The server may still be busy with what it had received.
         await pause(300)
         if (kind === 'gap') damage(native)
-        const stored = readFileSync(native)
+        const stored = contents(native)
         if (stored.length >= size) return undefined
         const gap = gapIn(stored, whole)
         if (kind === 'server') { await target.start!(); down = false } else if (kind === 'kill' || kind === 'gap') client = program(order)
         else client.send('resume')
         const ended = await client.next()
         await pause(200)
-        const final = readFileSync(native)
+        const final = contents(native)
         const problem = ended?.state !== 'complete' ? `the transfer ended with ${ended?.state} ${ended?.error}` : final.equals(whole) ? undefined : `REPORTED AS COMPLETE, but wrong at ${gapIn(final, whole) ?? `size ${final.length} of ${size}`}`
-        return { gap, stored: stored.length, problem }
+        // The interrupted file on the server is the newer one, and must not replace the original.
+        return { gap, stored: stored.length, problem: problem ?? (readFileSync(local).equals(whole) ? undefined : 'THE LOCAL FILE WAS CHANGED') }
       } finally {
         await client.quit()
         if (down) await target.start!()
         await proxy?.close()
-        for (const path of [folder, native]) rmSync(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+        for (const path of [folder, dirname(native)]) rmSync(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
       }
     }
 
@@ -141,5 +147,5 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
   interruptions('SFTPGo SFTP', async () => { const server = await startSftpgo(); return server.target('sftp', duck, await server.addUser(duck)) })
 })
 describe.skipIf(!installed('rclone'))('rclone', () => { interruptions('rclone SFTP', () => startRclone('sftp')) })
-describe.skipIf(!opensshInstalled)('sftp-server of OpenSSH', () => { interruptions('OpenSSH sftp-server', startOpenssh, 6) })
+describe.skipIf(!opensshInstalled)('sftp-server of OpenSSH', () => { interruptions('OpenSSH sftp-server', startOpenssh, 20) })
 describe.skipIf(!installed('smblibrary'))('SMBLibrary', () => { interruptions('SMBLibrary SMB 3.0', () => startSmb(3)) })

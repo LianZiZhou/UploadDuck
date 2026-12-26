@@ -170,6 +170,7 @@ export class Upload {
    * Never rejects.
    */
   async settle(late: AbortSignal): Promise<void> {
+    while (this.#pending) await this.#woken()
     const end = this.#firstUnconfirmed
     // Without a connection nobody can cut the file, and `late` somebody may have continued it. They know `WRITE_WINDOW`.
     if (this.#client.failure || late.aborted || end === this.#position) return

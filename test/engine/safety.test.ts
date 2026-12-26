@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { PathRef, SessionFeatures } from '../../src/core/contracts/index.ts'
 import { BackendError } from '../../src/core/errors.ts'
 import { dirname, isDescendant } from '../../src/core/util/paths.ts'
+import { readAll } from '../../src/core/util/streams.ts'
 import { file, folder, startEngine, testHost, until } from './support.ts'
 import type { Harness, TestServer, Window } from './support.ts'
 
@@ -128,6 +129,73 @@ describe('copies that come out short', () => {
     w = await h.connect()
     await expect(w.call('files.move', w.id, [folder('/a')], folder('/c'))).rejects.toMatchObject({ code: 'interoperability', message: expect.stringContaining('original') })
     expect([s.text('/a/x.txt'), s.text('/c/a/x.txt')]).toEqual(['content', 'content'])
+  })
+  describe('and break off with the connection', () => {
+    /** Stores a part of the file. `then` decides how the attempt ends. */
+    const partly = (then: (path: string, attempt: number, signal?: AbortSignal) => Promise<'go on' | undefined>, more: (f: SessionFeatures) => Partial<SessionFeatures> = () => ({})) => {
+      const attempts = new Map<string, number>()
+      s.adapt = ({ move: _, copy: _c, ...f }) => ({ ...f, ...more(f), write: async (t, source, o) => {
+        const n = (attempts.get(t.path) ?? 0) + 1, data = await readAll(source)
+        attempts.set(t.path, n)
+        s.put(t.path, data.subarray(0, 4))
+        if (await then(t.path, n, o.signal) !== 'go on') throw new BackendError('connection-lost')
+        s.put(t.path, data)
+        return { ref: t, attributes: {} }
+      } })
+    }
+    const pause = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+    it('are not lost when the server carries out a deletion late', async () => {
+      s.put('/a/x.txt', 'complete content'); s.dir('/c')
+      let late: Promise<unknown> = Promise.resolve()
+      partly(async (_path, n) => { if (n > 1) { await pause(5); return 'go on' } return undefined }, f => ({ delete: { ...f.delete!, run: async (items, o) => {
+        if (!items[0]!.path.startsWith('/c/')) return f.delete!.run(items, o)
+        late = pause(40).then(() => f.delete!.run(items)).catch(() => undefined)
+        throw new BackendError('connection-lost')
+      } } }))
+      // The deletion of the original waits, so that the late one comes first.
+      s.before = async (op, path) => { if (op === 'delete' && path.startsWith('/a')) await pause(80) }
+      w = await h.connect()
+      await w.call('files.move', w.id, [folder('/a')], folder('/c'))
+      await late
+      expect([s.text('/c/a/x.txt'), s.text('/a/x.txt')]).toEqual(['complete content', undefined])
+    })
+    it('are removed when the user cancels before the next attempt', async () => {
+      await h.preferences.set('connection.retry.delay', '2')
+      s.put('/a/x.txt', 'complete content'); s.dir('/c')
+      partly(async () => undefined)
+      w = await h.connect()
+      const moving = w.call('files.move', w.id, [folder('/a')], folder('/c'))
+      await until(() => expect(s.text('/c/a/x.txt')).toBe('comp'))
+      await pause(50)
+      await w.call('browser.stop', w.id)
+      await expect(moving).rejects.toMatchObject({ code: 'canceled' })
+      expect([s.nodes.has('/c/a/x.txt'), s.text('/a/x.txt')]).toEqual([false, 'complete content'])
+    })
+    it('are removed when another file fails before the next attempt, and before that is reported', async () => {
+      await h.preferences.set('connection.retry.delay', '1')
+      s.put('/a/x.txt', 'complete content'); s.put('/a/y.txt', 'complete content'); s.dir('/c')
+      partly(async path => { if (path.endsWith('y.txt')) { await pause(60); throw new BackendError('access-denied') } return undefined })
+      s.before = async (op, path) => { if (op === 'delete' && path.startsWith('/c')) await pause(50) }
+      w = await h.connect()
+      await expect(w.call('files.copy', w.id, [folder('/a')], folder('/c'))).rejects.toMatchObject({ code: 'access-denied' })
+      expect(s.paths('/c/a/')).toEqual([])
+    })
+    it('are removed when the vault that the file comes from is locked', async () => {
+      w = await h.connect()
+      w.answer(yes)
+      await w.call('files.mkvault', w.id, folder('/'), 'v', { passphrase: 'correct' })
+      s.put('/x.txt', 'readable content'); s.dir('/c')
+      await w.call('files.move', w.id, [file('/x.txt')], folder('/v'))
+      let stored = false
+      partly(async (path, _n, signal) => { if (!path.startsWith('/c/')) return 'go on'; stored = true; await new Promise(r => signal!.addEventListener('abort', r, { once: true })); throw new BackendError('canceled') })
+      const moving = w.call('files.move', w.id, [file('/v/x.txt')], folder('/c'))
+      moving.catch(() => undefined)
+      await until(() => expect(stored).toBe(true))
+      await w.call('files.lockVault', w.id, folder('/v'))
+      await expect(moving).rejects.toMatchObject({ code: 'vault-failure' })
+      expect([...s.nodes.values()].some(n => n.data.includes('read'))).toBe(false)
+    })
   })
   it('are noticed when the source ends early', async () => {
     s.put('/x.txt', 'complete content'); s.dir('/c')

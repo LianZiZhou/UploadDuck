@@ -1,10 +1,11 @@
+import { dirname, posix } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { TransferSnapshot } from '../../src/core/contracts/index.ts'
 import { transfers } from './queue.ts'
 import type { Target } from './target.ts'
 
 /**
- * One upload with the transfer queue in a process of its own, which a test can stop, cut off or kill. Commands on standard input:
+ * One transfer with the queue in a process of its own, which a test can stop, cut off or kill. Commands on standard input:
  * `stop`, `resume`, `quit`. Prints one JSON object per line.
  */
 export interface Order {
@@ -16,6 +17,8 @@ export interface Order {
   position: number
   /** Stops there without waiting for a command. */
   stop: boolean
+  /** Synchronises the folders of `local` and `remote` in both directions instead of uploading the file. */
+  mirror: boolean
   preferences: Record<string, string>
 }
 export type Message = { event: 'reached' | 'stopped' | 'ended'; state: TransferSnapshot['state']; transferred: number; error?: string }
@@ -25,7 +28,9 @@ const say = (message: Message) => { process.stdout.write(JSON.stringify(message)
 const client = await transfers({ ...order.target, close: async () => undefined }, order.preferences, order.folder)
 const { queue } = client
 const known = queue.list()[0]
-const { id } = known ?? await client.add({ kind: 'upload', roots: [{ remote: { path: order.remote, type: 'file' }, local: order.local }] })
+const { id } = known ?? await client.add(order.mirror
+  ? { kind: 'sync', sync: 'mirror', roots: [{ remote: { path: posix.dirname(order.remote), type: 'directory' }, local: dirname(order.local) }] }
+  : { kind: 'upload', roots: [{ remote: { path: order.remote, type: 'file' }, local: order.local }] })
 if (known) await queue.restart(id, 'resume')
 const report = (event: Message['event'], { state, transferred, error }: TransferSnapshot) => { say({ event, state, transferred, ...(error && { error: `${error.code}: ${error.message}` }) }) }
 const finish = () => { void queue.wait(id).then(s => { report('ended', s) }) }

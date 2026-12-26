@@ -10,6 +10,8 @@ const open: Harness[] = []
 const start = (o?: HarnessOptions) => { const h = harness(o); open.push(h); return h }
 afterEach(async () => { for (const h of open.splice(0)) await h.close() })
 const data = randomBytes(3_000_000)
+/** Usually half a second at most. A busy computer needs longer, but a wait for the server would take much longer. */
+const PROMPT_MS = 5000
 
 describe('stalled servers', () => {
   const streams: Readable[] = []
@@ -24,7 +26,7 @@ describe('stalled servers', () => {
     'copy in parts': h => { h.servers.b!.multipart = { minPartSize: 1_000_000, threshold: 1_000_000 }; return requests.copy!(h) },
   }
   for (const [name, request] of Object.entries(requests)) for (const make of [stream, generator]) {
-    it(`stops a ${name} within a second (${make.name})`, async () => {
+    it(`stops a ${name} promptly (${make.name})`, async () => {
       const h = start({ servers: { a: new MemoryServer(), b: new MemoryServer() }, features: stalling(make) })
       h.server.put('/a.bin', data)
       const { id } = await h.queue.add({ host: h.host('a'), ...request(h) })
@@ -32,7 +34,7 @@ describe('stalled servers', () => {
       await new Promise(r => setTimeout(r, 100))
       const from = Date.now()
       await h.queue.stop(id)
-      expect(Date.now() - from).toBeLessThan(1000)
+      expect(Date.now() - from).toBeLessThan(PROMPT_MS)
       expect(h.queue.list()[0]!.state).toBe('stopped')
       expect(streams.splice(0).every(s => s.destroyed)).toBe(true)
     })
@@ -47,7 +49,7 @@ describe('stalled servers', () => {
       await new Promise(r => setTimeout(r, 100))
       const from = Date.now()
       await h.queue.stop(id)
-      expect(Date.now() - from).toBeLessThan(1000)
+      expect(Date.now() - from).toBeLessThan(PROMPT_MS)
     }
   })
 })

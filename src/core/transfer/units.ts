@@ -15,7 +15,7 @@ import { originOf } from './origins.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { attempt, guard } from './run.ts'
-import { scratchName, stableId, store } from './store.ts'
+import { attemptId, scratchName, store } from './store.ts'
 import { localSource } from './streams.ts'
 import { LocalNames } from './walk.ts'
 
@@ -152,11 +152,15 @@ async function linkOnServer(run: Run, unit: Unit, features: SessionFeatures, tar
     if (unit.existing || n) if (target.type === 'symlink' || (await features.stat(target, o).catch(() => undefined))?.type === 'symlink') await remove({ ...target, type: 'symlink' })
     return create(target)
   }
-  const temporary = sibling(target, joinPath(dirname(target.path), temporaryName(basename(target.path), '{0}-{1}' + PARTIAL, stableId(run, unit))), 'symlink')
+  const temporary = sibling(target, joinPath(dirname(target.path), temporaryName(basename(target.path), '{0}-{1}' + PARTIAL, attemptId(run, unit, n))), 'symlink')
   if (!features.move?.supported(temporary, target)) return false
   await remove(temporary)
   if (!await create(temporary)) return false
-  try { await features.move.run(temporary, target, { ...o, overwrite: true }) } catch (e) { await remove(temporary)?.catch(() => undefined); throw e }
+  try { await features.move.run(temporary, target, { ...o, overwrite: true }) } catch (e) {
+    // After a lost answer the server may still rename it.
+    if (!toBackendError(e).retriable) await remove(temporary)?.catch(() => undefined)
+    throw e
+  }
   return true
 }
 

@@ -250,6 +250,28 @@ describe('a server that is busy for a moment', () => {
       expect(await names(await secondClient(o), '/vault/a')).toEqual(['precious'])
     }
   })
+  it('does not lose a file to a removal that it carries out late', async () => {
+    for (const recursive of [true, false]) {
+      const o = await newVault({ raw: (s, server) => altered(s, f => ({ ...(recursive ? f : objectStore(server)(f)), delete: { ...(recursive ? f : objectStore(server)(f)).delete!, async run(items, options) {
+        if (!lost) return f.delete!.run(items, options)
+        // The connection breaks, but the request is on its way.
+        lost = false
+        setTimeout(() => { for (const i of items) for (const p of [...server.nodes.keys()]) if (p === i.path || (recursive && p.startsWith(i.path + '/'))) server.nodes.delete(p) }, 400)
+        throw new BackendError('connection-lost')
+      } } })) })
+      let lost = false, broken = true
+      const name = '/vault/' + LONG
+      o.server.before = (operation, path) => { if (operation === 'write' && path.endsWith('/contents.c9r') && broken) { broken = false; lost = true; throw new BackendError('connection-lost') } }
+      await expect(put(o.session, name, 'precious')).rejects.toMatchObject({ code: 'connection-lost' })
+      // Whoever repeats this deletes the original when it succeeds.
+      const stored = await put(o.session, name, 'precious').then(() => true, () => false)
+      await new Promise(r => setTimeout(r, 600))
+      const other = await secondClient(o)
+      if (stored) { expect(await names(other)).toEqual([LONG]); expect((await get(other, name)).toString()).toBe('precious') }
+      else await put(o.session, name, 'precious')
+      expect(await names(await secondClient(o))).toEqual([LONG])
+    }
+  }, 30_000)
   it('does not keep what an interrupted removal has left from being removed', async () => {
     for (const name of ['short', LONG]) {
       const o = await newVault({ raw: (s, server) => altered(s, objectStore(server)) })

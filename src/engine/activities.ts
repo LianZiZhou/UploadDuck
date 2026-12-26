@@ -5,7 +5,7 @@ import type { ActivityInfo, BrowserId } from '../shared/api.ts'
 import type { Hub } from './hub.ts'
 
 /** A request about files in a vault that is being carried out. `check` throws when their paths have got another meaning. */
-export interface VaultRequest { check(): void; signal: AbortSignal }
+export interface VaultRequest { check: (paths?: string[]) => void; signal: AbortSignal }
 export const vaultRequest = new AsyncLocalStorage<VaultRequest>()
 
 /** A running background task as seen by its implementation. */

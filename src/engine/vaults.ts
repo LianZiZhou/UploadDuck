@@ -25,7 +25,9 @@ export interface VaultAccessOptions {
 }
 
 /** `check` throws when the paths of the items mean other files than before, because one of `vaults` was opened or locked. */
-export interface Watch { vaults: string[]; check(): void }
+export interface Watch { vaults: string[]; check: Check }
+/** With `paths`, only the vaults around them count. */
+export type Check = (paths?: string[]) => void
 
 /** Cryptomator vaults of one connection: detection, passphrases and what the user has decided about them. */
 export class VaultAccess {
@@ -142,9 +144,9 @@ export class VaultAccess {
     const expected = [...new Map(seen.flatMap(({ item, view }) => view ? [[JSON.stringify(view), { item, ...view }] as const] : [])).values()]
     return {
       vaults: expected.map(e => e.path),
-      check: () => {
+      check: paths => {
         for (const { item, path, unlocked } of expected) {
-          if (this.isOpen(path) === unlocked) continue
+          if (this.isOpen(path) === unlocked || (paths && !paths.some(p => p === path || isDescendant(p, path)))) continue
           throw new BackendError('vault-failure', unlocked ? `The vault ${basename(path)} is not open anymore` : `The file ${basename(item)} does not exist any more.`, { path: item })
         }
       },
@@ -292,7 +294,7 @@ export class VaultAccess {
 export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T>): <T>(fn: (session: Session) => Promise<T>, options?: O) => Promise<T> {
   return (fn, options) => use(session => {
     const { session: own, checks } = sourceOf(session), stored = service.unwrap(own)
-    return fn(checks.length ? whileOpen(stored, () => { for (const check of checks) check() }) : stored)
+    return fn(checks.length ? whileOpen(stored, paths => { for (const check of checks) check(paths) }) : stored)
   }, options)
 }
 
@@ -301,7 +303,7 @@ export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: 
  * single call, because a file would be stored in the clear then, and after it, because a vault that was moved meanwhile does
  * not have the file.
  */
-export function whileOpen(session: Session, check: () => void): Session {
+export function whileOpen(session: Session, check: Check): Session {
   const watched = watch(session, check)
   sources.set(watched, { session, check })
   return watched
@@ -315,25 +317,28 @@ export function noticing(session: Session, vaults: VaultAccess): Session {
   return watched
 }
 /** The vault service knows its sessions, but not those that are watched. */
-const sources = new WeakMap<Session, { session: Session; check?: () => void }>()
-function sourceOf(session: Session): { session: Session; checks: (() => void)[] } {
-  const checks: (() => void)[] = []
+const sources = new WeakMap<Session, { session: Session; check?: Check }>()
+function sourceOf(session: Session): { session: Session; checks: Check[] } {
+  const checks: Check[] = []
   for (let source; (source = sources.get(session)); session = source.session) if (source.check) checks.push(source.check)
   return { session, checks }
 }
 
-function watch(session: Session, check: () => void): Session {
-  const guarded = <T extends object>(target: T): T => new Proxy(target, {
+function watch(session: Session, check: Check): Session {
+  /** Half a copy can be deleted at any time, as long as it is not in the vault itself. Its content may come from there. */
+  const deleted = (args: unknown[]) => (args[0] as PathRef[]).map(i => i.path)
+  const guarded = <T extends object>(target: T, pathsOf?: (args: unknown[]) => string[]): T => new Proxy(target, {
     get(t, key) {
       const value = Reflect.get(t, key, t) as unknown
       if (typeof value === 'function') {
         return (...args: unknown[]) => {
-          check()
+          const paths = pathsOf?.(args)
+          check(paths)
           const result = (value as (...a: unknown[]) => unknown).apply(t, args)
-          return result instanceof Promise ? result.then(r => { check(); return r as unknown }) : result
+          return result instanceof Promise ? result.then(r => { check(paths); return r as unknown }) : result
         }
       }
-      return value && typeof value === 'object' && !Array.isArray(value) ? guarded(value) : value
+      return value && typeof value === 'object' && !Array.isArray(value) ? guarded(value, key === 'delete' ? deleted : undefined) : value
     },
   })
   return new Proxy(session, {

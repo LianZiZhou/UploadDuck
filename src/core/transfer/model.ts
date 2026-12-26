@@ -53,6 +53,8 @@ export interface Unit {
   behind?: boolean
   /** The server has refused to rename the uploaded file, so that it has to be stored under its own name at once. */
   direct?: boolean
+  /** How often this run has begun to store the file. */
+  attempts?: number
   /** The server may have copied a part of this folder already: what is there is no file of somebody else. */
   partial?: boolean
   /** When `existing` was looked up. Absent when nothing can be there, because the folder is new. */
@@ -94,6 +96,9 @@ export function journalKey(unit: Unit): string { return JSON.stringify([unit.id,
 
 /** Entry of the journal for something at whose target there may be incomplete data. */
 export function begunKey(unit: Unit, path: string): string { return JSON.stringify(['begun', unit.id, path]) }
+
+/** Entry of the journal for a temporary name that was used. */
+export function attemptKey(unit: Unit, attempt: number): string { return JSON.stringify(['attempt', unit.id, attempt]) }
 
 /** Row of the overwrite prompt. */
 export function promptItem(unit: Unit, existing: Facts | null, name = nameOf(unit)): TransferPromptItem {
