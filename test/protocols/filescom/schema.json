@@ -1,0 +1,21 @@
+{
+  "source": "https://github.com/Files-com/files-mock-server (MIT), reduced to the operations in use",
+  "operations": {
+    "POST /file_actions/begin_upload/{path}": {"mkdir_parents":{"type":"boolean"},"part":{"type":"int64"},"parts":{"type":"int64"},"ref":{"type":"string"},"restart":{"type":"int64"},"size":{"type":"int64"},"with_rename":{"type":"boolean"},"buffered_upload":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
+    "POST /files/{path}": {"action":{"type":"string"},"custom_metadata":{"type":"object"},"etags[etag]":{"type":"array(string)"},"etags[part]":{"type":"array(int64)"},"length":{"type":"int64"},"mkdir_parents":{"type":"boolean"},"part":{"type":"int64"},"parts":{"type":"int64"},"provided_mtime":{"type":"string","format":"date-time"},"ref":{"type":"string"},"restart":{"type":"int64"},"size":{"type":"int64"},"copy_behaviors":{"type":"boolean"},"structure":{"type":"string"},"with_rename":{"type":"boolean"},"buffered_upload":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
+    "GET /files/{path}": {"action":{"type":"string"},"preview_size":{"type":"string"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
+    "GET /file_actions/metadata/{path}": {"preview_size":{"type":"string"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"}},
+    "DELETE /files/{path}": {"recursive":{"type":"boolean"}},
+    "PATCH /files/{path}": {"custom_metadata":{"type":"object"},"provided_mtime":{"type":"string","format":"date-time"},"priority_color":{"type":"string"}},
+    "GET /folders/{path}": {"cursor":{"type":"string"},"per_page":{"type":"int64"},"preview_size":{"type":"string"},"sort_by":{"type":"object"},"search":{"type":"string"},"search_custom_metadata_key":{"type":"string"},"search_all":{"type":"boolean"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"},"type":{"type":"string"},"modified_at_datetime":{"type":"string","format":"date-time"}},
+    "POST /folders/{path}": {"mkdir_parents":{"type":"boolean"},"provided_mtime":{"type":"string","format":"date-time"}},
+    "POST /file_actions/copy/{path}": {"destination":{"type":"string","required":true},"copy_behaviors":{"type":"boolean"},"structure":{"type":"boolean"},"overwrite":{"type":"boolean"}},
+    "POST /file_actions/move/{path}": {"destination":{"type":"string","required":true},"overwrite":{"type":"boolean"}},
+    "GET /file_migrations/{id}": {},
+    "POST /locks/{path}": {"token":{"type":"string"},"expected_token":{"type":"string"},"allow_access_by_any_user":{"type":"boolean"},"exclusive":{"type":"boolean"},"recursive":{"type":"boolean"},"owner":{"type":"string"},"timeout":{"type":"int64"}},
+    "DELETE /locks/{path}": {"token":{"type":"string","required":true}},
+    "POST /bundles": {"user_id":{"type":"int64"},"paths":{"type":"array(string)","required":true},"password":{"type":"string"},"bypasses_site_expiration_rules":{"type":"boolean"},"form_field_set_id":{"type":"int64"},"create_snapshot":{"type":"boolean"},"dont_separate_submissions_by_folder":{"type":"boolean"},"expires_at":{"type":"string"},"finalize_snapshot":{"type":"boolean"},"max_uses":{"type":"int64"},"group_id":{"type":"int64"},"internal_name":{"type":"string"},"description":{"type":"string"},"note":{"type":"string"},"code":{"type":"string"},"path_template":{"type":"string"},"path_template_time_zone":{"type":"string"},"permissions":{"type":"string","enum":["read","write","read_write","full","none","preview_only"]},"require_registration":{"type":"boolean"},"clickwrap_id":{"type":"int64"},"inbox_id":{"type":"int64"},"require_share_recipient":{"type":"boolean"},"send_one_time_password_to_recipient_at_registration":{"type":"boolean"},"send_email_receipt_to_uploader":{"type":"boolean"},"skip_email":{"type":"boolean"},"skip_name":{"type":"boolean"},"skip_company":{"type":"boolean"},"start_access_on_date":{"type":"string"},"snapshot_id":{"type":"int64"},"workspace_id":{"type":"int64"},"watermark_attachment_file":{"type":"file"},"watermark_value":{"type":"object"}},
+    "POST /sessions": {"username":{"type":"string"},"password":{"type":"string"},"otp":{"type":"string"},"partial_session_id":{"type":"string"}},
+    "DELETE /sessions": {}
+  }
+}

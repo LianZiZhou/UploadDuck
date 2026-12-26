@@ -1,0 +1,374 @@
+import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { readDuckFile } from '../core/bookmarks/index.ts'
+import type { BookmarkImporter, Host, HostCollection, SkippedEntry } from '../core/contracts/index.ts'
+import { createEditorService } from '../core/editor/index.ts'
+import { BackendError, isCanceled, toBackendError } from '../core/errors.ts'
+import { hostToUrl, newHost, parseHostInput } from '../core/host/index.ts'
+import { createSessionFactory } from '../core/session/factory.ts'
+import { sleep } from '../core/util/async.ts'
+import { globToRegExp } from '../core/util/glob.ts'
+import { basename, dirname, normalizePath, refOf } from '../core/util/paths.ts'
+import { createCustomVersioning } from '../core/versioning/index.ts'
+import type { BookmarkSource, EngineMethods } from '../shared/api.ts'
+import { DEFAULTS } from '../shared/defaults.ts'
+import type { PortLike } from '../shared/rpc.ts'
+import { Activities } from './activities.ts'
+import { Browsers } from './browsers.ts'
+import { capabilitiesOf } from './capabilities.ts'
+import { confirm, sameServer } from './context.ts'
+import type { EngineContext, EngineDeps } from './context.ts'
+import { fileMethods } from './files.ts'
+import { Hub } from './hub.ts'
+import { infoMethods } from './info.ts'
+import type { ClientKind } from './messages.ts'
+import { PromptBroker } from './prompts.ts'
+import { Transfers } from './transfers.ts'
+import { statItem, walk } from './tree.ts'
+import { Workspace } from './workspace.ts'
+
+export type { EngineDeps } from './context.ts'
+
+export interface Engine {
+  /** For callers in the same process, such as tests and the command line client. */
+  methods: EngineMethods
+  connectWindow(port: PortLike, id: string, kind: ClientKind): void
+  disconnectWindow(id: string): void
+  /** Uploads edited files, saves the workspace, stops transfers and closes all connections. */
+  shutdown(): Promise<void>
+}
+
+const DAY = 86_400_000
+/** The main process waits 10 s for the shutdown. */
+const FLUSH_MS = 7000
+const REACHABLE_MS = 10_000
+
+export async function createEngine(deps: EngineDeps): Promise<Engine> {
+  const { paths, preferences, credentials, bookmarks, history, profiles, platform, log, discovery } = deps
+  let stopping: Promise<void> | undefined
+
+  const hub = new Hub(deps.windowGrace ?? 3000, (id, kind) => {
+    prompts.cancel(id)
+    if (kind === 'transfers' && !hub.hasKind('transfers')) prompts.cancelOwnerless()
+    if (kind === 'browser') void browsers.disconnect(id)
+  })
+  const prompts = new PromptBroker(hub)
+  const activities = new Activities(hub, browser => prompts.cancel(browser, true))
+  const versioning = createCustomVersioning(session => preferences.forHost(session.host, session.descriptor))
+  const sessions = createSessionFactory({
+    registry: profiles, preferences, credentials, prompts: prompts.for(), platform, paths, log,
+    onLogin: (host, username) => { browsers.loggedIn(host, username).catch((e: unknown) => log.warn('Cannot update the bookmark', { reason: toBackendError(e).message })) },
+  })
+  const editor = createEditorService({
+    temp: join(paths.temp, 'edit'), preferences, versioning, ...(deps.apps && { apps: deps.apps }),
+    onRecovered: path => {
+      log.warn('A file with changes that were not uploaded was found', { path })
+      platform.notify('Unsaved changes', `Changes to ${basename(path.replaceAll('\\', '/'))} were not uploaded. The file is kept in ${path}`)
+    },
+  })
+  const context: EngineContext = { ...deps, hub, prompts, activities, sessions, versioning, editor }
+  const workspace = new Workspace(paths.sessions, () => preferences.getBoolean('browser.serialize', true), log)
+  const browsers = new Browsers(context, workspace)
+  const transfers = new Transfers(context, browsers)
+  let previews: Promise<string> | undefined
+  const previewFolder = () => previews ??= mkdir(paths.temp, { recursive: true }).then(() => mkdtemp(join(paths.temp, 'preview-')))
+  const exportFolder = async () => mkdtemp(join(await previewFolder(), 'bookmarks-'))
+
+  const collection = (source: BookmarkSource): HostCollection => {
+    if (source === 'bonjour') throw new BackendError('unsupported', 'Discovered servers cannot be changed')
+    return source === 'history' ? history : bookmarks
+  }
+  const descriptorOf = (protocol: string, vendor?: string) => {
+    const descriptor = profiles.find(protocol, vendor)
+    if (!descriptor) throw new BackendError('unsupported', `The protocol ${protocol} is not available`)
+    return descriptor
+  }
+
+  // ---- changes in services
+  bookmarks.onChange(() => hub.emit('bookmarks.changed', { source: 'bookmarks' }))
+  history.onChange(() => hub.emit('bookmarks.changed', { source: 'history' }))
+  profiles.onChange(() => hub.emit('protocols.changed', null))
+  const announced: number[] = []
+  discovery.onChange(added => {
+    hub.emit('bookmarks.changed', { source: 'bonjour' })
+    const now = Date.now()
+    while (announced.length && announced[0]! < now - 60_000) announced.shift()
+    if (!added || announced.length >= preferences.getNumber('rendezvous.notification.limit', 30)) return
+    announced.push(now)
+    platform.notify('Bonjour', added.nickname || added.hostname)
+  })
+  preferences.onChange((key, value) => {
+    hub.emit('prefs.changed', { key, ...(value !== undefined && { value }) })
+    if (key === 'queue.maxtransfers') transfers.queue.setMaxTransfers(preferences.getNumber(key, 5))
+    if (key === 'versioning.enable') void refreshCapabilities()
+    if (key === 'browser.serialize') void workspace.flush()
+  })
+  async function refreshCapabilities(): Promise<void> {
+    for (const browser of browsers.all()) {
+      try {
+        browser.capabilities = await browser.connection.pool.use(async s => capabilitiesOf(s, browser.connection.options))
+        browsers.publish(browser)
+      } catch (e) { log.debug('Cannot refresh the features of a connection', { reason: toBackendError(e).message }) }
+    }
+  }
+
+  /** Removes the secrets of a deleted bookmark that no other bookmark uses. */
+  async function forgetLogin(host: Host): Promise<void> {
+    const others = bookmarks.list()
+    const descriptor = profiles.find(host.protocol, host.vendor)
+    if (!descriptor || others.some(b => sameServer(b, host))) return
+    const { identityFile, clientCertificate, ...server } = host
+    const used = (key: 'identityFile' | 'clientCertificate', value: string) => others.some(b => b[key] === value)
+    await credentials.delete({
+      ...server, ...(identityFile && !used('identityFile', identityFile) && { identityFile }), ...(clientCertificate && !used('clientCertificate', clientCertificate) && { clientCertificate }),
+    }, descriptor).catch((e: unknown) => log.warn('Cannot delete saved credentials', { reason: toBackendError(e).message }))
+  }
+
+  async function importFrom(importer: BookmarkImporter, path?: string): ReturnType<EngineMethods['bookmarks.importFrom']> {
+    for (const profile of await importer.profiles?.(path) ?? []) {
+      await profiles.install(profile).catch((e: unknown) => log.info('Profile was not imported', { path: profile, reason: toBackendError(e).message }))
+    }
+    const added: Host[] = []
+    const skipped: SkippedEntry[] = []
+    const skip = (entry: SkippedEntry) => { skipped.push(entry); log.info('Bookmark was not imported', { importer: importer.id, ...entry }) }
+    for (const { host, password } of await importer.read(path, skip)) {
+      if (bookmarks.get(host.uuid)) continue
+      const saved = await bookmarks.save(host)
+      added.push(saved)
+      const descriptor = profiles.find(saved.protocol, saved.vendor)
+      if (password && descriptor) await credentials.save(saved, descriptor, { ...(saved.username !== undefined && { username: saved.username }), password, save: true })
+    }
+    return { added, skipped }
+  }
+
+  async function search(id: string, directory: Parameters<EngineMethods['browser.search']>[1], query: string): ReturnType<EngineMethods['browser.search']> {
+    const browser = browsers.get(id)
+    if (!query.trim()) return []
+    const pattern = globToRegExp(query.trim())
+    return browser.task(`Searching for ${query}`, async remote => {
+      let found: Awaited<ReturnType<EngineMethods['browser.search']>> = []
+      const add = (items: typeof found) => {
+        const matches = items.filter(i => pattern.test(i.name))
+        if (!matches.length) return
+        for (const item of matches) found.push(item)
+        hub.emitTo(id, 'search.chunk', { browser: id, query, items: matches })
+      }
+      // The index of the server only knows the encrypted names of a vault.
+      const indexed = !browser.connection.vaults.service.find(directory.path) && await remote.use(async s => {
+        if (!s.features.search) return false
+        found = []
+        for await (const chunk of s.features.search(directory, query.trim(), { signal: remote.signal })) add(chunk)
+        return true
+      })
+      if (!indexed) await walk(remote, [refOf(directory)], (items, folder) => { remote.status(`Searching in ${basename(folder.path)}`); add(items) })
+      return found
+    })
+  }
+
+  async function edit(id: string, item: Parameters<EngineMethods['editor.open']>[1], application?: string): Promise<void> {
+    const { connection } = browsers.get(id)
+    const { host, descriptor } = connection
+    // Files may be saved long after the window is gone, so their uploads do not depend on it.
+    connection.retain('editor')
+    let opening: AbortSignal | undefined
+    let uploading: AbortSignal | undefined
+    await activities.run(id, `Opening ${item.name}`, async task => {
+      opening = task.signal
+      await editor.edit({
+        host, descriptor, size: 1, close: async () => {},
+        use: (fn, o) => opening
+          ? connection.pool.use(s => { task.running(); return fn(s) }, o)
+          : activities.run(undefined, `Uploading ${item.name}`, t => { uploading = t.signal; return connection.pool.use(s => { t.running(); return fn(s) }, { ...o, signal: t.signal }) }),
+      }, item, {
+        signal: task.signal, ...(application && { editor: application }),
+        onUploaded: file => browsers.changed(host, { folders: [dirname(file.path)] }),
+        onConflict: (file, { attributes: { modified } }) => confirm(prompts.for(id), 'File has changed', modified
+          ? `${file.name} was changed on the server on ${new Date(modified).toLocaleString()}. Do you want to replace it with your version?`
+          : `${file.name} was changed on the server since you opened it. Do you want to replace it with your version?`, 'Replace', uploading),
+        onError: e => {
+          const error = toBackendError(e)
+          // The changes stay in the working copy and go with the next save.
+          if (isCanceled(error)) return
+          log.warn('An edited file was not uploaded', { path: item.path, reason: error.message })
+          platform.notify('Upload failed', `${item.name}: ${error.message}`)
+          const payload = { browser: id, error: error.toJSON() }
+          if (hub.has(id)) hub.emitTo(id, 'browser.error', payload); else hub.emit('browser.error', { error: payload.error })
+        },
+      })
+    }).finally(() => { opening = undefined })
+  }
+
+  const methods: EngineMethods = {
+    'protocols.list': async () => profiles.descriptors(),
+    'profiles.list': options => profiles.entries(options),
+    'profiles.setEnabled': (id, enabled) => profiles.setEnabled(id, enabled),
+    'profiles.install': path => profiles.install(path),
+
+    'host.parse': async input => await bookmarkFile(input) ?? parseHostInput(input, profiles, preferences),
+    'host.create': async (protocol, vendor) => {
+      const descriptor = descriptorOf(protocol, vendor)
+      const username = preferences.getString('connection.login.name', '')
+      return { ...newHost(descriptor), ...(username && descriptor.usernameConfigurable && { username }) }
+    },
+    'host.url': async (host, path) => hostToUrl(host, descriptorOf(host.protocol, host.vendor), path),
+    'host.reachable': async host => {
+      const descriptor = descriptorOf(host.protocol, host.vendor)
+      if (descriptor.category === 'local') return { reachable: true }
+      const hostname = host.hostname || descriptor.defaultHostname
+      if (!hostname) return { reachable: false, reason: 'The server name is missing' }
+      try {
+        const { connector } = await sessions.context(host, descriptor)
+        const socket = await connector.connect({ host: hostname, port: host.port, timeout: REACHABLE_MS, signal: AbortSignal.timeout(REACHABLE_MS) })
+        socket.destroy()
+        return { reachable: true }
+      } catch (e) {
+        const err = toBackendError(e)
+        return { reachable: false, reason: err.code === 'canceled' ? 'Connection timed out' : err.message }
+      }
+    },
+
+    'bookmarks.list': async source => source === 'bonjour' ? discovery.list() : collection(source).list(),
+    'bookmarks.save': host => bookmarks.save(host),
+    'bookmarks.remove': async (source, uuids) => {
+      const removed = source === 'bookmarks' ? bookmarks.list().filter(b => uuids.includes(b.uuid)) : []
+      await collection(source).remove(uuids)
+      for (const host of removed) await forgetLogin(host)
+    },
+    'bookmarks.reorder': uuids => bookmarks.reorder(uuids),
+    'bookmarks.sort': async by => {
+      const key = (h: Host) => by === 'nickname' ? h.nickname || h.hostname : by === 'hostname' ? h.hostname : profiles.find(h.protocol, h.vendor)?.name ?? h.protocol
+      const label = (h: Host) => h.nickname || h.hostname
+      const sorted = bookmarks.list().sort((a, b) => key(a).localeCompare(key(b), undefined, { numeric: true }) || label(a).localeCompare(label(b), undefined, { numeric: true }))
+      await bookmarks.reorder(sorted.map(h => h.uuid))
+    },
+    'bookmarks.importFiles': files => bookmarks.importFiles(files),
+    'bookmarks.exportFiles': async (uuids, directory) => bookmarks.exportFiles(uuids, directory || await exportFolder()),
+    'bookmarks.importers': () => Promise.all(deps.importers.map(async i => {
+      const path = await i.locate().catch(() => undefined)
+      return { id: i.id, name: i.name, found: path !== undefined, ...(path !== undefined && { path }) }
+    })),
+    'bookmarks.importFrom': async (id, path) => {
+      const importer = deps.importers.find(i => i.id === id)
+      if (!importer) throw new BackendError('invalid-argument', `Cannot import from ${id}`)
+      return importFrom(importer, path)
+    },
+    'bookmarks.hasPassword': async uuid => {
+      const host = bookmarks.get(uuid)
+      return host !== undefined && (await credentials.load(host, descriptorOf(host.protocol, host.vendor))).password !== undefined
+    },
+    'bookmarks.setPassword': async (uuid, password) => {
+      const host = bookmarks.get(uuid) ?? history.get(uuid)
+      if (!host) throw new BackendError('local-not-found', 'The bookmark does not exist anymore')
+      const descriptor = descriptorOf(host.protocol, host.vendor)
+      if (password === undefined) await credentials.delete(host, descriptor)
+      else await credentials.save(host, descriptor, { ...(host.username !== undefined && { username: host.username }), password, save: true })
+    },
+
+    'browser.connect': (id, host, initial) => browsers.connect(id, host, initial),
+    'browser.disconnect': id => browsers.disconnect(id),
+    'browser.state': async id => browsers.find(id)?.state(),
+    'browser.list': async (id, directory, options) => browsers.get(id).list(directory, options),
+    'browser.setWorkdir': async (id, directory) => browsers.setWorkdir(browsers.get(id), directory),
+    'browser.resolve': async (id, path) => {
+      const browser = browsers.get(id)
+      const target = normalizePath(path.startsWith('/') ? path : path === '~' || path.startsWith('~/') ? `${browser.home.path}/${path.slice(1)}` : `${browser.workdir.path}/${path}`)
+      const volume = browser.connection.descriptor.volumesAtRoot && target !== '/' && dirname(target) === '/'
+      return browser.task(`Looking for ${target}`, remote => statItem(remote, { path: target, type: volume ? 'volume' : 'directory' }))
+    },
+    'browser.setEncoding': async (id, encoding) => browsers.setEncoding(browsers.get(id), encoding),
+    'browser.stop': async id => { activities.cancelAll(id) },
+    'browser.search': search,
+    'browser.command': async (id, command, cwd) => {
+      await browsers.get(id).task(`Sending command ${command}`, remote => remote.use(async s => {
+        if (!s.features.command) throw new BackendError('unsupported', 'The server does not accept commands')
+        await s.features.command(command, line => hub.emitTo(id, 'command.output', { browser: id, line }), { cwd, signal: remote.signal })
+      }, { retries: 0 }))
+    },
+    'browser.quota': async (id, path) => browsers.get(id).task('Reading quota', remote => remote.use(async s => s.features.quota?.({ signal: remote.signal, ...(path && { path }) }))),
+
+    ...fileMethods(context, browsers, previewFolder),
+    ...infoMethods(context, browsers),
+
+    'editor.list': fileName => editor.editors(fileName),
+    'editor.open': edit,
+
+    'transfers.list': async () => transfers.queue.list(),
+    'transfers.add': (request, browser) => transfers.add(request, browser),
+    'transfers.restart': (id, mode) => transfers.restart(id, mode),
+    'transfers.stop': async ids => { await Promise.all(ids.map(id => transfers.queue.stop(id))) },
+    'transfers.remove': ids => transfers.queue.remove(ids),
+    'transfers.removeCompleted': () => transfers.queue.removeCompleted(),
+    'transfers.setBandwidth': async (id, bytes) => transfers.queue.setBandwidth(id, bytes),
+    'transfers.setMaxTransfers': async n => {
+      if (!Number.isInteger(n) || n < 1) throw new BackendError('invalid-argument', 'At least one transfer has to be allowed')
+      await preferences.set('queue.maxtransfers', String(n))
+    },
+
+    'prefs.all': async () => ({ ...DEFAULTS, ...preferences.all() }),
+    'prefs.set': (key, value) => preferences.set(key, value),
+    'activities.list': async () => activities.list(),
+    'activities.cancel': async id => activities.cancel(id),
+    'workspace.save': hosts => workspace.save(hosts),
+    'workspace.restore': () => workspace.restore(),
+    'prompt.respond': async (id, answer) => prompts.respond(id, answer),
+    'prompt.pending': async browser => prompts.pending(browser),
+    'oauth.callback': async url => { if (!sessions.handleCallback(url)) log.info('No login waits for this OAuth redirect') },
+    'engine.shutdown': () => shutdown(),
+  }
+
+  function shutdown(): Promise<void> {
+    stopping ??= (async () => {
+      discovery.stop()
+      await workspace.flush()
+      await workspace.close()
+      // Unanswered questions would keep uploads and transfers from ending.
+      prompts.close()
+      const done = new AbortController()
+      await Promise.race([
+        Promise.allSettled([editor.closeAll(), transfers.close()]).then(results => {
+          for (const r of results) if (r.status === 'rejected') log.error('Error while stopping', { reason: toBackendError(r.reason).message })
+        }),
+        sleep(FLUSH_MS, done.signal).catch(() => undefined),
+      ])
+      done.abort()
+      activities.cancelAll()
+      await Promise.race([browsers.close(), sleep(1000)])
+      if (previews) await rm(await previews, { recursive: true, force: true }).catch(() => undefined)
+      bookmarks.close()
+      history.close()
+      hub.close()
+      await log.flush?.()
+    })()
+    return stopping
+  }
+
+  await removePreviews(paths.temp)
+  await transfers.queue.load()
+  discovery.start()
+  return {
+    methods, shutdown,
+    connectWindow: (port, id, kind) => { hub.add(port, id, kind, methods) },
+    disconnectWindow: id => hub.remove(id),
+  }
+}
+
+/** A bookmark file opened in the file manager arrives as `file:` URL. */
+async function bookmarkFile(input: string): Promise<Host | undefined> {
+  if (!/^file:\/\/.*\.duck$/i.test(input)) return undefined
+  try {
+    const path = fileURLToPath(input)
+    return (await stat(path)).isFile() ? await readDuckFile(path) : undefined
+  } catch (e) {
+    if (e instanceof BackendError) throw e
+    return undefined
+  }
+}
+
+/** Previews of earlier runs that ended without cleaning up. Recent ones may belong to another running instance. */
+async function removePreviews(temp: string): Promise<void> {
+  for (const name of await readdir(temp).catch(() => [])) {
+    const path = join(temp, name)
+    if (/^(preview|copy)-/.test(name) && Date.now() - ((await stat(path).catch(() => undefined))?.mtimeMs ?? Infinity) > DAY) await rm(path, { recursive: true, force: true }).catch(() => undefined)
+  }
+}

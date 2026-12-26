@@ -1,0 +1,87 @@
+# Type check, tests, build and an unpacked application on every system. Also the first step of release.yml.
+name: CI
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  # A release calls this workflow with the tag as ref and must not be cancelled by a push.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Windows, runner: windows-2025, resources: release/win-unpacked/resources, executable: release/win-unpacked/UploadDuck.exe }
+          - { system: macOS, runner: macos-26, resources: release/mac-arm64/UploadDuck.app/Contents/Resources, executable: release/mac-arm64/UploadDuck.app/Contents/MacOS/UploadDuck }
+          - { system: Linux, runner: ubuntu-24.04, resources: release/linux-unpacked/resources, executable: release/linux-unpacked/uploadduck }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      # Windows of the user interface tests need a display on Linux.
+      DISPLAY_SERVER: ${{ matrix.system == 'Linux' && 'xvfb-run --auto-servernum' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: test/requirements.txt
+      - name: Install packages
+        run: npm ci
+      - name: Install the Python test servers
+        run: |
+          python -m venv .venv-test
+          .venv-test/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}/python -m pip install --disable-pip-version-check -r test/requirements.txt
+      - name: Install Azurite
+        run: npm install --prefix .tools/azurite --no-audit --no-fund azurite@3.38.0
+      - name: Allow the sandbox of Chromium
+        if: runner.os == 'Linux'
+        # Ubuntu does not let programs without an AppArmor profile create user namespaces.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Check types
+        run: npm run typecheck
+      - name: Check licences
+        run: npm run licenses -- --check
+      - name: Test
+        run: $DISPLAY_SERVER npx vitest run
+      - name: Test with Electron's Node.js
+        # Its cryptography is BoringSSL instead of OpenSSL, which matters to everything below the user interface.
+        run: $DISPLAY_SERVER node scripts/test-electron.mjs test/core test/protocols test/engine
+
+      - name: Build and pack
+        # Apple silicon only starts signed programs. The ad-hoc signature needs no certificate, but does not go together with the
+        # hardened runtime: its library validation compares the team in the signatures.
+        run: npm run pack -- -c.mac.identity=- -c.mac.hardenedRuntime=false
+        env:
+          # There is no secret that a pull request could steal.
+          CSC_FOR_PULL_REQUEST: 'true'
+      - name: Check the packed licences
+        run: npm run licenses -- "--packed=${{ matrix.resources }}"
+      - name: Test the packed application
+        run: $DISPLAY_SERVER npx vitest run test/main/packaged.test.ts
+        env:
+          UPLOADDUCK_PACKAGED: ${{ matrix.executable }}
+      - name: Test the packed command line client
+        run: |
+          case $RUNNER_OS in
+            Windows) cmd //c 'release\win-unpacked\resources\bin\uduck.cmd --version' ;;
+            *) "${{ matrix.resources }}/bin/uduck" --version ;;
+          esac

@@ -1,0 +1,106 @@
+[
+  {
+    "protocol": "swift",
+    "vendor": "keystone3",
+    "description": "OpenStack Swift (Keystone 3)",
+    "context": "/v3/auth/tokens"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "keystone3-http",
+    "description": "OpenStack Swift (Keystone 3, HTTP)",
+    "context": "/v3/auth/tokens",
+    "secure": false,
+    "defaultPort": 5000
+  },
+  {
+    "protocol": "swift",
+    "vendor": "keystone2",
+    "description": "OpenStack Swift (Keystone 2)",
+    "context": "/v2.0/tokens",
+    "usernamePlaceholder": "Tenant ID:Username"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "keystone2-http",
+    "description": "OpenStack Swift (Keystone 2, HTTP)",
+    "context": "/v2.0/tokens",
+    "secure": false,
+    "defaultPort": 5000,
+    "usernamePlaceholder": "Tenant ID:Username"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "v1",
+    "description": "OpenStack Swift (v1)",
+    "context": "/v1.0",
+    "usernamePlaceholder": "Account:Username"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "swauth",
+    "description": "OpenStack Swift (Swauth, HTTPS)",
+    "context": "/auth/v1.0",
+    "usernamePlaceholder": "Account:Username"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "swauth-http",
+    "description": "OpenStack Swift (Swauth, HTTP)",
+    "context": "/auth/v1.0",
+    "secure": false,
+    "defaultPort": 8080,
+    "usernamePlaceholder": "Account:Username"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "infomaniak",
+    "description": "Infomaniak Public Cloud (Swift, legacy)",
+    "defaultHostname": "api.pub1.infomaniak.cloud",
+    "context": "/identity/v3/auth/tokens",
+    "help": "https://docs.infomaniak.cloud/object_storage/"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "infomaniak-swiss-backup",
+    "description": "Infomaniak Swiss Backup",
+    "defaultHostname": "swiss-backup04.infomaniak.com",
+    "hostnamePlaceholder": "swiss-backup02 to 04.infomaniak.com",
+    "context": "/identity/v3/auth/tokens",
+    "help": "https://www.infomaniak.com/en/support/faq/2766"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "oktawave",
+    "description": "Oktawave Cloud Storage",
+    "defaultHostname": "ocs-pl.oktawave.com",
+    "context": "/auth/v3/auth/tokens",
+    "help": "https://oktawave.com/pl/docs/services/cloud-storage/polaczenie-z-usluga/",
+    "hostnamePlaceholder": "ocs-pl.oktawave.com (Warsaw) or pl2-ocs.oktawave.com (Krakow)",
+    "usernamePlaceholder": "Project name:OCS:Email"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "ovh",
+    "description": "OVHcloud Object Storage (Swift)",
+    "defaultHostname": "auth.cloud.ovh.net",
+    "context": "/v3/auth/tokens",
+    "regions": [
+      "GRA",
+      "SBG",
+      "BHS",
+      "DE",
+      "UK",
+      "WAW"
+    ],
+    "usernamePlaceholder": "Tenant ID:Default:Username",
+    "help": "https://docs.ovhcloud.com/en/guides/storage-and-backup/object-storage/swift/overview"
+  },
+  {
+    "protocol": "swift",
+    "vendor": "zetta",
+    "description": "Zetta.IO",
+    "defaultHostname": "identity.api.zetta.io",
+    "context": "/v3/auth/tokens"
+  }
+]

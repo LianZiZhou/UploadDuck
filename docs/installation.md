@@ -1,0 +1,61 @@
+# Installation
+
+[简体中文](zh-CN/installation.md)
+
+There is no published release yet. Until then, [build the packages yourself](building.md); the file names below are those that the build produces. `<version>` stands for the version, such as `1.2.0`.
+
+## Windows
+
+Windows 10 or later, x64 or Arm64.
+
+| File | Use |
+| --- | --- |
+| `UploadDuck-Setup-<version>-<arch>.exe` | Installer. It asks whether to install for you or for all users. |
+| `UploadDuck-Portable-<version>-<arch>.exe` | Runs without installation. |
+| `UploadDuck-<version>-win-<arch>.zip` | For unpacking into a folder of your choice. |
+
+Packages that are not signed cause a warning about an unknown publisher (SmartScreen). Compare the SHA-256 checksum of the file with `SHA256SUMS.txt` of the release before you go on.
+
+## macOS
+
+Open `UploadDuck-<version>-mac-<arch>.dmg` and drag UploadDuck to the *Applications* folder. `arm64` is for Macs with Apple silicon, `x64` for those with an Intel processor.
+
+macOS blocks applications that Apple has not notarised when you open them for the first time. If the release says that it is not notarised and you trust it, allow it under **System Settings > Privacy & Security**.
+
+## Linux
+
+| File | Use |
+| --- | --- |
+| `uploadduck_<version>_<arch>.deb` | Debian, Ubuntu and others: `sudo apt install ./<file>` |
+| `uploadduck-<version>.<arch>.rpm` | Fedora, openSUSE and others: `sudo dnf install ./<file>` |
+| `UploadDuck-<version>.AppImage` | Runs without installation, after `chmod +x <file>` |
+| `uploadduck-<version>.tar.gz` | For unpacking into a folder of your choice |
+
+Passwords are kept in the keyring of the desktop (*Secret Service*: GNOME Keyring, KWallet or KeePassXC). Without one, UploadDuck forgets them when it ends.
+
+## Command line client
+
+`uduck` is part of every package. The deb and rpm packages install it as `/usr/bin/uduck`. Elsewhere, add its folder to `PATH` or create a link:
+
+- Windows: `resources\bin` in the program folder contains `uduck.cmd`.
+- macOS: `sudo ln -s /Applications/UploadDuck.app/Contents/Resources/bin/uduck /usr/local/bin/uduck`
+- Linux, unpacked archive: `resources/bin/uduck`
+
+See [Command line](cli.md).
+
+## Updates
+
+**Help > Check for Update** needs an update server, which has to be set when the packages are built (`publish` in `electron-builder.yml`). None is configured at present, so you have to install new versions yourself. The portable version never updates itself.
+
+## Files and folders
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Settings, bookmarks, connection profiles | `%APPDATA%\UploadDuck` | `~/Library/Application Support/UploadDuck` | `~/.config/uploadduck` |
+| Log files | `%APPDATA%\UploadDuck\Logs` | `~/Library/Logs/UploadDuck` | `~/.local/state/uploadduck/logs` |
+
+Linux uses `XDG_CONFIG_HOME` and `XDG_STATE_HOME` when they are set. The environment variable `UPLOADDUCK_HOME` puts everything into one folder of your choice, for example on a USB drive. Passwords stay in the credential store of the operating system in any case.
+
+The folder contains `preferences.json`, and `Bookmarks`, `History` and `Profiles` with one file per entry. To move to another computer, copy it while UploadDuck is not running, and enter the passwords again.
+
+Uninstalling leaves this folder in place. Delete it yourself if you no longer need it.

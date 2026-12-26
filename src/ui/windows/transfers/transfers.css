@@ -1,0 +1,26 @@
+.transfers-toolbar { flex: none; display: flex; align-items: center; }
+.transfers-toolbar > .k-toolbar { flex: 1; min-width: 0; }
+.transfers-filter { flex: none; display: flex; gap: 4px; padding: 0 4px; }
+.transfers-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.transfers-list { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.transfers-list > * { flex: 1; min-height: 0; }
+
+.transfer-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 0 6px 0 2px; }
+.transfer-text { flex: 1; min-width: 0; }
+.transfer-line { display: flex; align-items: center; gap: 8px; height: 18px; }
+.transfer-name { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.transfer-host { flex: 0 1000 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-status, .transfer-numbers { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-progress { flex: 0 0 44%; max-width: 330px; }
+/* The blocks have the colour of a selected row, so the bar keeps its own background. */
+.transfer-progress .k-progress { height: 14px; background: var(--face); }
+
+.transfer-log { flex: 1; min-height: 0; overflow: auto; padding: 3px 4px; background: var(--window); color: var(--window-text); box-shadow: var(--sunken); outline: 0; font: 11px/14px 'Courier New', 'Liberation Mono', monospace; white-space: pre; user-select: text; cursor: text; }
+.transfer-log > [data-kind='response'] { color: var(--caption); }
+.transfer-log > [data-kind='info'] { color: var(--shadow); }
+
+.transfer-details { flex: none; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 8px; min-height: 55px; margin: 3px 0 0; padding: 5px 6px; box-shadow: var(--thin-sunken); }
+.transfer-details > dt { white-space: nowrap; }
+.transfer-details > dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; cursor: text; }
+.transfers-controls { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 6px; padding: 4px 4px 3px; }
+.transfers-controls > .k-combo { margin-right: 10px; }

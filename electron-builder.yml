@@ -1,0 +1,164 @@
+# Packages dist/ (npm run build) into installers: npm run dist, or npm run pack for an unpacked folder.
+# Icons are drawn by build/icons.mjs.
+
+appId: net.uploadduck.app
+productName: UploadDuck
+copyright: Copyright © UploadDuck contributors
+directories:
+  output: release
+  buildResources: build
+
+# ============================================================================================
+# UPDATE SERVER: not configured. Without it the application reports that it cannot look for
+# updates. To enable updates, replace `publish: null` with the address of a folder that contains
+# the files written by `npm run dist` (installers, latest.yml, beta.yml, ...), for example:
+#
+#   publish:
+#     provider: generic
+#     url: https://updates.example.net/uploadduck
+#
+# Versions like 1.2.0-beta.1 and 1.2.0-nightly.5 go to the channels `beta` and `nightly`.
+# ============================================================================================
+publish: null
+detectUpdateChannel: true
+generateUpdatesFilesForAllChannels: true
+
+# deb and rpm packages must name a home page and a maintainer. PLACEHOLDERS until the project has a public site.
+extraMetadata:
+  homepage: https://example.net/uploadduck
+  author: UploadDuck contributors
+  desktopName: uploadduck.desktop
+
+files:
+  - dist/**
+  - '!dist/**/*.map'
+  - package.json
+  # Bundled into dist/ by esbuild, which leaves out ssh2, @napi-rs/keyring and electron-updater only (scripts/build.mjs).
+  - '!node_modules/{react,react-dom,scheduler,@noble,chokidar,readdirp,iconv-lite,mime}/**'
+  - '!node_modules/{bonjour-service,multicast-dns,dns-packet,@leichtgewicht,thunky,fast-deep-equal,socks,smart-buffer,ip-address}/**'
+  - '!node_modules/{fast-xml-parser,fast-xml-builder,strnum,anynum,path-expression-matcher,xml-naming,is-unsafe,@nodable}/**'
+  # Built for the Node.js of the build machine; ssh2 works without them.
+  - '!node_modules/{cpu-features,buildcheck,nan}/**'
+  - '!node_modules/ssh2/lib/protocol/crypto/{build,src}/**'
+  - '!node_modules/**/{test,tests,examples,example,docs}/**'
+  - '!node_modules/**/*.{md,ts,map}'
+  # Only the native library of the target; the licences of the code inside it stay with it.
+  - '!node_modules/@napi-rs/keyring-*/**'
+  - node_modules/@napi-rs/keyring-${platform}-${arch}*/**
+  - node_modules/@napi-rs/keyring/LICENSE*
+asar: true
+# Native libraries can only be loaded from real files. For other platforms than the build machine, install their library first:
+# npm install --no-save --force @napi-rs/keyring-win32-arm64-msvc (-darwin-x64, -darwin-arm64, -linux-x64-gnu, -linux-arm64-gnu)
+asarUnpack:
+  - node_modules/@napi-rs/**
+npmRebuild: false
+extraResources:
+  - THIRD-PARTY-NOTICES.txt
+
+electronFuses:
+  # The command line client `uduck` runs dist/cli.cjs with the application's own Node.js.
+  runAsNode: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  enableCookieEncryption: true
+  grantFileProtocolExtraPrivileges: false
+
+fileAssociations:
+  - ext: duck
+    name: UploadDuck Bookmark
+    description: UploadDuck Bookmark
+    mimeType: application/x-uploadduck-bookmark
+    icon: bookmark
+    role: Editor
+  - ext: cyberduckprofile
+    name: Connection Profile
+    description: Connection Profile
+    mimeType: application/x-uploadduck-profile
+    icon: profile
+    role: Viewer
+# Announced on macOS and Linux. Becoming the default application is left to the user (preferences); Windows only registers then.
+protocols:
+  - name: UploadDuck Login
+    schemes: [x-uploadduck-action]
+  - name: File Transfer
+    role: Viewer
+    schemes: [ftp, ftps, sftp, dav, davs, s3]
+
+win:
+  icon: build/icon.ico
+  # The updater chooses the file for its processor by the name.
+  artifactName: ${productName}-${version}-win-${arch}.${ext}
+  target:
+    - target: nsis
+      arch: [x64, arm64]
+    - target: portable
+      arch: [x64, arm64]
+    - target: zip
+      arch: [x64, arm64]
+  extraResources:
+    - from: build/cli/uduck.cmd
+      to: bin/uduck.cmd
+nsis:
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  buildUniversalInstaller: false
+  deleteAppDataOnUninstall: false
+  include: build/installer.nsh
+portable:
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}
+
+mac:
+  icon: build/icon.icns
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
+  category: public.app-category.utilities
+  target:
+    - target: dmg
+      arch: [x64, arm64]
+    # Updates are installed from the zip file.
+    - target: zip
+      arch: [x64, arm64]
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSLocalNetworkUsageDescription: UploadDuck finds servers in your network and connects to them.
+    NSBonjourServices: [_ftp._tcp, _sftp-ssh._tcp, _webdav._tcp, _webdavs._tcp]
+  extraResources:
+    - from: build/cli/uduck
+      to: bin/uduck
+dmg:
+  title: ${productName} ${version}
+  contents:
+    - { x: 130, y: 220 }
+    - { x: 410, y: 220, type: link, path: /Applications }
+
+linux:
+  icon: build/icons
+  executableName: uploadduck
+  syncDesktopName: true
+  category: Network;FileTransfer
+  synopsis: File transfer client for servers and cloud storage
+  maintainer: UploadDuck <uploadduck@example.net>
+  desktop:
+    entry:
+      Keywords: ftp;sftp;webdav;s3;upload;download;
+  target:
+    - target: AppImage
+      arch: [x64, arm64]
+    - target: deb
+      arch: [x64, arm64]
+    - target: rpm
+      arch: [x64, arm64]
+    - target: tar.gz
+      arch: [x64, arm64]
+  extraResources:
+    - from: build/cli/uduck
+      to: bin/uduck
+deb:
+  fpm: [build/cli/uduck-system=/usr/bin/uduck]
+rpm:
+  fpm: [build/cli/uduck-system=/usr/bin/uduck]

@@ -22,7 +22,7 @@ export interface TabsProps extends Common { value: string; tabs: { id: string; l
 export interface ProgressBarProps extends Common { /** 0..1, undefined = marquee. */ value?: number; width?: number | string }
 export interface SeparatorProps extends Common { vertical?: boolean }
 export interface SliderProps extends Common { value: number; min: number; max: number; ticks?: number; onChange: (v: number) => void }
-export interface SplitterProps extends Common { direction: 'horizontal' | 'vertical'; /** Size of the second pane in px. */ size: number; min?: number; onResize: (size: number) => void; first: ReactNode; second: ReactNode }
+export interface SplitterProps extends Common { /** `horizontal` = panes side by side, `vertical` = stacked. */ direction: 'horizontal' | 'vertical'; /** Size of the second pane in px. */ size: number; min?: number; onResize: (size: number) => void; first: ReactNode; second: ReactNode }
 
 export interface MenuItem { id?: string; label?: Label; icon?: string; shortcut?: string; checked?: boolean; radio?: boolean; disabled?: boolean; separator?: boolean; default?: boolean; submenu?: MenuItem[] | (() => MenuItem[] | Promise<MenuItem[]>); onClick?: () => void }
 export interface MenuBarProps extends Common { menus: { id: string; label: Label; items: MenuItem[] | (() => MenuItem[]) }[] }

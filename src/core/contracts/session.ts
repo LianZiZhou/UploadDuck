@@ -19,6 +19,8 @@ export interface Session {
   readonly connected: boolean
   /** True when operations may run in parallel on this session (stateless HTTP APIs, SFTP). */
   readonly concurrent: boolean
+  /** Whether this connection is encrypted, when that is only known after `connect`. Absent: `descriptor.secure`. */
+  readonly encrypted?: boolean
   /** Valid after `connect` resolved; may depend on server capabilities. */
   readonly features: SessionFeatures
 
@@ -43,6 +45,7 @@ export interface SessionFeatures {
   read(file: PathRef, options?: ReadOptions): Promise<Readable>
 
   // ---- modification (absent on read-only connections)
+  /** Takes files of every size the provider accepts; splits the stream itself where one request is limited. */
   write?(file: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult>
   mkdir?(directory: PathRef, options?: MkdirOptions): Promise<RemoteItem>
   /** Creates an empty file. The caller falls back to `write` with an empty stream. */
@@ -63,6 +66,8 @@ export interface SessionFeatures {
   encryption?: EncryptionFeature
   /** Server-side checksum of an existing file. */
   checksum?(file: PathRef, algorithm?: ChecksumAlgorithm, options?: OpOptions): Promise<Checksum | undefined>
+  /** Algorithm the server verifies when passed as `WriteOptions.checksum` / `PartOptions.checksum`; undefined when it verifies none. */
+  checksumAlgorithm?: ChecksumAlgorithm
 
   // ---- volumes
   location?: LocationFeature
@@ -82,12 +87,20 @@ export interface SessionFeatures {
   command?(command: string, onOutput: (line: string) => void, options?: OpOptions & { cwd?: PathRef }): Promise<void>
   archive?: ArchiveFeature
   restore?: RestoreFeature
+  /** Announces the files of a transfer so that the server can schedule them together (tape archives). */
+  bulk?: BulkFeature
   cdn?: CdnFeature
 }
 
 export interface ListOptions extends OpOptions {
   /** Include previous versions, delete markers and trashed files where the provider supports it. */
   versions?: boolean
+  /**
+   * Called for every stored entry that exists but cannot be shown, e.g. one whose name cannot be decrypted. Without it
+   * the listing rejects with `vault-failure` after the last readable entry, so that nobody takes the others for missing.
+   * `path` is the path as stored on the server, never clear text.
+   */
+  onUnreadable?: (entry: { path: string; reason: string }) => void
 }
 
 export interface ReadOptions extends OpOptions {
@@ -163,10 +176,20 @@ export interface MultipartFeature {
   readonly threshold: number
   readonly minPartSize: number
   readonly maxParts: number
-  /** Part size for a file of `size` bytes. */
-  partSize(size: number): number
+  /** Part size for a file of `size` bytes. `file` matters in vaults, where parts have to end on a chunk boundary. */
+  partSize(size: number, file?: PathRef): number
+  /** False when `file` has to be uploaded with `write` instead. Absent means every file is supported. */
+  supported?(file: PathRef): boolean
+  /**
+   * Restriction on part sizes, the last part excepted: every size must be a multiple of this many bytes, or all parts
+   * must have the same size (`equal`). Absent promises that parts of any size from `minPartSize` on can be mixed;
+   * vaults rely on that, because encryption makes part sizes uneven.
+   */
+  readonly partMultiple?: number | 'equal'
   /** Parts may be sent in parallel and out of order. */
   readonly parallel: boolean
+  /** `create` needs `WriteOptions.checksum` of the whole content in this algorithm; the engine calculates it first. */
+  readonly checksum?: ChecksumAlgorithm
   create(file: PathRef, options: WriteOptions): Promise<MultipartUpload>
   /** Pending uploads for `file`, newest first; enables resuming. */
   pending?(file: PathRef, options?: OpOptions): Promise<MultipartUpload[]>
@@ -182,6 +205,10 @@ export interface MultipartUpload {
   id: string
   file: PathRef
   createdAt?: number
+  /** Part size demanded by the server for this upload; overrides `MultipartFeature.partSize`. */
+  partSize?: number
+  /** False when the server takes the parts of this upload only one at a time and in order; overrides `MultipartFeature.parallel`. */
+  parallel?: boolean
   /** Provider specific plain-data state. */
   state?: Record<string, string>
 }
@@ -326,7 +353,8 @@ export interface RestoreFeature {
   restore(item: PathRef, days: number, options?: OpOptions): Promise<void>
 }
 
-export type CdnMethod = 'download' | 'streaming' | 'custom'
+/** `website` is static website hosting of the bucket itself, `website-cdn` a distribution in front of it. */
+export type CdnMethod = 'download' | 'streaming' | 'custom' | 'website' | 'website-cdn'
 export interface CdnDistribution {
   id?: string
   method: CdnMethod
@@ -352,6 +380,29 @@ export interface CdnFeature {
   /** Object invalidation. */
   purge?(volume: PathRef, method: CdnMethod, files: PathRef[], options?: OpOptions): Promise<void>
   readonly supports: { index: boolean; cname: boolean; logging: boolean; analytics: boolean }
+}
+
+export interface BulkFile {
+  file: PathRef
+  /** Bytes; required for uploads. */
+  size?: number
+  /** The target is known to exist. */
+  exists?: boolean
+}
+/** Plain data. */
+export interface BulkPlan {
+  id: string
+  /** In the order the server wants them. */
+  files: BulkFile[]
+}
+export interface BulkFeature {
+  /** Call before the first `read`/`write`. Those calls find their plan by path, on every session of the same host. */
+  prepare(kind: 'download' | 'upload', files: BulkFile[], options?: OpOptions): Promise<BulkPlan>
+  /**
+   * Always call at the end, also after a failure or cancellation (without the aborted signal): releases what was not
+   * transferred.
+   */
+  finish(plan: BulkPlan, options?: OpOptions): Promise<void>
 }
 
 /** What a protocol package exports. */

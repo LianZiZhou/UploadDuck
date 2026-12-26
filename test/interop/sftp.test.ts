@@ -1,0 +1,111 @@
+import { createHmac } from 'node:crypto'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import ssh2 from 'ssh2'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { listAll } from '../support/conformance.ts'
+import { opensshSftpServer, available as python, startServer } from '../protocols/sftp/server.ts'
+import { installed } from './install.ts'
+import { dataFolder } from './process.ts'
+import { startRclone } from './rclone.ts'
+import { interop } from './scenarios.ts'
+import { startSftpgo } from './sftpgo.ts'
+import type { Sftpgo } from './sftpgo.ts'
+import { create, using } from './target.ts'
+import type { Target } from './target.ts'
+
+/** Windows keeps no UNIX permissions. */
+const WINDOWS = { without: ['permissions' as const] }
+const duck = { username: 'duck', password: 'invented quack' }
+const root = { path: '/', type: 'directory' as const }
+
+/** Time-based one-time password, RFC 6238. */
+function oneTimeCode(secret: string, now = Date.now()): string {
+  let bits = ''
+  for (const c of secret.replace(/=+$/, '')) bits += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')
+  const key = Buffer.from(bits.match(/.{8}/g)!.map(b => parseInt(b, 2)))
+  const counter = Buffer.alloc(8)
+  counter.writeBigUInt64BE(BigInt(Math.floor(now / 30_000)))
+  const hash = createHmac('sha1', key).update(counter).digest()
+  const offset = hash[19]! & 15
+  return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0')
+}
+
+describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
+  interop('SFTPGo SFTP', async () => {
+    const server = await startSftpgo()
+    return server.target('sftp', duck, await server.addUser(duck))
+  }, WINDOWS)
+
+  describe('logins', () => {
+    let server: Sftpgo, keys: string
+    beforeAll(async () => { keys = dataFolder('keys'); server = await startSftpgo() })
+    afterAll(async () => { await server?.close(); rmSync(keys, { recursive: true, force: true }) })
+    const keyFile = (name: string, content: string) => { const path = join(keys, name); writeFileSync(path, content); return path }
+
+    for (const type of ['ed25519', 'ecdsa', 'rsa'] as const) {
+      it(`accepts an encrypted ${type} key`, async () => {
+        const options = { cipher: 'aes256-ctr', rounds: 16, passphrase: 'invented phrase' }
+        const pair = type === 'ed25519' ? ssh2.utils.generateKeyPairSync('ed25519', options) : ssh2.utils.generateKeyPairSync(type, { ...options, bits: type === 'rsa' ? 2048 : 256 } as never)
+        const username = `key-${type}`
+        const disk = await server.addUser({ username, public_keys: [pair.public] })
+        writeFileSync(join(disk, 'hello.txt'), 'hello')
+        const target = server.target('sftp', { username, identityFile: keyFile(type, pair.private) }, disk)
+        await using(target, async (session, { context }) => {
+          expect((await listAll(session, root)).map(i => i.name)).toEqual(['hello.txt'])
+          expect(context.prompts).toHaveLength(1)
+        }, { answers: [{ username, identityPassphrase: 'invented phrase' }] })
+      })
+    }
+    it('needs key and password when the server demands both', async () => {
+      const pair = ssh2.utils.generateKeyPairSync('ed25519')
+      const username = 'both', password = 'invented quack'
+      const disk = await server.addUser({ username, password, public_keys: [pair.public], more: { filters: { denied_login_methods: ['publickey', 'password', 'password-over-SSH', 'keyboard-interactive', 'publickey+keyboard-interactive'] } } })
+      const target = server.target('sftp', { username, password, identityFile: keyFile('both', pair.private) }, disk)
+      await using(target, async session => { expect(await listAll(session, root)).toEqual([]) })
+      const { session } = await create(target, { credentials: { username, password } })
+      await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+    })
+    it('asks for the code of the second factor', async () => {
+      const user = { username: 'totp', password: 'invented quack' }
+      // SFTPGo asks for the code only in keyboard-interactive logins, so the plain password login is forbidden.
+      const disk = await server.addUser({ ...user, more: { filters: { denied_login_methods: ['password-over-SSH', 'publickey'] } } })
+      const { secret } = await server.asUser(user, 'POST', 'user/totp/generate', { config_name: 'Default' })
+      await server.asUser(user, 'POST', 'user/totp/save', { enabled: true, config_name: 'Default', secret: { status: 'Plain', payload: secret }, protocols: ['SSH'] })
+      const target = server.target('sftp', user, disk)
+      await using(target, async (session, { context }) => {
+        expect(await listAll(session, root)).toEqual([])
+        expect(context.prompts).toHaveLength(1)
+        expect(context.prompts[0]!.fields.password!.label).toMatch(/code/i)
+        // The code is valid once and must not replace the stored password.
+        expect(context.saved[0]!.password).toBe(user.password)
+      }, { answers: [{ username: user.username, password: oneTimeCode(secret) }] })
+    })
+    it('refuses a changed host key', async () => {
+      const user = { username: 'hostkey', password: 'invented quack' }
+      const target = server.target('sftp', user, await server.addUser(user))
+      const { session } = await create(target, { hostKeys: async () => false })
+      await expect(session.connect()).rejects.toMatchObject({ code: 'host-key-rejected' })
+    })
+  })
+})
+
+describe.skipIf(!installed('rclone'))('rclone', () => {
+  interop('rclone SFTP', () => startRclone('sftp'), WINDOWS)
+})
+
+/** Transport and login are those of asyncssh here; only the SFTP server is the one of OpenSSH. */
+describe.skipIf(!python || !opensshSftpServer)('sftp-server of OpenSSH', () => {
+  interop('OpenSSH sftp-server', async (): Promise<Target> => {
+    const folder = dataFolder('openssh')
+    const disk = join(folder, 'files')
+    mkdirSync(disk)
+    let server = await startServer({ root: disk, password: duck.password, sftpServer: opensshSftpServer })
+    const base = '/' + disk.replaceAll('\\', '/').replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase())
+    const target: Target = {
+      protocol: 'sftp', credentials: duck, disk, root: process.platform === 'win32' ? base : disk, host: { port: server.port },
+      async close() { await server.stop(); rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) },
+    }
+    return target
+  }, WINDOWS)
+})

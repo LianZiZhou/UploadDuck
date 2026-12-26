@@ -1,0 +1,17 @@
+#!/bin/sh
+# Command line client. Lives in resources/bin of the installed application; a link to this file works from any folder:
+# ln -s /Applications/UploadDuck.app/Contents/Resources/bin/uduck /usr/local/bin/uduck
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+resources=$(cd "$(dirname "$self")/.." && pwd) || exit 1
+case $(uname -s) in
+  Darwin) application=$resources/../MacOS/UploadDuck ;;
+  *) application=$resources/../uploadduck ;;
+esac
+ELECTRON_RUN_AS_NODE=1 exec "$application" "$resources/app.asar/dist/cli.cjs" "$@"

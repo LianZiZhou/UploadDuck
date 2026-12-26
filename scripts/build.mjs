@@ -1,4 +1,5 @@
-// Bundles every process. Flags: --watch, --run (start Electron), --dev (source maps, no minify), --ui-only, --out=<dir> (default dist).
+// Bundles every process. Flags: --watch, --run (start Electron), --dev (source maps, no minify), --ui-only, --out=<dir> (default dist),
+// --metafile=<file> (what esbuild bundled, for scripts/licenses.mjs).
 import { build, context } from 'esbuild'
 import { spawn } from 'node:child_process'
 import { cp, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
@@ -9,12 +10,13 @@ const args = new Set(process.argv.slice(2))
 const dev = args.has('--dev') || args.has('--run') || args.has('--watch')
 const out = [...args].find(a => a.startsWith('--out='))?.slice(6) ?? 'dist'
 const uiOnly = args.has('--ui-only')
+const metafile = [...args].find(a => a.startsWith('--metafile='))?.slice(11)
 const version = createRequire(import.meta.url)('../package.json').version
 if (out === 'dist' || out.startsWith('.tmp/')) await rm(out, { recursive: true, force: true })
 await mkdir(`${out}/ui`, { recursive: true })
 
 const shared = {
-  bundle: true, sourcemap: dev ? 'linked' : false, minify: !dev, logLevel: 'warning',
+  bundle: true, metafile: Boolean(metafile), sourcemap: dev ? 'linked' : false, minify: !dev, logLevel: 'warning',
   define: { __DEV__: String(dev), 'process.env.NODE_ENV': dev ? '"development"' : '"production"', __VERSION__: JSON.stringify(version) },
 }
 // import.meta.url does not exist in CommonJS output.
@@ -43,7 +45,10 @@ async function assets() {
 
 await assets()
 if (args.has('--watch')) for (const c of configs) await (await context(c)).watch()
-else await Promise.all(configs.map(c => build(c)))
+else {
+  const results = await Promise.all(configs.map(c => build(c)))
+  if (metafile) await writeFile(metafile, JSON.stringify(results.map(r => r.metafile)))
+}
 if (args.has('--run')) {
   const electron = createRequire(import.meta.url)('electron')
   const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env

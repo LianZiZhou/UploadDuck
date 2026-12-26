@@ -1,0 +1,16 @@
+.about-window { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 12px 10px 10px; }
+.about-header { flex: none; display: flex; align-items: center; gap: 14px; line-height: 16px; }
+.about-header h1 { margin: 0 0 4px; font: bold 20px/22px var(--font); }
+.about-tabs { flex: 1; min-height: 0; }
+.about-text { line-height: 15px; user-select: text; cursor: text; }
+.about-text > p { margin: 0 0 9px; }
+.about-licenses { height: 100%; display: flex; flex-direction: column; gap: 6px; }
+.about-packages { flex: 1; min-height: 60px; }
+.about-license { flex: none; }
+.about-license textarea { font: 11px/13px 'Courier New', 'Liberation Mono', monospace; }
+.about-system > dl { margin: 0 0 10px; }
+.about-system > dl > div { display: flex; gap: 8px; line-height: 17px; }
+.about-system dt { flex: 0 0 110px; }
+.about-system dd { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; cursor: text; }
+.about-row { display: flex; gap: 6px; }
+.about-buttons { flex: none; display: flex; justify-content: flex-end; }

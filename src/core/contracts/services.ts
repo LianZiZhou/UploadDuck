@@ -58,14 +58,28 @@ export interface HostCollection {
 }
 
 // ---- src/core/importers
+/** Entry or file of the other application that was not imported. */
+export interface SkippedEntry {
+  name: string
+  /** Why, in English. */
+  reason: string
+}
 export interface BookmarkImporter {
   id: string
   /** Application name, e.g. `FileZilla`. */
   name: string
   /** Existing configuration file or folder, or undefined when the application is not installed. */
   locate(): Promise<string | undefined>
-  /** `path` overrides the located configuration. Passwords are returned separately and never put into `Host`. */
-  read(path?: string): Promise<{ host: Host; password?: string }[]>
+  /**
+   * `path` overrides the located configuration. Passwords are returned separately and never put into `Host`.
+   * `onSkipped` learns about entries and files that cannot be imported.
+   */
+  read(path?: string, onSkipped?: (entry: SkippedEntry) => void): Promise<{ host: Host; password?: string }[]>
+  /**
+   * Connection profile files (`.cyberduckprofile`) the bookmarks refer to; install them through
+   * `ProfileRegistry.install` before saving the hosts.
+   */
+  profiles?(path?: string): Promise<string[]>
 }
 
 // ---- src/core/profiles
@@ -126,6 +140,8 @@ export interface VaultService {
   list(): VaultInfo[]
   /** Vault that contains `path`, if unlocked. */
   find(path: string): VaultInfo | undefined
+  /** The session without the decoration: shows vaults as they are stored, even while they are unlocked. */
+  unwrap(session: Session): Session
 }
 
 // ---- src/core/transfer

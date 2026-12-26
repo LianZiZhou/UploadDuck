@@ -1,0 +1,62 @@
+import type { OpOptions, PathRef, RemoteItem, ShareFeature, UrlEntry } from '../../core/contracts/index.ts'
+import { encodePath, isFolder, isRoot, keyOf } from '../../core/util/paths.ts'
+import { publish } from './acl.ts'
+import { bucketOf, isBucket, versionQuery } from './objects.ts'
+import type { S3Session } from './session.ts'
+
+const HOUR = 3600
+const DAY = 24 * HOUR
+
+function duration(seconds: number): string {
+  const names: [number, string][] = [[30 * DAY, 'month'], [7 * DAY, 'week'], [DAY, 'day'], [HOUR, 'hour'], [60, 'minute'], [1, 'second']]
+  // One day is called 24 hours, as in the documentation.
+  const [unit, name] = names.find(([u]) => seconds % u === 0 && !(u === DAY && seconds === DAY))!
+  const n = seconds / unit
+  return `${n} ${name}${n === 1 ? '' : 's'}`
+}
+
+function keyIn(item: PathRef): string { return isBucket(item) ? '' : keyOf(item.path) + (isFolder(item) ? '/' : '') }
+
+async function signed(s: S3Session, file: PathRef, seconds: number, signal?: AbortSignal): Promise<UrlEntry> {
+  const expires = Math.min(seconds, s.maxPresignSeconds)
+  const url = await s.presign({ bucket: bucketOf(file), key: keyOf(file.path), ...(file.versionId !== undefined && { query: versionQuery(file)! }), ...(signal && { signal }) }, expires)
+  // Links signed with temporary credentials end with them.
+  const { expiresAt } = (await s.credentials?.get(signal)) ?? {}
+  return { kind: 'signed', url, label: `Pre-Signed URL (expires in ${duration(expires)})`, expires: Math.min(Date.now() + expires * 1000, expiresAt ?? Infinity) }
+}
+
+export async function urls(s: S3Session, item: RemoteItem, options: OpOptions = {}): Promise<UrlEntry[]> {
+  if (isRoot(item)) return []
+  const entries: UrlEntry[] = []
+  const key = keyIn(item)
+  const file = !isFolder(item) && !isBucket(item) && item.fileId === undefined && !item.attributes.deleteMarker
+  const current = item.versionId === undefined
+  if (s.host.webUrl && current) entries.push({ kind: 'web', url: s.host.webUrl.replace(/\/+$/, '') + '/' + encodePath(key), label: 'Web URL' })
+  const url = s.publicUrl(bucketOf(item), key)
+  if (current) {
+    entries.push({ kind: 'web', url: url.href, label: `${url.protocol === 'https:' ? 'HTTPS' : 'HTTP'} URL` })
+    if (url.protocol === 'https:' && !url.port) entries.push({ kind: 'web', url: url.href.replace(/^https/, 'http'), label: 'HTTP URL' })
+  }
+  entries.push({ kind: 'provider', url: `s3://${bucketOf(item)}/${encodePath(key)}`, label: 'S3 URL' })
+  if (file && s.credentials) {
+    const preferred = Math.floor(s.options.getNumber('s3.url.expire.seconds', DAY))
+    const choices = new Set([HOUR, DAY, 7 * DAY, ...(s.legacySignature ? [30 * DAY] : []), ...(preferred > 0 ? [Math.min(preferred, s.maxPresignSeconds)] : [])])
+    for (const seconds of [...choices].sort((a, b) => a - b)) entries.push(await signed(s, item, seconds, options.signal))
+  }
+  if (file && current && s.aws) entries.push({ kind: 'torrent', url: url.href + '?torrent', label: 'Torrent' })
+  return entries
+}
+
+export function shareFeature(s: S3Session): ShareFeature {
+  return {
+    password: false,
+    download: {
+      supported: item => !isFolder(item) && !isBucket(item) && !isRoot(item) && item.fileId === undefined,
+      async create(item, options = {}) {
+        if (options.expires !== undefined) return signed(s, item, Math.max(1, Math.round((options.expires - Date.now()) / 1000)), options.signal)
+        await publish(s, item, options)
+        return { kind: 'share', url: s.publicUrl(bucketOf(item), keyOf(item.path)).href, label: 'Public URL' }
+      },
+    },
+  }
+}

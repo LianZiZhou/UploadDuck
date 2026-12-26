@@ -1,10 +1,11 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { S3Session } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
+export { S3Session }
+
 export const protocol: ProtocolModule = {
   descriptors,
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new S3Session(host, descriptor, context),
 }

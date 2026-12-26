@@ -1,0 +1,309 @@
+import type { Credentials, Host, PathRef, RemoteItem } from '../core/contracts/index.ts'
+import { BackendError, toBackendError } from '../core/errors.ts'
+import type { SerializedError } from '../core/errors.ts'
+import { resolvePath } from '../core/host/index.ts'
+import { Mutex } from '../core/util/async.ts'
+import { basename, dirname, isDescendant, isFolder, isRoot, refOf } from '../core/util/paths.ts'
+import type { BrowserId, BrowserState, Capabilities } from '../shared/api.ts'
+import { capabilitiesOf } from './capabilities.ts'
+import { Connection } from './connection.ts'
+import { sameServer } from './context.ts'
+import type { EngineContext } from './context.ts'
+import { findItem, listFolder } from './tree.ts'
+import type { Remote } from './tree.ts'
+import type { Workspace } from './workspace.ts'
+
+/** Listings that take longer than this are shown while they arrive, in portions of this duration. */
+const CHUNK_MS = 150
+
+/** A modification that other views of the server have to learn about. */
+export interface Change {
+  /** Folders whose listing has changed. */
+  folders: string[]
+  /** Folders that were moved, deleted or replaced with everything below. */
+  trees?: string[]
+  /** New items to highlight. */
+  select?: string[]
+}
+
+/** A browser window with its connection. */
+export class Browser {
+  readonly id: BrowserId
+  readonly connection: Connection
+  home: PathRef = { path: '/', type: 'directory' }
+  workdir: PathRef = { path: '/', type: 'directory' }
+  capabilities: Capabilities | undefined
+  readonly #context: EngineContext
+  readonly #listings = new Map<string, Promise<RemoteItem[]>>()
+  readonly #refused: (browser: Browser, error: SerializedError) => void
+
+  constructor(context: EngineContext, id: BrowserId, connection: Connection, refused: (browser: Browser, error: SerializedError) => void) {
+    this.id = id; this.connection = connection; this.#context = context; this.#refused = refused
+  }
+
+  /** Runs a background task on this connection. */
+  task<T>(title: string, fn: (remote: Remote) => Promise<T>): Promise<T> {
+    return this.#context.activities.run(this.id, title, task => fn(this.connection.remote(task))).catch((e: unknown) => {
+      if (this.capabilities && this.connection.isRefused(e)) this.#refused(this, toBackendError(e).toJSON())
+      throw e
+    })
+  }
+
+  get prompts() { return this.connection.prompts }
+
+  state(): BrowserState {
+    const { host, descriptor } = this.connection
+    if (!this.capabilities) throw new BackendError('connection-lost', 'Not connected')
+    return { id: this.id, host, descriptor, home: this.home, workdir: this.workdir, capabilities: this.capabilities, secure: this.connection.secure }
+  }
+
+  /** Logs in and finds the first folder. Returns a problem with the configured path, and the file it points to. */
+  async open(remote: Remote): Promise<{ problem?: BackendError; select?: string }> {
+    const { connection } = this
+    const login = await remote.use(async s => ({ home: await s.features.home({ signal: remote.signal }), capabilities: capabilitiesOf(s, connection.options), concurrent: s.concurrent }))
+    connection.concurrent = login.concurrent
+    this.home = this.workdir = login.home
+    const { workdir, defaultPath } = connection.host
+    let result: { problem?: BackendError; select?: string } = {}
+    for (const path of new Set([workdir, defaultPath].filter(p => p !== undefined && p !== ''))) {
+      const target = resolvePath(this.home.path, path)
+      if (target === this.home.path || isRoot(target)) { this.workdir = target === this.home.path ? this.home : { path: '/', type: 'directory' }; result = {}; break }
+      const guess: PathRef = { path: target, type: connection.descriptor.volumesAtRoot && dirname(target) === '/' ? 'volume' : 'directory' }
+      try {
+        const item = await findItem(remote, guess)
+        if (!item) { result = { problem: new BackendError('not-found', `The folder ${target} does not exist`, { path: target }) }; continue }
+        const folder = isFolder(item) || item.linkTargetType === 'directory'
+        this.workdir = folder ? { ...refOf(item), type: item.type === 'volume' ? 'volume' : 'directory' } : { path: dirname(target), type: 'directory' }
+        result = folder ? {} : { select: target }
+      } catch (e) {
+        // Access may be limited to the folder's contents.
+        if (!['access-denied', 'unsupported', 'interoperability'].includes(toBackendError(e).code)) throw e
+        this.workdir = guess
+        result = {}
+      }
+      break
+    }
+    this.capabilities = login.capabilities
+    return result
+  }
+
+  async list(directory: PathRef, options: { refresh?: boolean; versions?: boolean } = {}): Promise<RemoteItem[]> {
+    const { cache, vaults } = this.connection
+    const versions = options.versions === true
+    const cached = options.refresh ? undefined : cache.get(directory.path, versions)
+    if (cached) return vaults.mark(cached)
+    // The generation keeps a request made after a change from joining a listing that began before it.
+    const key = [versions, cache.generation, directory.path].join(' ')
+    let running = this.#listings.get(key)
+    if (!running) {
+      running = this.task(`Listing directory ${basename(directory.path)}`, remote => this.#read(remote, directory, versions)).finally(() => this.#listings.delete(key))
+      this.#listings.set(key, running)
+    }
+    return vaults.mark(await running)
+  }
+
+  async #read(remote: Remote, directory: PathRef, versions: boolean): Promise<RemoteItem[]> {
+    const { cache, vaults } = this.connection
+    const generation = cache.generation
+    let pending: RemoteItem[] = []
+    const flush = () => {
+      if (pending.length) this.#context.hub.emitTo(this.id, 'list.chunk', { browser: this.id, directory: directory.path, items: vaults.mark(pending) })
+      pending = []
+    }
+    let first = true
+    let locked = false
+    const timer = setInterval(flush, CHUNK_MS)
+    try {
+      const items = await listFolder(remote, directory, {
+        versions,
+        onChunk: chunk => {
+          // Encrypted names of a vault that is about to be unlocked would only flash by.
+          if (first) { first = false; locked = vaults.detected(directory, chunk) }
+          if (!locked) for (const item of chunk) pending.push(item)
+        },
+      })
+      if (vaults.detected(directory, items)) {
+        clearInterval(timer)
+        try {
+          if (await vaults.unlock(remote, directory, this.prompts)) {
+            cache.invalidate(directory.path)
+            this.#context.hub.emitTo(this.id, 'browser.reload', { browser: this.id, directories: [dirname(directory.path)] })
+            return await this.#read(remote, directory, versions)
+          }
+        } catch (e) {
+          if (remote.signal.aborted) throw e
+          this.#context.hub.emitTo(this.id, 'browser.error', { browser: this.id, error: toBackendError(e).toJSON() })
+        }
+      }
+      cache.set(directory.path, versions, items, generation)
+      return items
+    } finally { clearInterval(timer) }
+  }
+}
+
+/** The browser windows and all connections, including those that only transfers or editors still use. */
+export class Browsers {
+  readonly #context: EngineContext
+  readonly #workspace: Workspace
+  readonly #open = new Map<BrowserId, Browser>()
+  readonly #connections = new Set<Connection>()
+  readonly #bookmarks = new Mutex()
+  /** Set by the transfers, which are created later. */
+  vaultHeld: (connection: Connection, vault: string) => boolean = () => false
+
+  constructor(context: EngineContext, workspace: Workspace) { this.#context = context; this.#workspace = workspace }
+
+  get(id: BrowserId): Browser {
+    const browser = this.#open.get(id)
+    if (!browser?.capabilities) throw new BackendError('connection-lost', 'Not connected to a server')
+    return browser
+  }
+  find(id: BrowserId): Browser | undefined { const b = this.#open.get(id); return b?.capabilities ? b : undefined }
+
+  async connect(id: BrowserId, host: Host, credentials?: Credentials): Promise<BrowserState> {
+    const { profiles, hub, platform, activities } = this.#context
+    await this.disconnect(id)
+    const descriptor = profiles.find(host.protocol, host.vendor)
+    if (!descriptor) throw new BackendError('unsupported', `The protocol ${host.protocol} is not available`)
+    const connection = this.#connection(host, descriptor, id, credentials)
+    const browser = new Browser(this.#context, id, connection, (b, error) => { if (this.#open.get(id) === b) void this.disconnect(id, error) })
+    connection.retain(browser)
+    this.#open.set(id, browser)
+    this.#workspace.set(id, host)
+    const label = host.nickname || host.hostname || descriptor.name
+    try {
+      const { problem, select } = await browser.task(`Opening ${descriptor.name} connection to ${host.hostname || descriptor.name}`, remote => browser.open(remote))
+      if (this.#open.get(id) !== browser) throw new BackendError('canceled')
+      const state = browser.state()
+      this.setWorkdir(browser, browser.workdir)
+      hub.emitTo(id, 'browser.state', state)
+      if (problem) hub.emitTo(id, 'browser.error', { browser: id, error: problem.toJSON() })
+      if (select) hub.emitTo(id, 'browser.reload', { browser: id, directories: [dirname(select)], select: [select] })
+      platform.notify('Connection opened', label)
+      await this.#remember(connection.host).catch((e: unknown) => this.#context.log.warn('Cannot update the history', { reason: toBackendError(e).message }))
+      return state
+    } catch (e) {
+      const err = toBackendError(e)
+      if (this.#open.get(id) === browser) {
+        this.#open.delete(id)
+        this.#workspace.delete(id)
+        activities.cancelAll(id)
+      }
+      await this.release(connection, browser)
+      if (err.code !== 'canceled' && err.code !== 'login-canceled') platform.notify('Connection failed', `${label}: ${err.message}`)
+      throw err
+    }
+  }
+
+  /** Adds the server to the history and notes the time in its bookmark. */
+  async #remember(host: Host): Promise<void> {
+    const { workdir: _, ...entry } = host
+    const lastAccessed = Date.now()
+    await this.#context.history.save({ ...entry, lastAccessed })
+    await this.updateBookmark(host.uuid, bookmark => ({ ...bookmark, lastAccessed, ...(host.custom && { custom: { ...bookmark.custom, ...host.custom } }) }))
+  }
+
+  /** Changes the bookmark a connection was opened from, if there is one. */
+  updateBookmark(uuid: string, change: (bookmark: Host) => Host): Promise<void> {
+    const { bookmarks } = this.#context
+    return this.#bookmarks.run(async () => {
+      const bookmark = bookmarks.get(uuid)
+      const next = bookmark && change(bookmark)
+      if (next && JSON.stringify(next) !== JSON.stringify(bookmark)) await bookmarks.save(next)
+    })
+  }
+
+  /** Closes the window's connection; editors and transfers may go on using it. */
+  async disconnect(id: BrowserId, error?: SerializedError): Promise<void> {
+    const browser = this.#open.get(id)
+    if (!browser) return
+    const { activities, hub } = this.#context
+    this.#open.delete(id)
+    this.#workspace.delete(id)
+    activities.cancelAll(id)
+    if (browser.capabilities) hub.emitTo(id, 'browser.closed', { browser: id, ...(error && { error }) })
+    await this.release(browser.connection, browser)
+  }
+
+  setWorkdir(browser: Browser, directory: PathRef): void {
+    browser.workdir = refOf(directory)
+    this.#workspace.set(browser.id, { ...browser.connection.host, workdir: directory.path })
+  }
+
+  async setEncoding(browser: Browser, encoding: string): Promise<void> {
+    this.#context.activities.cancelAll(browser.id)
+    await browser.connection.reconnect({ ...browser.connection.host, encoding })
+    this.publish(browser)
+    this.#context.hub.emitTo(browser.id, 'browser.reload', { browser: browser.id, directories: [browser.workdir.path] })
+  }
+
+  publish(browser: Browser): void { this.#context.hub.emitTo(browser.id, 'browser.state', browser.state()) }
+
+  /** Lets every window that shows the server know about a modification. */
+  changed(host: Host, change: Change): void {
+    const directories = [...new Set(change.folders)]
+    for (const connection of this.#connections) {
+      if (!sameServer(connection.host, host)) continue
+      for (const path of change.trees ?? []) connection.cache.invalidate(path)
+      for (const path of directories) connection.cache.invalidateFolder(path)
+    }
+    for (const browser of this.#open.values()) {
+      if (!browser.capabilities || !sameServer(browser.connection.host, host)) continue
+      this.#context.hub.emitTo(browser.id, 'browser.reload', { browser: browser.id, directories, ...(change.select?.length && { select: change.select }) })
+    }
+  }
+
+  /** Content below `path` was exchanged as a whole, because its vault was locked, unlocked or created. */
+  vaultChanged(browser: Browser, path: string): void {
+    this.changed(browser.connection.host, { folders: [dirname(path), path], trees: [path] })
+    if (!isDescendant(browser.workdir.path, path) || browser.connection.vaults.service.find(path)) return
+    this.setWorkdir(browser, { path, type: 'directory' })
+    this.publish(browser)
+  }
+
+  /** An open connection to the server, preferably that of a browser window. */
+  existing(host: Host): Connection | undefined {
+    return this.all().map(b => b.connection).find(c => sameServer(c.host, host)) ?? [...this.#connections].find(c => c.inUse && sameServer(c.host, host))
+  }
+  /** Connection for transfers: an existing one, or one of their own. */
+  shared(host: Host): Connection {
+    const existing = this.existing(host)
+    if (existing) return existing
+    const descriptor = this.#context.profiles.find(host.protocol, host.vendor)
+    if (!descriptor) throw new BackendError('unsupported', `The protocol ${host.protocol} is not available`)
+    return this.#connection(host, descriptor, undefined)
+  }
+  async release(connection: Connection, holder: unknown): Promise<void> {
+    await connection.release(holder)
+    if (!connection.inUse) this.#connections.delete(connection)
+  }
+
+  #connection(host: Host, descriptor: Browser['connection']['descriptor'], id: BrowserId | undefined, credentials?: Credentials): Connection {
+    const { hub } = this.#context
+    const connection = new Connection(this.#context, {
+      host, descriptor, ...(id !== undefined && { browser: id }), ...(credentials && { credentials }), vaultHeld: (c, vault) => this.vaultHeld(c, vault),
+      transcript: (kind, line) => { if (id === undefined) hub.emit('log', { kind, line }); else hub.emitTo(id, 'log', { browser: id, kind, line }) },
+    })
+    this.#connections.add(connection)
+    return connection
+  }
+
+  /** Takes over what the login has found out, such as the user name. */
+  async loggedIn(host: Host, username: string | undefined): Promise<void> {
+    const user = username && !host.anonymous && !host.username ? { username } : {}
+    for (const connection of this.#connections) {
+      // In place: sessions share the object and add further findings to it.
+      if (connection.host.uuid === host.uuid && !connection.host.username) Object.assign(connection.host, user)
+    }
+    await this.updateBookmark(host.uuid, b => ({ ...b, ...(!b.username && user), ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
+  }
+
+  all(): Browser[] { return [...this.#open.values()].filter(b => b.capabilities) }
+
+  async close(): Promise<void> {
+    const connections = [...this.#connections]
+    this.#open.clear()
+    this.#connections.clear()
+    await Promise.all(connections.map(c => c.close()))
+  }
+}

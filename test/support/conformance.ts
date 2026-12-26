@@ -160,15 +160,18 @@ export function conformance(name: string, target: ConformanceTarget): void {
     })
     it('uploads in parts', async t => {
       const mp = s.features.multipart
-      if (!mp) return t.skip()
       const dir = await fresh('c-multipart')
       const p = joinPath(dir, 'large.bin')
-      const data = randomBytes(mp.minPartSize + 1000)
+      if (!mp || mp.supported?.(file(p)) === false) return t.skip()
+      // Without `partMultiple` a protocol promises to accept uneven parts, as encrypted vaults produce them.
+      const sizes = mp.partMultiple === undefined ? [mp.minPartSize + 88, mp.minPartSize + 20, 1000] : [mp.minPartSize, mp.minPartSize, 1000]
+      const data = randomBytes(sizes.reduce((a, b) => a + b))
       const upload = await mp.create(file(p), { size: data.length })
       const parts = []
-      for (let i = 0, o = 0; o < data.length; i++, o += mp.minPartSize) {
-        const chunk = data.subarray(o, o + mp.minPartSize)
-        parts.push(await mp.uploadPart(upload, i + 1, bufferStream(chunk), { offset: o, size: chunk.length }))
+      let offset = 0
+      for (const [i, size] of sizes.entries()) {
+        parts.push(await mp.uploadPart(upload, i + 1, bufferStream(data.subarray(offset, offset + size)), { offset, size }))
+        offset += size
       }
       await mp.complete(upload, parts)
       expect(createHash('md5').update(await readAll(await s.features.read(await refFor(p)))).digest('hex')).toBe(createHash('md5').update(data).digest('hex'))

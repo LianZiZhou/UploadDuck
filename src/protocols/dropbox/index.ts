@@ -1,10 +1,10 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { DropboxSession } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
 export const protocol: ProtocolModule = {
   descriptors,
+  // Files cannot be appended to. Interrupted uploads continue through `multipart`.
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new DropboxSession(host, descriptor, context),
 }

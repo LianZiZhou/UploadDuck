@@ -1,0 +1,37 @@
+import type { OptionReader } from '../../../core/contracts/context.ts'
+
+export type AwsService = 'sts' | 'kms' | 'sso' | 'sso-oidc' | 'signin' | 'cloudfront'
+
+interface Partition { match: RegExp; suffix: string; signin: string; /** Region that signs requests of global services. */ global: string }
+const COMMERCIAL: Partition = { match: /./, suffix: 'amazonaws.com', signin: 'aws.amazon.com', global: 'us-east-1' }
+const PARTITIONS: Partition[] = [
+  { match: /^cn-/, suffix: 'amazonaws.com.cn', signin: 'amazonaws.cn', global: 'cn-northwest-1' },
+  { match: /^us-gov-/, suffix: 'amazonaws.com', signin: 'amazonaws-us-gov.com', global: 'us-gov-west-1' },
+  { match: /^eusc-/, suffix: 'amazonaws.eu', signin: 'amazonaws-eusc.eu', global: 'eusc-de-east-1' },
+  COMMERCIAL,
+]
+
+export interface Endpoint { url: string; /** Region to sign for. */ region: string }
+
+/** Public endpoint of a service. The option `s3.<service>.endpoint` (also set by connection profiles) overrides it. */
+export function endpointOf(service: AwsService, region: string | undefined, options: OptionReader): Endpoint {
+  const partition = PARTITIONS.find(p => p.match.test(region ?? '')) ?? COMMERCIAL
+  const custom = options.getString(`s3.${service}.endpoint`, '').trim().replace(/\/+$/, '')
+  if (custom) return { url: custom, region: regionOfHost(custom) ?? (/^https?:\/\/[a-z]+\.amazonaws\.com$/.test(custom) ? 'us-east-1' : region ?? partition.global) }
+  switch (service) {
+    case 'cloudfront':
+      if (partition === COMMERCIAL || partition.global.startsWith('us-gov')) return { url: 'https://cloudfront.amazonaws.com', region: 'us-east-1' }
+      return { url: `https://cloudfront.${partition.global.startsWith('cn') ? partition.global + '.' : ''}${partition.suffix}`, region: partition.global }
+    case 'sts': return region ? { url: `https://sts.${region}.${partition.suffix}`, region } : { url: 'https://sts.amazonaws.com', region: 'us-east-1' }
+    case 'signin': return { url: `https://${region ?? 'us-east-1'}.signin.${partition.signin}`, region: region ?? 'us-east-1' }
+    default: {
+      const prefix = service === 'sso' ? 'portal.sso' : service === 'sso-oidc' ? 'oidc' : service
+      return { url: `https://${prefix}.${region ?? partition.global}.${partition.suffix}`, region: region ?? partition.global }
+    }
+  }
+}
+
+/** Region in `<service>.<region>.amazonaws.com`. */
+export function regionOfHost(url: string): string | undefined {
+  return /\.([a-z]{2,4}(?:-[a-z]+)+-\d+)\.(?:amazonaws|api\.aws|api\.amazonwebservices)/.exec(url)?.[1]
+}

@@ -1,10 +1,10 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { FilesSession } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
 export const protocol: ProtocolModule = {
   descriptors,
+  // An interrupted upload leaves nothing behind that could be continued.
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new FilesSession(host, descriptor, context),
 }

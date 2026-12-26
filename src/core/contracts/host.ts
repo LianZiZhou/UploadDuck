@@ -75,10 +75,16 @@ export interface OAuthTokens {
 }
 
 export interface OAuthConfig {
+  /**
+   * Only set by a connection profile or by the user: preferences `<id>-<vendor>.oauth.clientid` / `.clientsecret`, then
+   * `<id>.oauth.clientid` / `.clientsecret`. Descriptors of the application never contain one.
+   */
   clientId?: string
   clientSecret?: string
   authorizationUrl: string
   tokenUrl: string
+  /** Token endpoints of other regions. The one whose host the redirect names in its `hostname` parameter is used instead of `tokenUrl` (pCloud). */
+  regionalTokenUrls?: string[]
   scopes: string[]
   /** `http://127.0.0.1:0/callback` (port 0 = pick a free port) or a custom scheme such as `x-uploadduck-action:oauth`. */
   redirectUri: string

@@ -1,10 +1,10 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { NextcloudSession } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
 export const protocol: ProtocolModule = {
   descriptors,
+  // Neither product continues a file with PUT; interrupted uploads continue with their parts.
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new NextcloudSession(host, descriptor, context),
 }

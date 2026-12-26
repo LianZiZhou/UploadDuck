@@ -1,0 +1,370 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { connect as connectSocket, createServer } from 'node:net'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { ArchiveFormat, Checksum, Session } from '../../../src/core/contracts/index.ts'
+import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
+import { file, folder, listAll } from '../../support/conformance.ts'
+import type { TestContext } from '../../support/context.ts'
+import { available, connect, opensshSftpServer, posixPath, posixShell, python, startServer, temporaryFolder } from './server.ts'
+import type { TestServer } from './server.ts'
+
+const md5 = (data: Buffer) => createHash('md5').update(data).digest('hex')
+const user = { username: 'user', password: 'secret' }
+
+describe.skipIf(!available || !opensshSftpServer || !posixShell)('SFTP operations with OpenSSH', () => {
+  const temporary = temporaryFolder('session')
+  const root = posixPath(temporary.path)
+  const local = (name: string) => join(temporary.path, name)
+  const at = (name: string) => `${root}/${name}`
+  let server: TestServer
+  let session: Session
+  let context: TestContext
+  const put = (name: string, data: string | Buffer) => session.features.write!(file(at(name)), bufferStream(data), { size: data.length })
+  const text = async (name: string) => (await readAll(await session.features.read(file(at(name))))).toString()
+  beforeAll(async () => {
+    // Git for Windows has no `zip`. This one accepts exactly the arguments that Info-ZIP documents for the purpose.
+    mkdirSync(local('.tools'))
+    writeFileSync(local('.tools/zip.py'), [
+      'import os, sys, zipfile', 'flags, target, *names = sys.argv[1:]', 'assert flags == "-qry" and names and not any(n.startswith("-") for n in names)',
+      'if not all(os.path.lexists(n) for n in names): sys.exit("zip warning: name not matched: No such file")',
+      'def add(z, name):', '  info = zipfile.ZipInfo.from_file(name)', '  info.create_system = 3 # Unix', '  info.external_attr = (0o40755 if info.is_dir() else 0o100644) << 16', '  z.writestr(info, b"" if info.is_dir() else open(name, "rb").read())',
+      'with zipfile.ZipFile(target, "x") as z:', '  for n in names:', '    add(z, n)', '    for folder, _, files in os.walk(n):', '      for f in files: add(z, os.path.join(folder, f))',
+    ].join('\n'))
+    writeFileSync(local('.tools/zip'), `#!/bin/sh\nflags=$1; target=$2; shift 2\ncommand -v cygpath >/dev/null && target=$(cygpath -m "$target")\nexec '${posixPath(python!)}' '${local('.tools/zip.py').replaceAll('\\', '/')}' "$flags" "$target" "$@"\n`, { mode: 0o755 })
+    server = await startServer({ root: temporary.path, tools: local('.tools'), sftpServer: opensshSftpServer, shell: posixShell, options: { server_version: 'OpenSSH_10.2' } })
+    ;({ session, context } = await connect(server.port))
+  })
+  afterAll(async () => { await session?.close(); await server?.stop(); await temporary.remove() })
+
+  it('finds the home folder', async () => {
+    expect(await session.features.home()).toEqual(folder(root))
+    expect(session.concurrent).toBe(true)
+  })
+  it('lists large folders with owners', async () => {
+    mkdirSync(local('many'))
+    for (let i = 0; i < 700; i++) writeFileSync(local(`many/f${i}`), '')
+    const items = await listAll(session, folder(at('many')))
+    expect(new Set(items.map(i => i.name)).size).toBe(700)
+    expect(items).toHaveLength(700)
+    const { owner, group } = items[0]!.attributes
+    expect(owner).toMatch(/\D/)
+    // The same names without a listing.
+    const other = await connect(server.port)
+    expect((await other.session.features.stat(file(at('many/f1')))).attributes).toMatchObject({ owner, group })
+    await other.session.close()
+  })
+  it('resolves symbolic links', async () => {
+    mkdirSync(local('links/folder'), { recursive: true })
+    await put('links/target.txt', 'target')
+    const { symlink } = session.features
+    expect(await symlink!(file(at('links/to-file')), 'target.txt')).toMatchObject({ type: 'symlink', linkTarget: 'target.txt', linkTargetType: 'file' })
+    await symlink!(file(at('links/to-folder')), at('links/folder'))
+    await expect(symlink!(file(at('links/to-file')), 'other')).rejects.toMatchObject({ code: 'conflict' })
+    const items = Object.fromEntries((await listAll(session, folder(at('links')))).map(i => [i.name, i]))
+    expect(items['to-file']).toMatchObject({ type: 'symlink', linkTarget: 'target.txt', linkTargetType: 'file', attributes: { size: 6 } })
+    expect(items['to-folder']).toMatchObject({ type: 'symlink', linkTarget: at('links/folder'), linkTargetType: 'directory' })
+    expect(items.folder!.type).toBe('directory')
+    expect(await text('links/to-file')).toBe('target')
+    await session.features.delete!.run([items['to-file']!, items['to-folder']!])
+    expect(existsSync(local('links/target.txt'))).toBe(true)
+    await put('links/gone.txt', '')
+    await symlink!(file(at('links/broken')), 'gone.txt')
+    await session.features.delete!.run([file(at('links/gone.txt'))])
+    const broken = await session.features.stat(file(at('links/broken')))
+    expect(broken).toMatchObject({ type: 'symlink', linkTarget: 'gone.txt' })
+    expect(broken.linkTargetType).toBeUndefined()
+  })
+  it('transfers large files in parallel', async () => {
+    const files = [randomBytes(9_000_001), randomBytes(5_000_000)]
+    await Promise.all(files.map((data, i) => put(`large${i}`, data)))
+    for (const [i, data] of files.entries()) expect(md5(readFileSync(local(`large${i}`)))).toBe(md5(data))
+    const read = await Promise.all(files.map(async (_, i) => readAll(await session.features.read(file(at(`large${i}`))))))
+    expect(read.map(md5)).toEqual(files.map(md5))
+    const range = await readAll(await session.features.read(file(at('large0')), { offset: 1_234_567, length: 3_000_000 }))
+    expect(md5(range)).toBe(md5(files[0]!.subarray(1_234_567, 4_234_567)))
+    expect((await readAll(await session.features.read(file(at('large0')), { offset: 9_000_001 }))).length).toBe(0)
+  })
+  it('appends to interrupted uploads', async () => {
+    const data = randomBytes(700_000)
+    await put('resume.bin', data.subarray(0, 400_000))
+    const { write } = session.features
+    await write!(file(at('resume.bin')), bufferStream(data.subarray(300_000)), { append: true, offset: 300_000, size: 400_000 })
+    expect(md5(readFileSync(local('resume.bin')))).toBe(md5(data))
+    // A longer file is cut at the offset.
+    await write!(file(at('resume.bin')), bufferStream('end'), { append: true, offset: 10 })
+    expect(readFileSync(local('resume.bin')).equals(Buffer.concat([data.subarray(0, 10), Buffer.from('end')]))).toBe(true)
+    await write!(file(at('resume.bin')), bufferStream('!'), { append: true })
+    expect(readFileSync(local('resume.bin')).length).toBe(14)
+  })
+  it('sets the date while writing', async () => {
+    const modified = Date.UTC(2021, 5, 4, 3, 2, 1)
+    const result = await session.features.write!(file(at('dated.txt')), bufferStream('dated'), { size: 5, modified, mode: 0o640 })
+    expect(result).toMatchObject({ ref: file(at('dated.txt')), attributes: { size: 5, modified } })
+    expect((await session.features.stat(file(at('dated.txt')))).attributes.modified).toBe(modified)
+  })
+  it('rejects incomplete sources and unknown parents', async () => {
+    const { write, mkdir } = session.features
+    await expect(write!(file(at('short')), bufferStream('abc'), { size: 4 })).rejects.toMatchObject({ code: 'interoperability' })
+    await expect(write!(file(at('no/such/file')), bufferStream('abc'), { size: 3 })).rejects.toMatchObject({ code: 'not-found' })
+    await expect(write!(file(at('broken')), Readable.from((async function* () { yield Buffer.from('a'); throw new Error('disk failed') })()), {})).rejects.toMatchObject({ name: 'BackendError', message: 'disk failed' })
+    await mkdir!(folder(at('twice')))
+    await expect(mkdir!(folder(at('twice')))).rejects.toMatchObject({ code: 'conflict' })
+    await expect(mkdir!(folder(at('no/such')))).rejects.toMatchObject({ code: 'not-found' })
+    await expect(mkdir!(folder(at('nul\0')))).rejects.toMatchObject({ code: 'invalid-filename' })
+  })
+  it('does not overwrite by accident', async () => {
+    const { move, copy, delete: del } = session.features
+    await put('one', '1'); await put('two', '2')
+    await expect(move!.run(file(at('one')), file(at('two')))).rejects.toMatchObject({ code: 'conflict' })
+    await expect(copy!.run(file(at('one')), file(at('two')))).rejects.toMatchObject({ code: 'conflict' })
+    await expect(copy!.run(file(at('one')), file(at('one')), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+    expect(await text('two')).toBe('2')
+    await copy!.run(file(at('one')), file(at('two')), { overwrite: true })
+    expect(await text('two')).toBe('1')
+    mkdirSync(local('full')); await put('full/file', '')
+    await expect(del!.run([folder(at('full'))])).rejects.toMatchObject({ code: 'conflict' })
+    await expect(del!.run([file(at('full/none'))])).rejects.toMatchObject({ code: 'not-found' })
+  })
+  it('copies folders on the server', async () => {
+    mkdirSync(local("it's a folder/sub"), { recursive: true })
+    await put("it's a folder/sub/ü $(x) `y`.txt", 'deep')
+    const { copy } = session.features
+    expect(copy!.recursive).toBe(true)
+    expect(await copy!.run(folder(at("it's a folder")), folder(at('copy of it')))).toMatchObject({ type: 'directory', name: 'copy of it' })
+    expect(await text('copy of it/sub/ü $(x) `y`.txt')).toBe('deep')
+    await copy!.run(folder(at("it's a folder/sub")), folder(at('copy of it')), { overwrite: true })
+    expect((await listAll(session, folder(at('copy of it')))).map(i => i.name)).toEqual(['ü $(x) `y`.txt'])
+  })
+  it('never loses the source or the old target', async () => {
+    const { copy, move } = session.features
+    mkdirSync(local('nest/inner'), { recursive: true }); await put('nest/inner/precious', 'precious'); await put('nest/plain', 'plain')
+    await expect(copy!.run(folder(at('nest/inner')), folder(at('nest')), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+    await expect(copy!.run(folder(at('nest')), folder(at('nest/inner/new')), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+    await expect(copy!.run(file(at('nest/plain')), folder(at('nest/inner')), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+    await expect(copy!.run(folder(at('nest/nowhere')), folder(at('nest/inner')), { overwrite: true })).rejects.toMatchObject({ code: 'not-found' })
+    // A link to the source must not be written through.
+    await session.features.symlink!(file(at('nest/link')), 'plain')
+    await copy!.run(file(at('nest/plain')), file(at('nest/link')), { overwrite: true })
+    expect((await session.features.stat(file(at('nest/link')))).type).toBe('file')
+    await expect(move!.run(file(at('nest/nowhere')), file(at('nest/plain')), { overwrite: true })).rejects.toMatchObject({ code: 'not-found' })
+    expect((await listAll(session, folder(at('nest')))).map(i => i.name).sort()).toEqual(['inner', 'link', 'plain'])
+    expect([await text('nest/inner/precious'), await text('nest/plain')]).toEqual(['precious', 'plain'])
+  })
+  it('distinguishes names that only differ in case', async () => {
+    const { copy, move } = session.features
+    await put('Case.txt', 'content')
+    const insensitive = existsSync(local('CASE.TXT'))
+    if (insensitive) for (const overwrite of [false, true]) await expect(copy!.run(file(at('Case.txt')), file(at('CASE.txt')), { overwrite })).rejects.toMatchObject({ code: 'conflict' })
+    expect(await text('Case.txt')).toBe('content')
+    await move!.run(file(at('Case.txt')), file(at('CASE.txt')))
+    expect((await listAll(session, folder(root))).map(i => i.name).filter(n => /^case\.txt$/i.test(n))).toEqual(['CASE.txt'])
+    expect(await text('CASE.txt')).toBe('content')
+  })
+  it('reports free space', async () => {
+    const quota = await session.features.quota!()
+    expect(quota.used).toBeGreaterThan(0)
+    expect(quota.available).toBeGreaterThan(0)
+    await expect(session.features.quota!({ path: folder(at('nowhere')) })).rejects.toMatchObject({ code: 'not-found' })
+  })
+  it('changes owner and group', async () => {
+    await put('owned', '')
+    const { attributes } = await session.features.stat(file(at('owned')))
+    // Other owners need privileges; these requests are complete with the numbers learned before.
+    await session.features.permissions!.setOwner!(file(at('owned')), attributes.owner!)
+    await session.features.permissions!.setGroup!(file(at('owned')), attributes.group!)
+    await expect(session.features.permissions!.setOwner!(file(at('owned')), 'no-such-user')).rejects.toMatchObject({ code: expect.stringMatching(/interoperability|invalid-argument/) })
+  })
+
+  describe('cancellation', () => {
+    it('stops reading', async () => {
+      await put('cancel.bin', Buffer.alloc(8_000_000))
+      const controller = new AbortController()
+      const stream = await session.features.read(file(at('cancel.bin')), { signal: controller.signal })
+      await expect((async () => { for await (const _ of stream) controller.abort() })()).rejects.toMatchObject({ code: 'canceled' })
+      expect(stream.destroyed).toBe(true)
+      await session.ping!()
+    })
+    it('stops writing, even when the source is silent', async () => {
+      const source = new Readable({ read() {} })
+      source.push(Buffer.alloc(100_000))
+      const writing = session.features.write!(file(at('partial.bin')), source, { signal: AbortSignal.timeout(300) })
+      await expect(writing).rejects.toMatchObject({ code: 'canceled' })
+      expect(source.destroyed).toBe(true)
+      await session.ping!()
+    })
+    it('stops commands and listings', async () => {
+      const started = Date.now()
+      await expect(session.features.command!('sleep 5', () => {}, { signal: AbortSignal.timeout(300) })).rejects.toMatchObject({ code: 'canceled' })
+      expect(Date.now() - started).toBeLessThan(3000)
+      const controller = new AbortController()
+      const listing = (async () => { for await (const _ of session.features.list(folder(at('many')), { signal: controller.signal })) controller.abort() })()
+      await expect(listing).rejects.toMatchObject({ code: 'canceled' })
+      await session.ping!()
+    })
+  })
+
+  describe('commands', () => {
+    const run = async (command: string, cwd?: string) => { const lines: string[] = []; await session.features.command!(command, l => lines.push(l), cwd ? { cwd: folder(cwd) } : {}); return lines }
+    it('returns output line by line', async () => {
+      expect(await run('pwd; printf "a\\nb"')).toEqual([root, 'a', 'b'])
+      mkdirSync(local("it's cwd"))
+      expect(await run('pwd', at("it's cwd"))).toEqual([at("it's cwd")])
+      expect(await run('echo ü')).toEqual(['ü'])
+      const failed = await run('echo problem >&2; exit 3')
+      expect(failed).toEqual(['problem', 'Exit status 3'])
+    })
+    it('calculates checksums', async () => {
+      const name = "sum's $HOME \\ü.txt"
+      // Backslashes separate folders for the programs of Git for Windows.
+      const path = process.platform === 'win32' ? name.replace('\\', '') : name
+      await put(path, 'checksum')
+      const hash = (a: string): Checksum => ({ algorithm: a as 'md5', hash: createHash(a).update('checksum').digest('hex') })
+      const { checksum } = session.features
+      expect(await checksum!(file(at(path)))).toEqual(hash('sha256'))
+      for (const a of ['md5', 'sha1', 'sha384', 'sha512'] as const) expect(await checksum!(file(at(path)), a)).toEqual(hash(a))
+      expect(await checksum!(file(at(path)), 'crc32c')).toBeUndefined()
+      await expect(checksum!(file(at('nowhere')))).rejects.toMatchObject({ code: 'not-found' })
+    })
+    it.each<ArchiveFormat>(['tar', 'tar.gz', 'tar.bz2', 'zip'])('creates and expands %s archives', async format => {
+      const { archive } = session.features
+      expect(archive!.formats).toContain(format)
+      const base = `archive [${format}]'s`
+      mkdirSync(local(`${base}/-dir/sub`), { recursive: true })
+      await put(`${base}/-dir/sub/ü.txt`, 'inner'); await put(`${base}/-rf *.txt`.replace('*', process.platform === 'win32' ? '' : '*'), 'outer')
+      const items = await listAll(session, folder(at(base)))
+      const target = file(at(`${base}/all of it.${format}`))
+      await archive!.create(items, target, format)
+      // An existing archive is replaced.
+      await archive!.create(items, target, format)
+      expect(archive!.canExpand(target)).toBe(true)
+      mkdirSync(local(`${base}/out`))
+      const moved = await session.features.move!.run(target, file(at(`${base}/out/x[1].${format}`)))
+      // Would match the name above as well.
+      await put(`${base}/out/x1.${format}`, 'not an archive')
+      await archive!.expand(moved)
+      expect((await listAll(session, folder(at(`${base}/out`)))).map(i => i.name).sort()).toEqual([...items.map(i => i.name), `x1.${format}`, `x[1].${format}`].sort())
+      expect(await text(`${base}/out/-dir/sub/ü.txt`)).toBe('inner')
+      await expect(archive!.create([file(at('nowhere'))], target, format)).rejects.toMatchObject({ code: 'not-found' })
+    })
+    it('recognises archives by name', () => {
+      const { canExpand } = session.features.archive!
+      expect(['a.tgz', 'a.TBZ2', 'a.tar', 'a.zip', 'a.gz', 'a.txt'].map(n => canExpand(file(at(n))))).toEqual([true, true, true, true, false, false])
+    })
+  })
+
+  it('is fast on slow lines', async () => {
+    // 40 ms round trip: one request at a time would need more than 5 s for 4 MB.
+    const delay = 20
+    const proxy = createServer(client => {
+      const upstream = connectSocket(server.port, '127.0.0.1')
+      for (const [from, to] of [[client, upstream], [upstream, client]] as const) {
+        from.on('data', d => setTimeout(() => { if (to.writable) to.write(d) }, delay)).on('close', () => setTimeout(() => to.destroy(), delay)).on('error', () => {})
+      }
+    })
+    await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
+    const slow = await connect((proxy.address() as AddressInfo).port)
+    const data = randomBytes(4_000_000)
+    let started = Date.now()
+    await slow.session.features.write!(file(at('slow.bin')), bufferStream(data), { size: data.length })
+    const upload = Date.now() - started
+    started = Date.now()
+    expect(md5(await readAll(await slow.session.features.read(file(at('slow.bin')))))).toBe(md5(data))
+    const download = Date.now() - started
+    await slow.session.close()
+    proxy.close()
+    expect(upload).toBeLessThan(2500)
+    expect(download).toBeLessThan(2500)
+  })
+  it('writes operations, but no contents, to the transcript', () => {
+    expect(context.lines).toContainEqual({ kind: 'request', line: `LIST ${at('many')}` })
+  })
+})
+
+describe.skipIf(!available)('restricted SFTP servers', () => {
+  const temporary = temporaryFolder('restricted')
+  afterAll(() => temporary.remove())
+  const withServer = async (config: Omit<Parameters<typeof startServer>[0], 'root'>, test: (s: Session, server: TestServer) => Promise<void>, host = {}) => {
+    const server = await startServer({ root: temporary.path, ...config })
+    const { session } = await connect(server.port, user, {}, host)
+    try { await test(session, server) } finally { await session.close(); await server.stop() }
+  }
+  const shellFeatures = (s: Session) => (['command', 'archive', 'checksum'] as const).filter(f => s.features[f])
+
+  it.each([undefined, 'nologin', ...opensshSftpServer ? ['sftp-only'] : []])('omits commands (shell: %s)', async shell => {
+    await withServer({ shell, ...(shell === 'sftp-only' && { sftpServer: opensshSftpServer }) }, async s => {
+      expect(shellFeatures(s)).toEqual([])
+      expect(s.features.copy!.recursive).toBe(false)
+    })
+  })
+  it.skipIf(process.platform !== 'win32')('offers commands of a Windows shell, but no archives', async () => {
+    await withServer({ shell: 'cmd' }, async s => {
+      expect(shellFeatures(s)).toEqual(['command'])
+      const lines: string[] = []
+      await s.features.command!('echo hello', l => lines.push(l))
+      expect(lines).toEqual(['hello'])
+    })
+  })
+  it.skipIf(!posixShell)('omits archives when the shell sees other files', async () => {
+    // asyncssh presents the folder as `/`, the shell does not.
+    await withServer({ shell: posixShell }, async s => expect(shellFeatures(s)).toEqual(['command']))
+  })
+  it('creates links whatever order of names the server expects', async () => {
+    // Unknown servers: asyncssh follows the draft, the program of OpenSSH does not.
+    for (const [name, sftpServer] of Object.entries({ asyncssh: undefined, ...opensshSftpServer && { openssh: opensshSftpServer } })) {
+      await withServer({ sftpServer, options: { server_version: 'Unknown_1.0' } }, async s => {
+        const home = (await s.features.home()).path.replace(/\/$/, '')
+        const link = file(`${home}/link-${name}`)
+        const target = `target-${name}`
+        await s.features.write!(file(`${home}/${target}`), bufferStream('x'), { size: 1 })
+        const item = await s.features.symlink!(link, target).catch(e => e)
+        // Creating links needs a privilege on Windows, which the programs of Git do without.
+        if (process.platform === 'win32' && !sftpServer && item instanceof Error) return
+        // The confined server of asyncssh returns absolute names.
+        expect(item).toMatchObject({ type: 'symlink', linkTarget: expect.stringContaining(target), linkTargetType: 'file' })
+        expect((await listAll(s, folder(home || '/'))).map(i => i.name).filter(n => n.includes(name)).sort()).toEqual([`link-${name}`, target])
+      })
+    }
+  })
+  it('works without extensions and with incomplete reads', async () => {
+    await withServer({ extensions: [], longestRead: 10_000 }, async s => {
+      const { write, read, move, copy, quota } = s.features
+      expect([copy, quota]).toEqual([undefined, undefined])
+      const data = randomBytes(1_000_003)
+      await write!(file('/plain.bin'), bufferStream(data), { size: data.length })
+      expect(md5(await readAll(await read(file('/plain.bin'))))).toBe(md5(data))
+      expect(md5(await readAll(await read(file('/plain.bin'), { offset: 5, length: 500_000 })))).toBe(md5(data.subarray(5, 500_005)))
+      await write!(file('/old.bin'), bufferStream('old'), { size: 3 })
+      await expect(move!.run(file('/plain.bin'), file('/old.bin'))).rejects.toMatchObject({ code: 'conflict' })
+      expect((await move!.run(file('/plain.bin'), file('/old.bin'), { overwrite: true })).attributes.size).toBe(data.length)
+      await expect(s.features.stat(file('/plain.bin'))).rejects.toMatchObject({ code: 'not-found' })
+      // The old file survives a failed replacement.
+      await expect(move!.run(file('/plain.bin'), file('/old.bin'), { overwrite: true })).rejects.toMatchObject({ code: 'not-found' })
+      expect((await listAll(s, folder('/'))).filter(i => i.name.includes('.bin')).map(i => [i.name, i.attributes.size])).toEqual([['old.bin', data.length]])
+      expect((await move!.run(file('/old.bin'), file('/OLD.bin'))).name).toBe('OLD.bin')
+      expect((await listAll(s, folder('/'))).filter(i => i.name.includes('.bin')).map(i => i.name)).toEqual(['OLD.bin'])
+    })
+  })
+  it('copies with the copy-file extension', async () => {
+    await withServer({ extensions: ['copy-file'] }, async (s, server) => {
+      await s.features.write!(file('/a.txt'), bufferStream('copied'), { size: 6 })
+      expect(s.features.copy!.supported(folder('/a'), folder('/b'))).toBe(false)
+      expect(await s.features.copy!.run(file('/a.txt'), file('/b.txt'))).toMatchObject({ path: '/b.txt', attributes: { size: 6 } })
+      await expect(s.features.copy!.run(file('/a.txt'), file('/b.txt'))).rejects.toMatchObject({ code: 'conflict' })
+      await s.features.copy!.run(file('/a.txt'), file('/b.txt'), { overwrite: true })
+      expect(server.count('copy-file')).toBe(2)
+    })
+  })
+  it('stores names in the character set of the bookmark', async () => {
+    await withServer({ charset: 'cp850' }, async s => {
+      const data = Buffer.from('latin')
+      await s.features.write!(file('/übergröße.txt'), bufferStream(data), { size: data.length })
+      expect((await listAll(s, folder('/'))).map(i => i.name)).toContain('übergröße.txt')
+      expect(existsSync(join(temporary.path, 'übergröße.txt'))).toBe(true)
+      await expect(s.features.stat(file('/中文'))).rejects.toMatchObject({ code: 'invalid-filename' })
+    }, { encoding: 'IBM850' })
+  })
+})

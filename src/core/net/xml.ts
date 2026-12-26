@@ -21,7 +21,7 @@ const parser = new XMLParser({
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
 function decode(text: string): string {
   return text.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(\w+));/gi, (all, hex: string, dec: string, name: string) => {
-    if (name) return ENTITIES[name] ?? all
+    if (name) return Object.hasOwn(ENTITIES, name) ? ENTITIES[name]! : all
     const code = hex ? parseInt(hex, 16) : Number(dec)
     return code <= 0x10ffff ? String.fromCodePoint(code) : all
   })
@@ -40,7 +40,8 @@ function convert(raw: Raw, scope: Record<string, string>): XmlNode | undefined {
     else attrs[k] = decode(String(v))
   }
   const i = tag.indexOf(':')
-  const node: XmlNode = { name: i < 0 ? tag : tag.slice(i + 1), ns: ns[i < 0 ? '' : tag.slice(0, i)] ?? '', attrs, children: [], text: '' }
+  const prefix = i < 0 ? '' : tag.slice(0, i)
+  const node: XmlNode = { name: tag.slice(i + 1), ns: Object.hasOwn(ns, prefix) ? ns[prefix]! : '', attrs, children: [], text: '' }
   for (const child of (raw[tag] ?? []) as Raw[]) {
     if ('#text' in child) node.text += decode(String(child['#text']))
     else if ('#cdata' in child) node.text += (child['#cdata'] as Raw[]).map(c => String(c['#text'] ?? '')).join('')
@@ -49,11 +50,24 @@ function convert(raw: Raw, scope: Record<string, string>): XmlNode | undefined {
   return node
 }
 
+/** The parser accepts missing end tags, but half a listing must not pass for a complete one. */
+function isClosed(root: XmlNode, text: string): boolean {
+  let end = text.trimEnd()
+  while (end.endsWith('-->')) end = end.slice(0, end.lastIndexOf('<!--')).trimEnd()
+  const tag = end.slice(end.lastIndexOf('<'))
+  if (tag.endsWith('/>')) return !root.children.length && !root.text
+  return tag.startsWith('</') && tag.slice(2, -1).trimEnd().replace(/^.*:/, '') === root.name
+}
+
 /** Parses a document and returns its root element. Rejects malformed input with `interoperability`. */
 export function parseXml(xml: string | Uint8Array): XmlNode {
   try {
-    const raw = parser.parse(typeof xml === 'string' ? xml : Buffer.from(xml).toString('utf8')) as Raw[]
-    for (const r of raw) { const node = convert(r, { xml: 'http://www.w3.org/XML/1998/namespace' }); if (node) return node }
+    const text = typeof xml === 'string' ? xml : Buffer.from(xml).toString('utf8')
+    for (const r of parser.parse(text) as Raw[]) {
+      const node = convert(r, { xml: 'http://www.w3.org/XML/1998/namespace' })
+      if (node && !isClosed(node, text)) throw new Error('Unexpected end of the document')
+      if (node) return node
+    }
   } catch (e) { throw new BackendError('interoperability', 'Invalid XML in server response', { cause: e }) }
   throw new BackendError('interoperability', 'Empty XML document in server response')
 }

@@ -1,7 +1,7 @@
 /** Typed RPC between the UI windows, the engine (utility process) and the Electron main process. Plain data only. */
 import type {
   Acl, CdnDistribution, CdnMethod, Checksum, Choice, EditorApp, EncryptionSetting, ExistsAction, Host, LifecycleConfig, LoggingConfig,
-  LoginPrompt, PathRef, ProfileEntry, ProtocolDescriptor, Quota, RemoteItem, SerializedError, SyncAction, TranscriptKind,
+  LoginPrompt, PathRef, ProfileEntry, ProtocolDescriptor, Quota, RemoteItem, SerializedError, SkippedEntry, SyncAction, TranscriptKind,
   TransferPromptItem, TransferRequest, TransferSnapshot, UrlEntry, VaultInfo, ArchiveFormat, Credentials,
 } from '../core/contracts/index.ts'
 
@@ -99,10 +99,13 @@ export interface EngineMethods {
   'bookmarks.importFiles'(paths: string[]): P<Host[]>
   'bookmarks.exportFiles'(uuids: string[], directory: string): P<string[]>
   'bookmarks.importers'(): P<{ id: string; name: string; path?: string; found: boolean }[]>
-  'bookmarks.importFrom'(importer: string, path?: string): P<Host[]>
+  'bookmarks.importFrom'(importer: string, path?: string): P<{ added: Host[]; skipped: SkippedEntry[] }>
   'bookmarks.setPassword'(uuid: string, password: string | undefined): P<void>
+  /** Whether a password is stored for the bookmark. */
+  'bookmarks.hasPassword'(uuid: string): P<boolean>
   // ---- browser
-  'browser.connect'(browser: BrowserId, host: Host): P<BrowserState>
+  /** `credentials` are used for the first login attempt; `credentials.save` decides about the credential store. */
+  'browser.connect'(browser: BrowserId, host: Host, credentials?: Credentials): P<BrowserState>
   'browser.disconnect'(browser: BrowserId): P<void>
   'browser.state'(browser: BrowserId): P<BrowserState | undefined>
   /** Lists from the cache unless `refresh`. Large folders additionally stream through the `list.chunk` event. */
@@ -211,11 +214,13 @@ export interface FileFilter { name: string; extensions: string[] }
 
 /** Services of the Electron main process, called from the UI. */
 export interface ShellMethods {
-  'app.info'(): P<{ name: string; version: string; platform: 'win32' | 'darwin' | 'linux'; locale: string; electron: string; node: string; supportFolder: string; logFile: string; hostname: string; username: string }>
+  'app.info'(): P<{ name: string; version: string; platform: 'win32' | 'darwin' | 'linux'; locale: string; /** Tags of the shipped catalogues, always including `en`. */ locales: string[]; electron: string; node: string; supportFolder: string; logFile: string; hostname: string; username: string }>
   'app.quit'(): P<void>
   'app.relaunch'(): P<void>
   'window.params'(): P<{ kind: WindowKind; id: string; params: WindowParams }>
   'window.open'(kind: WindowKind, params?: WindowParams): P<string>
+  /** Sends `window.params` to open windows of this kind without focusing or opening them. */
+  'window.notify'(kind: WindowKind, params: WindowParams): P<void>
   'window.control'(action: 'minimize' | 'maximize' | 'restore' | 'close' | 'focus'): P<void>
   'window.setTitle'(title: string): P<void>
   'window.setBounds'(size: { width?: number; height?: number }): P<void>

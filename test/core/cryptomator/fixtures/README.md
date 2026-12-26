@@ -1,0 +1,65 @@
+# Sample vaults
+
+Every `*.json.gz` file holds one vault: `files` maps the paths in the vault to their contents (Base64), `folders` lists its
+folders and `nodes` the clear-text tree as the writing application saw it. The vaults are packed because their paths
+exceed the limits of git and of some file systems on Windows.
+
+## Vaults written by Cryptomator
+
+Written on 2026-12-26 with cryptofs, the library behind the Cryptomator applications, used as a black box through its
+public API (Java 21, jars from Maven Central with verified checksums). Passphrase: `correct horse battery staple`
+
+| File | Written by | Vault format | Cipher combination | Shortening threshold |
+| --- | --- | --- | --- | --- |
+| `v6.json.gz` | cryptofs 1.8.9, cryptolib 1.2.1 | 6 | SIV_CTRMAC (the only one) | 129 (fixed) |
+| `v7.json.gz` | cryptofs 1.9.15, cryptolib 1.4.1 | 7 | SIV_CTRMAC (the only one) | 220 (fixed) |
+| `v8-ctrmac.json.gz` | cryptofs 2.9.0, cryptolib 2.2.1 | 8 | SIV_CTRMAC | 220 |
+| `v8-gcm.json.gz` | cryptofs 2.9.0, cryptolib 2.2.1 | 8 | SIV_GCM | 220 |
+
+All four have the same clear-text tree. `<long>` stands for `long-` followed by 18 times `0123456789`; `after` was created
+as `before` and renamed, `overwritten.txt` was written twice, and byte `i` of the `.bin` files is `i mod 251`.
+
+| Path | Content | SHA-256 |
+| --- | --- | --- |
+| `/32767.bin` | 32767 bytes | `12ac503ad686bf1dbc1c7b3e0d83c02a8eae02da9519d0ea51b6aa4198d08ddf` |
+| `/32768.bin` | 32768 bytes | `09fed9cbfb98b6ab0f3e8ff63b7b1f9b0e07d58b225295c78fdc023cc4985a72` |
+| `/32769.bin` | 32769 bytes | `346e2310c7233f7723048e8289ba7a299d635ded9723dfea5248773f5b7684b8` |
+| `/70000.bin` | 70000 bytes | `9dc177c2fde29dea8e7c29f7ddf147b7c449c99d049c62f3aac0a5933ecf76a3` |
+| `/after` | folder |  |
+| `/after/kept.txt` | 19 bytes | `15e45be36139bc7c1aa58c374baa6143a2e15030a08aef0e99ca714291f9147c` |
+| `/decomposed-ü.txt` | 19 bytes | `7626bfd1ad8587409eaed1ff2f4455683459f74ffcec2a45f0c2531273ceb3d1` |
+| `/empty folder` | folder |  |
+| `/empty.bin` | 0 bytes | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `/hello.txt` | 14 bytes | `8ef88dcca8f5c0c71308ca781f447cfa61c4a58add47cc949e58d4274dc94739` |
+| `/link-to-file` | link to `hello.txt` |  |
+| `/link-to-folder` | link to `nested/deeper` |  |
+| `/<long>-dir` | folder |  |
+| `/<long>-dir/inside.txt` | 25 bytes | `3f7a42c384595dc32bd8c102456ce0e2c5258829af2fc30b908b7957bbc030a9` |
+| `/<long>-link` | link to `hello.txt` |  |
+| `/<long>.txt` | 26 bytes | `084fc5f94f57e0f9e8aecf006056b93e17bc5947980a96f98318b88e50fb2932` |
+| `/nested` | folder |  |
+| `/nested/deeper` | folder |  |
+| `/nested/deeper/deepest` | folder |  |
+| `/nested/deeper/deepest/file.txt` | 17 bytes | `b31dab2f393b2842f0dfcdf1c2beb3e489c66cc8c4d2ef6907b6379a885d5496` |
+| `/overwritten.txt` | 6 bytes | `16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4` |
+| `/Ünïcödé 中文 🦆.txt` | 11 bytes | `88191bfd1b21c856bb813d16fd07b9565d7625e928f433b64c999b31328ed9ac` |
+
+## Unified Vault Format
+
+`uvf.json.gz` and `uvf-vectors.json` are the official test vectors of specification version 1, commit of 2026-12-09, from
+<https://github.com/encryption-alliance/unified-vault-format/tree/main/test-vectors>. Passphrase: `password`
+
+> MIT License, Copyright (c) 2024 Encryption Alliance
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+> documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+> rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+> persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+> Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+> WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+> COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+> OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

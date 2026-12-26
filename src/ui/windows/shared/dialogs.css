@@ -1,0 +1,15 @@
+.ud-prompt { display: grid; grid-template-columns: 32px minmax(0, 1fr); column-gap: 12px; padding: 4px; }
+.ud-prompt-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ud-heading { font-weight: bold; }
+.ud-text { white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
+.ud-mono { font-family: 'Courier New', monospace; overflow-wrap: anywhere; user-select: text; }
+.ud-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; width: 100%; }
+.ud-footer-left { margin-right: auto; }
+.ud-row { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+.ud-row > .ud-grow { flex: 1 1 0; min-width: 0; }
+.ud-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
+.ud-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ud-properties { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; align-items: baseline; }
+.ud-properties > dd { margin: 0; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+.ud-alert { appearance: none; border: 0; padding: 0; background: none; line-height: 0; cursor: pointer; }
+.ud-cell { display: inline-flex; align-items: center; gap: 3px; vertical-align: top; }

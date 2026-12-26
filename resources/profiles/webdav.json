@@ -1,0 +1,129 @@
+[
+  {
+    "protocol": "davs",
+    "vendor": "ntlm",
+    "description": "WebDAV (NTLM with Windows Domain)",
+    "properties": {
+      "webdav.ntlm.environment": "true"
+    }
+  },
+  {
+    "protocol": "davs",
+    "vendor": "4shared",
+    "description": "4shared (WebDAV)",
+    "defaultHostname": "webdav.4shared.com",
+    "usernamePlaceholder": "Email",
+    "help": "https://www.4shared.com/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "drivehq",
+    "description": "DriveHQ (WebDAV)",
+    "defaultHostname": "webdav.drivehq.com",
+    "help": "https://www.drivehq.com/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "fastmail",
+    "description": "Fastmail Files (WebDAV)",
+    "defaultHostname": "myfiles.fastmail.com",
+    "usernamePlaceholder": "Email",
+    "passwordPlaceholder": "App Password",
+    "help": "https://www.fastmail.help/hc/en-us/articles/1500000277882"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "filescom",
+    "description": "Files.com (WebDAV)",
+    "hostnamePlaceholder": "<subdomain>.files.com",
+    "help": "https://www.files.com/docs/clients-and-protocols/webdav"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "hetzner-storage-box",
+    "description": "Hetzner Storage Box (WebDAV)",
+    "hostnamePlaceholder": "<username>.your-storagebox.de",
+    "help": "https://docs.hetzner.com/storage/storage-box/access/access-webdav/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "hidrive",
+    "description": "STRATO HiDrive (WebDAV)",
+    "defaultHostname": "webdav.hidrive.strato.com",
+    "help": "https://www.strato.de/faq/cloud-speicher/ueber-welche-protokolle-kann-ich-mich-mit-hidrive-verbinden/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "kdrive",
+    "description": "Infomaniak kDrive (WebDAV)",
+    "hostnamePlaceholder": "<kDrive ID>.connect.kdrive.infomaniak.com",
+    "usernamePlaceholder": "Email",
+    "help": "https://www.infomaniak.com/en/support/faq/2409",
+    "passwordPlaceholder": "App Password"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "koofr",
+    "description": "Koofr (WebDAV)",
+    "defaultHostname": "app.koofr.net",
+    "defaultPath": "/dav/Koofr",
+    "usernamePlaceholder": "Email",
+    "passwordPlaceholder": "App Password",
+    "help": "https://app.koofr.net/help/webdav"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "magentacloud",
+    "description": "MagentaCLOUD (WebDAV)",
+    "defaultHostname": "magentacloud.de",
+    "defaultPath": "/remote.php/webdav",
+    "passwordPlaceholder": "App Password",
+    "help": "https://cloud.telekom-dienste.de/hilfe",
+    "usernamePlaceholder": "Email"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "mailbox-org",
+    "description": "mailbox.org Drive (WebDAV)",
+    "defaultHostname": "dav.mailbox.org",
+    "defaultPath": "/servlet/webdav.infostore",
+    "usernamePlaceholder": "Email",
+    "help": "https://kb.mailbox.org/en/private/drive/",
+    "passwordPlaceholder": "App Password"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "nutstore",
+    "description": "Nutstore (WebDAV)",
+    "defaultHostname": "dav.jianguoyun.com",
+    "defaultPath": "/dav",
+    "usernamePlaceholder": "Email",
+    "passwordPlaceholder": "App Password",
+    "help": "https://help.jianguoyun.com/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "opendrive",
+    "description": "OpenDrive (WebDAV)",
+    "defaultHostname": "webdav.opendrive.com",
+    "usernamePlaceholder": "Email",
+    "help": "https://www.opendrive.com/"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "pcloud",
+    "description": "pCloud (WebDAV)",
+    "defaultHostname": "webdav.pcloud.com",
+    "hostnamePlaceholder": "webdav.pcloud.com (US) or ewebdav.pcloud.com (EU)",
+    "usernamePlaceholder": "Email",
+    "help": "https://help.pcloud.com/article/connect-to-pcloud-using-webdav-and-rsync"
+  },
+  {
+    "protocol": "davs",
+    "vendor": "yandex-disk",
+    "description": "Yandex Disk (WebDAV)",
+    "defaultHostname": "webdav.yandex.ru",
+    "passwordPlaceholder": "App Password",
+    "help": "https://yandex.com/support/yandex-360/customers/disk/web/en/webdav"
+  }
+]

@@ -22,7 +22,8 @@ export interface LoginPrompt {
   reason: string
   /** Which fields to show. */
   fields: {
-    username?: { label: string; value?: string }
+    /** With `choices` a drop-down is shown and the chosen id is returned as user name (AWS profile, account, role). */
+    username?: { label: string; value?: string; choices?: { id: string; label: string }[] }
     password?: { label: string; secret?: boolean }
     identity?: boolean
     certificate?: boolean
@@ -47,6 +48,8 @@ export interface LoginCallback {
 export interface HostKeyCallback {
   /** Decides on an SSH host key and stores accepted keys (OpenSSH `known_hosts`). */
   verify(host: { hostname: string; port: number }, key: { type: string; blob: Uint8Array }): Promise<boolean>
+  /** Key types known for the host, to order the host key algorithms like OpenSSH does. */
+  knownTypes?(host: { hostname: string; port: number }): Promise<string[]>
 }
 
 export interface CertificateCallback {
@@ -101,6 +104,13 @@ export interface OAuthService {
   authorize(host: Host, descriptor: ProtocolDescriptor, config: OAuthConfig, options?: { signal?: AbortSignal; force?: boolean }): Promise<OAuthTokens>
   /** Refresh after the server rejected the access token. Falls back to a new authorization. */
   refresh(host: Host, descriptor: ProtocolDescriptor, config: OAuthConfig, tokens: OAuthTokens, signal?: AbortSignal): Promise<OAuthTokens>
+  /**
+   * Browser half of a flow with a non-standard token endpoint: opens `url(redirectUri)` and resolves with the query
+   * parameters of the redirect. Port 0 in `redirectUri` picks a free loopback port. The caller checks `state`.
+   */
+  redirect?(redirectUri: string, url: (redirectUri: string) => string, signal?: AbortSignal): Promise<Record<string, string>>
+  /** Opens a page in the default browser (device authorization). */
+  open?(url: string): Promise<void>
 }
 
 export interface Logger {

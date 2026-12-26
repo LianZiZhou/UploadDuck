@@ -1,0 +1,94 @@
+import { app } from 'electron'
+import { existsSync, readFileSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { AppUpdater } from 'electron-updater'
+import type { Logger, OptionReader } from '../core/contracts/index.ts'
+import { BackendError, toBackendError } from '../core/errors.ts'
+
+export interface UpdateInfo { available: boolean; version?: string; notes?: string }
+export interface Updates {
+  check(): Promise<UpdateInfo>
+  /** Downloads the update found by `check`, then ends the application and installs it. */
+  install(onProgress: (fraction: number | undefined) => void): Promise<void>
+  /** Checks at the interval chosen in the preferences. */
+  schedule(onAvailable: (version: string) => void): void
+}
+
+const HOUR = 3_600_000
+/** Start-up has priority over looking for updates. */
+const FIRST_CHECK = 20_000
+
+export function createUpdates(prefs: OptionReader, support: string, log: Logger): Updates {
+  const stamp = join(support, 'update-check.json')
+  let updater: AppUpdater | undefined
+
+  /** Why this copy cannot update itself. */
+  function obstacle(): string | undefined {
+    // electron-builder writes this file from the `publish` setting in electron-builder.yml.
+    if (!app.isPackaged || !existsSync(join(process.resourcesPath, 'app-update.yml'))) return 'No update server is configured in this version.'
+    if (process.env.PORTABLE_EXECUTABLE_DIR) return 'The portable version cannot update itself. Please download the new version.'
+    return undefined
+  }
+
+  function load(): AppUpdater {
+    const reason = obstacle()
+    if (reason) throw new BackendError('unsupported', reason, { title: 'Update' })
+    if (!updater) {
+      // Loaded on demand because it slows down the start. `import()` does not see its lazily defined export.
+      updater = (require('electron-updater') as typeof import('electron-updater')).autoUpdater
+      updater.logger = log
+      updater.autoDownload = false
+      updater.autoInstallOnAppQuit = false
+    }
+    const instance = updater
+    const feed = prefs.getString('update.feed', 'release')
+    instance.channel = feed === 'release' ? 'latest' : feed
+    instance.allowPrerelease = feed !== 'release'
+    // Setting a channel turns this on.
+    instance.allowDowngrade = false
+    return instance
+  }
+
+  async function check(): Promise<UpdateInfo> {
+    const instance = load()
+    try {
+      const result = await instance.checkForUpdates()
+      await writeFile(stamp, JSON.stringify({ checked: Date.now() })).catch(() => {})
+      if (!result?.isUpdateAvailable) return { available: false }
+      const { version, releaseNotes } = result.updateInfo
+      const notes = typeof releaseNotes === 'string' ? releaseNotes : releaseNotes?.map(n => `${n.version}\n${n.note ?? ''}`).join('\n\n')
+      return { available: true, version, ...(notes && { notes }) }
+    } catch (e) { throw failure(e) }
+  }
+
+  return {
+    check,
+    async install(onProgress) {
+      const instance = load()
+      const progress = ({ percent }: { percent: number }) => onProgress(percent / 100)
+      instance.on('download-progress', progress)
+      try { await instance.downloadUpdate() } catch (e) { throw failure(e) } finally { instance.off('download-progress', progress); onProgress(undefined) }
+      instance.quitAndInstall()
+    },
+    schedule(onAvailable) {
+      if (obstacle()) return
+      const run = () => {
+        if (!prefs.getBoolean('update.check', true) || Date.now() - lastCheck(stamp) < prefs.getNumber('update.check.interval', 86_400) * 1000) return
+        check().then(({ version }) => { if (version) onAvailable(version) }, (e: Error) => log.warn('Automatic update check failed', { message: e.message }))
+      }
+      setTimeout(run, FIRST_CHECK)
+      setInterval(run, HOUR)
+    },
+  }
+}
+
+function lastCheck(stamp: string): number {
+  try { return Number((JSON.parse(readFileSync(stamp, 'utf8')) as { checked: number }).checked) || 0 } catch { return 0 }
+}
+
+/** The library reports whole HTTP responses; the first line says enough. */
+function failure(e: unknown): BackendError {
+  const { code, message } = toBackendError(e, { fallback: 'connection-refused' })
+  return new BackendError(code, `The update server could not be used: ${message.split('\n')[0]}`, { title: 'Update', cause: e })
+}

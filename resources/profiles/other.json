@@ -1,0 +1,76 @@
+[
+  {
+    "protocol": "ftp",
+    "vendor": "compatibility",
+    "description": "FTP (Compatibility Mode)",
+    "properties": {
+      "ftp.command.stat": "false",
+      "ftp.command.mlsd": "false",
+      "ftp.command.lista": "false"
+    }
+  },
+  {
+    "protocol": "ftps",
+    "vendor": "compatibility",
+    "description": "FTP-SSL (Compatibility Mode)",
+    "properties": {
+      "ftp.command.stat": "false",
+      "ftp.command.mlsd": "false",
+      "ftp.command.lista": "false"
+    }
+  },
+  {
+    "protocol": "ftps",
+    "vendor": "box",
+    "description": "Box (FTP-SSL)",
+    "defaultHostname": "ftp.box.com",
+    "usernamePlaceholder": "Email",
+    "help": "https://support.box.com/hc/en-us/articles/360043697414"
+  },
+  {
+    "protocol": "ftps",
+    "vendor": "filescom",
+    "description": "Files.com (FTP-SSL)",
+    "help": "https://www.files.com/docs/clients-and-protocols/ftp-and-ftps/connection-settings",
+    "hostnamePlaceholder": "<subdomain>.files.com"
+  },
+  {
+    "protocol": "ftps",
+    "vendor": "sftptogo",
+    "description": "SFTP To Go (FTP-SSL)",
+    "hostnamePlaceholder": "Host name of the server from the dashboard",
+    "help": "https://sftptogo.com/docs/how-to-connect/connect-using-ftps"
+  },
+  {
+    "protocol": "smb",
+    "vendor": "no-encryption",
+    "description": "SMB (No Encryption)",
+    "properties": {
+      "smb.encrypt": "false",
+      "smb.sign": "false"
+    }
+  },
+  {
+    "protocol": "googledrive",
+    "vendor": "custom",
+    "description": "Google Drive (Custom OAuth Client ID)",
+    "help": "https://developers.google.com/identity/protocols/oauth2/native-app"
+  },
+  {
+    "protocol": "googlestorage",
+    "vendor": "custom",
+    "description": "Google Cloud Storage (Custom OAuth Client ID)",
+    "help": "https://developers.google.com/identity/protocols/oauth2/native-app"
+  },
+  {
+    "protocol": "onedrive",
+    "vendor": "china",
+    "description": "Microsoft 365 China (21Vianet)",
+    "defaultHostname": "microsoftgraph.chinacloudapi.cn",
+    "oauth": {
+      "authorizationUrl": "https://login.partner.microsoftonline.cn/common/oauth2/v2.0/authorize",
+      "tokenUrl": "https://login.partner.microsoftonline.cn/common/oauth2/v2.0/token"
+    },
+    "help": "https://learn.microsoft.com/graph/deployments"
+  }
+]

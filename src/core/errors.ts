@@ -110,6 +110,8 @@ export class BackendError extends Error {
 const ERRNO: Record<string, BackendErrorCode> = {
   ECONNREFUSED: 'connection-refused', ETIMEDOUT: 'connection-timeout', ESOCKETTIMEDOUT: 'connection-timeout',
   ECONNRESET: 'connection-lost', EPIPE: 'connection-lost', ECONNABORTED: 'connection-lost', ENETDOWN: 'connection-lost',
+  // Outgoing connections fail like this while the system has no free port left.
+  EADDRINUSE: 'connection-refused', EADDRNOTAVAIL: 'connection-refused',
   ENETUNREACH: 'connection-refused', EHOSTUNREACH: 'connection-refused', EHOSTDOWN: 'connection-refused',
   ENOTFOUND: 'resolve-failed', EAI_AGAIN: 'resolve-failed', EAI_FAIL: 'resolve-failed',
   ENOENT: 'local-not-found', EACCES: 'local-access-denied', EPERM: 'local-access-denied',

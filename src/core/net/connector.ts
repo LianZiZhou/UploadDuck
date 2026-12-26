@@ -69,7 +69,7 @@ export function createConnector(config: ConnectorOptions): Connector {
         const end = head.indexOf('\r\n\r\n')
         if (end < 0) { if (head.length > 65536) done(new Error('Invalid proxy response')); return }
         const status = /^HTTP\/1\.[01] (\d{3})/.exec(head.toString('latin1'))?.[1]
-        if (status !== '200') return done(new Error(status === '407' ? 'Proxy authentication required' : `Proxy refused the tunnel (${status ?? 'invalid response'})`))
+        if (!status?.startsWith('2')) return done(new Error(status === '407' ? 'Proxy authentication required' : `Proxy refused the tunnel (${status ?? 'invalid response'})`))
         const rest = head.subarray(end + 4)
         done()
         if (rest.length) socket.unshift(rest)
@@ -84,7 +84,8 @@ export function createConnector(config: ConnectorOptions): Connector {
     return new Promise((resolve, reject) => {
       const servername = t.servername ?? host
       const s = tls.connect({
-        socket, rejectUnauthorized: false,
+        // With a socket the host is only used to check the certificate, which can be issued for an address.
+        socket, host: servername, rejectUnauthorized: false,
         ...(net.isIP(servername) ? {} : { servername }),
         ...(t.alpn && { ALPNProtocols: t.alpn }),
         ...(t.pfx && { pfx: Buffer.from(t.pfx) }),
@@ -92,6 +93,8 @@ export function createConnector(config: ConnectorOptions): Connector {
         ...(t.minVersion && { minVersion: t.minVersion }),
         ...(t.session && { session: Buffer.from(t.session) }),
       })
+      // BoringSSL reports TLS 1.3 sessions only through this event, possibly while the trust prompt is open.
+      s.on('session', session => { s.getSession = () => session })
       const fail = (e: unknown) => { cleanup(); s.destroy(); reject(toBackendError(e, { fallback: 'ssl-failure' })) }
       const onAbort = () => fail(new BackendError('canceled'))
       const onClose = () => fail(new BackendError('connection-lost', 'Connection closed during TLS handshake'))
@@ -115,7 +118,10 @@ export function createConnector(config: ConnectorOptions): Connector {
   return {
     async connect(o) {
       const timeout = o.timeout ?? defaultTimeout
+      // Names come from bookmarks and servers; a proxy would read a line break as a new header.
+      if (/[\x00-\x20\x7f/?#@\\]/.test(o.host)) throw new BackendError('invalid-argument', 'The server name is not valid')
       const socket = await open(o, timeout)
+      if (o.signal?.aborted) { socket.destroy(); throw new BackendError('canceled') }
       socket.setNoDelay(true)
       socket.setKeepAlive(true, 30_000)
       return o.tls ? secure(socket, o.host, o.tls, timeout, o.signal) : socket

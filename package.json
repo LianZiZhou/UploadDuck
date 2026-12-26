@@ -22,7 +22,8 @@
     "test:e2e": "node scripts/build.mjs && playwright test -c test/e2e/playwright.config.ts",
     "cli": "node dist/cli.cjs",
     "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder"
+    "dist": "npm run build && electron-builder",
+    "licenses": "node scripts/licenses.mjs"
   },
   "dependencies": {
     "@napi-rs/keyring": "^2.1.3",
@@ -37,7 +38,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "socks": "^2.8.11",
-    "ssh2": "^2.0.0"
+    "ssh2": "2.0.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",

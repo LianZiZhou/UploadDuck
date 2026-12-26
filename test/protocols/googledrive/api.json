@@ -1,0 +1,995 @@
+{
+ "source": "Reduced from https://www.googleapis.com/discovery/v1/apis/drive/v3/rest",
+ "revision": "20261215",
+ "batchPath": "/batch/drive/v3",
+ "uploadPaths": {
+  "files.create": "/upload/drive/v3/files",
+  "files.update": "/upload/drive/v3/files/{fileId}"
+ },
+ "methods": {
+  "files.list": {
+   "method": "GET",
+   "path": "/drive/v3/files",
+   "response": "FileList",
+   "query": {
+    "driveId": {
+     "type": "string"
+    },
+    "spaces": {
+     "type": "string"
+    },
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "orderBy": {
+     "type": "string"
+    },
+    "includeLabels": {
+     "type": "string"
+    },
+    "pageToken": {
+     "type": "string"
+    },
+    "includeItemsFromAllDrives": {
+     "type": "boolean"
+    },
+    "corpora": {
+     "type": "string"
+    },
+    "includePermissionsForView": {
+     "type": "string"
+    },
+    "q": {
+     "type": "string"
+    },
+    "pageSize": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 1000
+    }
+   }
+  },
+  "files.get": {
+   "method": "GET",
+   "path": "/drive/v3/files/{fileId}",
+   "response": "File",
+   "query": {
+    "acknowledgeAbuse": {
+     "type": "boolean"
+    },
+    "includePermissionsForView": {
+     "type": "string"
+    },
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "includeLabels": {
+     "type": "string"
+    }
+   }
+  },
+  "files.create": {
+   "method": "POST",
+   "path": "/drive/v3/files",
+   "request": "File",
+   "response": "File",
+   "query": {
+    "includePermissionsForView": {
+     "type": "string"
+    },
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "ignoreDefaultVisibility": {
+     "type": "boolean"
+    },
+    "useContentAsIndexableText": {
+     "type": "boolean"
+    },
+    "ocrLanguage": {
+     "type": "string"
+    },
+    "keepRevisionForever": {
+     "type": "boolean"
+    },
+    "includeLabels": {
+     "type": "string"
+    }
+   }
+  },
+  "files.update": {
+   "method": "PATCH",
+   "path": "/drive/v3/files/{fileId}",
+   "request": "File",
+   "response": "File",
+   "query": {
+    "removeParents": {
+     "type": "string"
+    },
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "ocrLanguage": {
+     "type": "string"
+    },
+    "useContentAsIndexableText": {
+     "type": "boolean"
+    },
+    "addParents": {
+     "type": "string"
+    },
+    "keepRevisionForever": {
+     "type": "boolean"
+    },
+    "includeLabels": {
+     "type": "string"
+    },
+    "includePermissionsForView": {
+     "type": "string"
+    }
+   }
+  },
+  "files.copy": {
+   "method": "POST",
+   "path": "/drive/v3/files/{fileId}/copy",
+   "request": "File",
+   "response": "File",
+   "query": {
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "ocrLanguage": {
+     "type": "string"
+    },
+    "includeLabels": {
+     "type": "string"
+    },
+    "ignoreDefaultVisibility": {
+     "type": "boolean"
+    },
+    "copyComments": {
+     "type": "boolean"
+    },
+    "includePermissionsForView": {
+     "type": "string"
+    },
+    "keepRevisionForever": {
+     "type": "boolean"
+    }
+   }
+  },
+  "files.delete": {
+   "method": "DELETE",
+   "path": "/drive/v3/files/{fileId}",
+   "query": {
+    "supportsAllDrives": {
+     "type": "boolean"
+    }
+   }
+  },
+  "files.export": {
+   "method": "GET",
+   "path": "/drive/v3/files/{fileId}/export",
+   "query": {
+    "mimeType": {
+     "type": "string",
+     "required": true
+    }
+   }
+  },
+  "drives.list": {
+   "method": "GET",
+   "path": "/drive/v3/drives",
+   "response": "DriveList",
+   "query": {
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    },
+    "pageToken": {
+     "type": "string"
+    },
+    "q": {
+     "type": "string"
+    },
+    "pageSize": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    }
+   }
+  },
+  "drives.get": {
+   "method": "GET",
+   "path": "/drive/v3/drives/{driveId}",
+   "response": "Drive",
+   "query": {
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    }
+   }
+  },
+  "drives.create": {
+   "method": "POST",
+   "path": "/drive/v3/drives",
+   "request": "Drive",
+   "response": "Drive",
+   "query": {
+    "requestId": {
+     "type": "string",
+     "required": true
+    }
+   }
+  },
+  "drives.update": {
+   "method": "PATCH",
+   "path": "/drive/v3/drives/{driveId}",
+   "request": "Drive",
+   "response": "Drive",
+   "query": {
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    }
+   }
+  },
+  "drives.delete": {
+   "method": "DELETE",
+   "path": "/drive/v3/drives/{driveId}",
+   "query": {
+    "allowItemDeletion": {
+     "type": "boolean"
+    },
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    }
+   }
+  },
+  "revisions.list": {
+   "method": "GET",
+   "path": "/drive/v3/files/{fileId}/revisions",
+   "response": "RevisionList",
+   "query": {
+    "pageToken": {
+     "type": "string"
+    },
+    "pageSize": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 1000
+    }
+   }
+  },
+  "revisions.get": {
+   "method": "GET",
+   "path": "/drive/v3/files/{fileId}/revisions/{revisionId}",
+   "response": "Revision",
+   "query": {
+    "acknowledgeAbuse": {
+     "type": "boolean"
+    }
+   }
+  },
+  "revisions.delete": {
+   "method": "DELETE",
+   "path": "/drive/v3/files/{fileId}/revisions/{revisionId}",
+   "query": {}
+  },
+  "permissions.list": {
+   "method": "GET",
+   "path": "/drive/v3/files/{fileId}/permissions",
+   "response": "PermissionList",
+   "query": {
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "includePermissionsForView": {
+     "type": "string"
+    },
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    },
+    "pageToken": {
+     "type": "string"
+    },
+    "pageSize": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100
+    }
+   }
+  },
+  "permissions.create": {
+   "method": "POST",
+   "path": "/drive/v3/files/{fileId}/permissions",
+   "request": "Permission",
+   "response": "Permission",
+   "query": {
+    "emailMessage": {
+     "type": "string"
+    },
+    "transferOwnership": {
+     "type": "boolean"
+    },
+    "supportsAllDrives": {
+     "type": "boolean"
+    },
+    "useDomainAdminAccess": {
+     "type": "boolean"
+    },
+    "sendNotificationEmail": {
+     "type": "boolean"
+    },
+    "moveToNewOwnersRoot": {
+     "type": "boolean"
+    }
+   }
+  },
+  "about.get": {
+   "method": "GET",
+   "path": "/drive/v3/about",
+   "response": "About",
+   "query": {}
+  }
+ },
+ "schemas": {
+  "File": {
+   "appProperties": {},
+   "headRevisionId": {
+    "output": true
+   },
+   "mimeType": {},
+   "sha256Checksum": {
+    "output": true
+   },
+   "contentHints": {
+    "properties": {
+     "indexableText": {},
+     "thumbnail": {
+      "properties": {
+       "mimeType": {},
+       "image": {}
+      }
+     }
+    }
+   },
+   "ownedByMe": {
+    "output": true
+   },
+   "fullFileExtension": {
+    "output": true
+   },
+   "hasThumbnail": {
+    "output": true
+   },
+   "iconLink": {
+    "output": true
+   },
+   "trashedTime": {},
+   "sharingUser": {
+    "output": true,
+    "ref": "User"
+   },
+   "shortcutDetails": {
+    "properties": {
+     "targetResourceKey": {
+      "output": true
+     },
+     "targetUrl": {
+      "output": true
+     },
+     "targetId": {},
+     "targetMimeType": {
+      "output": true
+     }
+    }
+   },
+   "description": {},
+   "sharedWithMeTime": {},
+   "thumbnailVersion": {
+    "output": true
+   },
+   "createdTime": {},
+   "originalFilename": {},
+   "fileExtension": {
+    "output": true
+   },
+   "labelInfo": {
+    "properties": {
+     "labels": {
+      "output": true,
+      "ref": "Label"
+     }
+    }
+   },
+   "parents": {},
+   "shared": {
+    "output": true
+   },
+   "copyRequiresWriterPermission": {},
+   "imageMediaMetadata": {
+    "output": true,
+    "properties": {
+     "meteringMode": {
+      "output": true
+     },
+     "width": {
+      "output": true
+     },
+     "cameraMake": {
+      "output": true
+     },
+     "time": {
+      "output": true
+     },
+     "height": {
+      "output": true
+     },
+     "cameraModel": {
+      "output": true
+     },
+     "lens": {
+      "output": true
+     },
+     "focalLength": {
+      "output": true
+     },
+     "colorSpace": {
+      "output": true
+     },
+     "rotation": {
+      "output": true
+     },
+     "exposureTime": {
+      "output": true
+     },
+     "sensor": {
+      "output": true
+     },
+     "aperture": {
+      "output": true
+     },
+     "whiteBalance": {
+      "output": true
+     },
+     "subjectDistance": {
+      "output": true
+     },
+     "maxApertureValue": {
+      "output": true
+     },
+     "flashUsed": {
+      "output": true
+     },
+     "exposureBias": {
+      "output": true
+     },
+     "location": {
+      "output": true,
+      "properties": {
+       "latitude": {
+        "output": true
+       },
+       "longitude": {
+        "output": true
+       },
+       "altitude": {
+        "output": true
+       }
+      }
+     },
+     "exposureMode": {
+      "output": true
+     },
+     "isoSpeed": {
+      "output": true
+     }
+    }
+   },
+   "permissionIds": {
+    "output": true
+   },
+   "driveId": {
+    "output": true
+   },
+   "spaces": {
+    "output": true
+   },
+   "linkShareMetadata": {
+    "properties": {
+     "securityUpdateEnabled": {
+      "output": true
+     },
+     "securityUpdateEligible": {
+      "output": true
+     }
+    }
+   },
+   "size": {
+    "output": true
+   },
+   "resourceKey": {
+    "output": true
+   },
+   "videoMediaMetadata": {
+    "output": true,
+    "properties": {
+     "durationMillis": {
+      "output": true
+     },
+     "width": {
+      "output": true
+     },
+     "height": {
+      "output": true
+     }
+    }
+   },
+   "webContentLink": {
+    "output": true
+   },
+   "modifiedTime": {},
+   "contentRestrictions": {
+    "ref": "ContentRestriction"
+   },
+   "modifiedByMeTime": {},
+   "teamDriveId": {
+    "output": true
+   },
+   "exportLinks": {
+    "output": true
+   },
+   "lastModifyingUser": {
+    "output": true,
+    "ref": "User"
+   },
+   "writersCanShare": {},
+   "capabilities": {
+    "output": true,
+    "properties": {
+     "canTrashChildren": {
+      "output": true
+     },
+     "canChangeViewersCanCopyContent": {
+      "output": true
+     },
+     "canCopy": {
+      "output": true
+     },
+     "canListChildren": {
+      "output": true
+     },
+     "canShare": {
+      "output": true
+     },
+     "canRemoveContentRestriction": {
+      "output": true
+     },
+     "canStartApproval": {},
+     "canMoveItemIntoTeamDrive": {
+      "output": true
+     },
+     "canMoveItemOutOfDrive": {
+      "output": true
+     },
+     "canChangeSecurityUpdateEnabled": {
+      "output": true
+     },
+     "canMoveTeamDriveItem": {
+      "output": true
+     },
+     "canComment": {
+      "output": true
+     },
+     "canAddFolderFromAnotherDrive": {
+      "output": true
+     },
+     "canModifyOwnerContentRestriction": {
+      "output": true
+     },
+     "canReadDrive": {
+      "output": true
+     },
+     "canEdit": {
+      "output": true
+     },
+     "canMoveChildrenOutOfDrive": {
+      "output": true
+     },
+     "canModifyEditorContentRestriction": {
+      "output": true
+     },
+     "canAcceptOwnership": {
+      "output": true
+     },
+     "canMoveChildrenWithinTeamDrive": {
+      "output": true
+     },
+     "canUntrash": {
+      "output": true
+     },
+     "canModifyLabels": {
+      "output": true
+     },
+     "canMoveChildrenOutOfTeamDrive": {
+      "output": true
+     },
+     "canAccessViaGenAi": {},
+     "canDelete": {
+      "output": true
+     },
+     "canRemoveMyDriveParent": {
+      "output": true
+     },
+     "canMoveItemWithinDrive": {
+      "output": true
+     },
+     "canDownload": {
+      "output": true
+     },
+     "canMoveItemWithinTeamDrive": {
+      "output": true
+     },
+     "canChangeItemDownloadRestriction": {
+      "output": true
+     },
+     "canRename": {
+      "output": true
+     },
+     "canDisableInheritedPermissions": {},
+     "canReadRevisions": {
+      "output": true
+     },
+     "canDeleteChildren": {
+      "output": true
+     },
+     "canTrash": {
+      "output": true
+     },
+     "canAddMyDriveParent": {
+      "output": true
+     },
+     "canReadTeamDrive": {
+      "output": true
+     },
+     "canRemoveChildren": {
+      "output": true
+     },
+     "canEnableInheritedPermissions": {},
+     "canMoveChildrenWithinDrive": {
+      "output": true
+     },
+     "canReadLabels": {
+      "output": true
+     },
+     "canAddChildren": {
+      "output": true
+     },
+     "canModifyContent": {
+      "output": true
+     },
+     "canChangeCopyRequiresWriterPermission": {
+      "output": true
+     },
+     "canModifyContentRestriction": {
+      "output": true
+     },
+     "canMoveItemOutOfTeamDrive": {
+      "output": true
+     }
+    }
+   },
+   "permissions": {
+    "output": true,
+    "ref": "Permission"
+   },
+   "trashingUser": {
+    "output": true,
+    "ref": "User"
+   },
+   "id": {},
+   "md5Checksum": {
+    "output": true
+   },
+   "kind": {
+    "output": true
+   },
+   "owners": {
+    "output": true,
+    "ref": "User"
+   },
+   "trashed": {},
+   "folderColorRgb": {},
+   "name": {},
+   "hasAugmentedPermissions": {
+    "output": true
+   },
+   "clientEncryptionDetails": {
+    "ref": "ClientEncryptionDetails"
+   },
+   "viewedByMe": {
+    "output": true
+   },
+   "explicitlyTrashed": {
+    "output": true
+   },
+   "viewedByMeTime": {},
+   "starred": {},
+   "downloadRestrictions": {
+    "ref": "DownloadRestrictionsMetadata"
+   },
+   "modifiedByMe": {
+    "output": true
+   },
+   "isAppAuthorized": {
+    "output": true
+   },
+   "thumbnailLink": {
+    "output": true
+   },
+   "inheritedPermissionsDisabled": {},
+   "quotaBytesUsed": {
+    "output": true
+   },
+   "properties": {},
+   "webViewLink": {
+    "output": true
+   },
+   "sha1Checksum": {
+    "output": true
+   },
+   "viewersCanCopyContent": {},
+   "version": {
+    "output": true
+   }
+  },
+  "FileList": {
+   "files": {
+    "ref": "File"
+   },
+   "incompleteSearch": {},
+   "kind": {},
+   "nextPageToken": {}
+  },
+  "Drive": {
+   "colorRgb": {},
+   "capabilities": {
+    "properties": {
+     "canDeleteDrive": {
+      "output": true
+     },
+     "canDeleteChildren": {
+      "output": true
+     },
+     "canShare": {
+      "output": true
+     },
+     "canAddChildren": {
+      "output": true
+     },
+     "canEdit": {
+      "output": true
+     },
+     "canRename": {
+      "output": true
+     },
+     "canRenameDrive": {
+      "output": true
+     },
+     "canChangeCopyRequiresWriterPermissionRestriction": {
+      "output": true
+     },
+     "canManageMembers": {
+      "output": true
+     },
+     "canResetDriveRestrictions": {
+      "output": true
+     },
+     "canComment": {
+      "output": true
+     },
+     "canCopy": {
+      "output": true
+     },
+     "canDownload": {
+      "output": true
+     },
+     "canChangeSharingFoldersRequiresOrganizerPermissionRestriction": {
+      "output": true
+     },
+     "canTrashChildren": {
+      "output": true
+     },
+     "canChangeDomainUsersOnlyRestriction": {
+      "output": true
+     },
+     "canChangeDriveBackground": {
+      "output": true
+     },
+     "canChangeDriveMembersOnlyRestriction": {
+      "output": true
+     },
+     "canReadRevisions": {
+      "output": true
+     },
+     "canListChildren": {
+      "output": true
+     },
+     "canChangeDownloadRestriction": {
+      "output": true
+     }
+    }
+   },
+   "orgUnitId": {
+    "output": true
+   },
+   "restrictions": {
+    "properties": {
+     "sharingFoldersRequiresOrganizerPermission": {},
+     "downloadRestriction": {
+      "ref": "DownloadRestriction"
+     },
+     "copyRequiresWriterPermission": {},
+     "driveMembersOnly": {},
+     "adminManagedRestrictions": {},
+     "domainUsersOnly": {}
+    }
+   },
+   "createdTime": {},
+   "themeId": {},
+   "name": {},
+   "backgroundImageLink": {
+    "output": true
+   },
+   "backgroundImageFile": {
+    "properties": {
+     "id": {},
+     "xCoordinate": {},
+     "width": {},
+     "yCoordinate": {}
+    }
+   },
+   "kind": {
+    "output": true
+   },
+   "hidden": {},
+   "id": {
+    "output": true
+   }
+  },
+  "DriveList": {
+   "nextPageToken": {},
+   "drives": {
+    "ref": "Drive"
+   },
+   "kind": {}
+  },
+  "Revision": {
+   "mimeType": {
+    "output": true
+   },
+   "publishedOutsideDomain": {},
+   "size": {
+    "output": true
+   },
+   "kind": {
+    "output": true
+   },
+   "publishedLink": {
+    "output": true
+   },
+   "lastModifyingUser": {
+    "output": true,
+    "ref": "User"
+   },
+   "id": {
+    "output": true
+   },
+   "modifiedTime": {},
+   "published": {},
+   "md5Checksum": {
+    "output": true
+   },
+   "publishAuto": {},
+   "originalFilename": {
+    "output": true
+   },
+   "exportLinks": {
+    "output": true
+   },
+   "keepForever": {}
+  },
+  "RevisionList": {
+   "kind": {},
+   "revisions": {
+    "ref": "Revision"
+   },
+   "nextPageToken": {}
+  },
+  "Permission": {
+   "permissionDetails": {
+    "output": true
+   },
+   "emailAddress": {
+    "output": true
+   },
+   "id": {
+    "output": true
+   },
+   "kind": {
+    "output": true
+   },
+   "photoLink": {
+    "output": true
+   },
+   "type": {},
+   "role": {},
+   "domain": {
+    "output": true
+   },
+   "inheritedPermissionsDisabled": {},
+   "pendingOwner": {},
+   "expirationTime": {},
+   "displayName": {
+    "output": true
+   },
+   "teamDrivePermissionDetails": {
+    "output": true
+   },
+   "allowFileDiscovery": {},
+   "deleted": {
+    "output": true
+   },
+   "view": {}
+  },
+  "PermissionList": {
+   "kind": {},
+   "nextPageToken": {},
+   "permissions": {
+    "ref": "Permission"
+   }
+  },
+  "About": {
+   "storageQuota": {
+    "properties": {
+     "limit": {},
+     "usageInDriveTrash": {},
+     "usage": {},
+     "usageInDrive": {}
+    }
+   },
+   "importFormats": {},
+   "exportFormats": {},
+   "canCreateTeamDrives": {},
+   "driveThemes": {},
+   "folderColorPalette": {},
+   "maxUploadSize": {},
+   "appInstalled": {},
+   "canCreateDrives": {},
+   "kind": {},
+   "teamDriveThemes": {},
+   "user": {
+    "ref": "User"
+   },
+   "maxImportSizes": {}
+  },
+  "User": {
+   "photoLink": {
+    "output": true
+   },
+   "displayName": {
+    "output": true
+   },
+   "kind": {
+    "output": true
+   },
+   "emailAddress": {
+    "output": true
+   },
+   "permissionId": {
+    "output": true
+   },
+   "me": {
+    "output": true
+   }
+  }
+ }
+}

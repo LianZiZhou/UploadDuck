@@ -1,0 +1,251 @@
+import type { OptionReader, PathRef } from '../../core/contracts/index.ts'
+import { BackendError } from '../../core/errors.ts'
+import { basename, dirname } from '../../core/util/paths.ts'
+import { DRIVES, FILES, isNotFound, quote } from './api.ts'
+import type { DriveApi } from './api.ts'
+import type { DriveCache } from './cache.ts'
+import { documentViews } from './documents.ts'
+import type { DocumentView } from './documents.ts'
+import { storedNames, toName, toSegment } from './names.ts'
+import { FILE_FIELDS, FOLDER, SHORTCUT } from './types.ts'
+import type { DriveFile, SharedDrive } from './types.ts'
+
+export const MY_DRIVE = '/My Drive'
+export const SHARED_WITH_ME = '/Shared with me'
+export const SHARED_DRIVES = '/Shared Drives'
+export const TRASH = '/Trash'
+
+export type Area = 'root' | 'mydrive' | 'shared' | 'drives' | 'trash'
+const AREAS: Record<string, Area> = { [MY_DRIVE]: 'mydrive', [SHARED_WITH_ME]: 'shared', [SHARED_DRIVES]: 'drives', [TRASH]: 'trash' }
+
+/** Top-level folder that `path` belongs to and the number of its segments. */
+export function placeOf(path: string): { area: Area; depth: number } {
+  if (path === '/') return { area: 'root', depth: 0 }
+  const parts = path.split('/')
+  const area = AREAS['/' + parts[1]]
+  if (!area) throw new BackendError('not-found', undefined, { path })
+  return { area, depth: parts.length - 1 }
+}
+/** The root and the folders in it exist only in this client. */
+export const isFixed = (path: string): boolean => path.split('/').length <= 2
+export const isSharedDrive = (path: string): boolean => path.startsWith(SHARED_DRIVES + '/') && path.split('/').length === 3
+export const inTrash = (path: string): boolean => path.startsWith(TRASH + '/')
+
+type Corpus = Record<string, string | boolean>
+/** Items of shared drives are only found reliably when the drive is named. */
+export const corpusOf = (file: { driveId?: string }): Corpus =>
+  file.driveId ? { corpora: 'drive', driveId: file.driveId, includeItemsFromAllDrives: true } : { corpora: 'user', includeItemsFromAllDrives: true }
+
+/** Every shared drive the user is a member of, and My Drive. */
+export const EVERYWHERE: Corpus = { corpora: 'allDrives', includeItemsFromAllDrives: true }
+
+/** A query, the folders it mentions, and a condition that the query language cannot express. */
+export interface Scope { q: string; corpus: Corpus; ids?: string[]; accept?(file: DriveFile): boolean }
+
+export const DRIVE_FIELDS = 'id,name,createdTime,hidden,capabilities(canAddChildren,canListChildren)'
+
+/** Maps paths to Drive ids. */
+export class DriveTree {
+  readonly api: DriveApi
+  readonly cache: DriveCache
+  readonly options: OptionReader
+  readonly viewOf: (mimeType: string) => DocumentView | undefined
+  /** Top folder of My Drive with its real id, which is what `parents` contains. */
+  readonly root: DriveFile
+
+  constructor(api: DriveApi, cache: DriveCache, options: OptionReader, root: DriveFile) {
+    this.api = api
+    this.root = root
+    this.cache = cache
+    this.options = options
+    this.viewOf = documentViews(options)
+  }
+
+  async get(id: string, signal?: AbortSignal): Promise<DriveFile> {
+    const file = await this.api.json<DriveFile>({ url: `${FILES}/${encodeURIComponent(id)}`, query: { fields: FILE_FIELDS, supportsAllDrives: true }, ids: [id], ...(signal && { signal }) })
+    this.cache.keep(file)
+    return file
+  }
+
+  /** Pages of files matching a query. */
+  async *files(scope: Scope, signal?: AbortSignal): AsyncGenerator<DriveFile[]> {
+    const { q, corpus, ids, accept } = scope
+    const pageSize = Math.min(1000, Math.max(1, Math.trunc(this.options.getNumber('googledrive.list.limit', 1000))))
+    const pages = this.api.pages<DriveFile>('files', FILE_FIELDS, { url: FILES, query: { q, pageSize, supportsAllDrives: true, ...corpus }, ...(ids && { ids }), ...(signal && { signal }) })
+    for await (const page of pages) {
+      for (const file of page) this.cache.keep(file)
+      yield accept ? page.filter(accept) : page
+    }
+  }
+
+  /** Pages of files in the folder at `ref`, optionally only those that match `condition`. */
+  async *children(ref: PathRef, signal?: AbortSignal, condition?: string): AsyncGenerator<DriveFile[]> {
+    const remembered = ref.fileId === undefined && this.cache.recent(ref.path) !== undefined
+    let started = false
+    try {
+      for await (const page of this.#children(ref, signal, condition)) { started = true; yield page }
+    } catch (e) {
+      // Somebody else has replaced the folder since its id was looked up.
+      if (started || !remembered || !isNotFound(e)) throw e
+      this.cache.forget(ref.path)
+      yield* this.#children(ref, signal, condition)
+    }
+  }
+
+  async *#children(ref: PathRef, signal: AbortSignal | undefined, condition: string | undefined): AsyncGenerator<DriveFile[]> {
+    const scope = await this.#contents(ref, signal)
+    yield* this.files(condition ? { ...scope, q: `${scope.q} and (${condition})` } : scope, signal)
+  }
+
+  async drives(signal?: AbortSignal): Promise<SharedDrive[]> {
+    const drives: SharedDrive[] = []
+    for await (const page of this.api.pages<SharedDrive>('drives', DRIVE_FIELDS, { url: DRIVES, query: { pageSize: 100 }, ...(signal && { signal }) })) drives.push(...page)
+    return drives
+  }
+
+  /** Name shown for a file: Google documents get the extension of the format they are read in. */
+  title(file: DriveFile): string {
+    const extension = this.#view(file)?.extension
+    return extension === undefined || file.name.toLowerCase().endsWith('.' + extension) ? file.name : `${file.name}.${extension}`
+  }
+  segment(file: DriveFile): string { return toSegment(this.title(file)) }
+  /** Name to store so that `file` appears as `segment`. */
+  nameFor(file: DriveFile, segment: string): string {
+    if (segment === this.segment(file)) return file.name
+    const suffix = this.#view(file) && '.' + this.#view(file)!.extension
+    return toName(suffix && segment.length > suffix.length && segment.toLowerCase().endsWith(suffix) ? segment.slice(0, -suffix.length) : segment)
+  }
+  #view(file: DriveFile): DocumentView | undefined { return this.viewOf(file.mimeType === SHORTCUT ? file.shortcutDetails?.targetMimeType ?? '' : file.mimeType) }
+
+  /** The item at `ref`, shortcuts not followed. Rejects with `not-found`. `cached` accepts remembered properties. */
+  async find(ref: PathRef, signal?: AbortSignal, cached = false): Promise<DriveFile> {
+    const { area, depth } = placeOf(ref.path)
+    if (depth === 1 && area === 'mydrive') return this.root
+    if (depth < 2) throw new BackendError('unsupported', 'This is only possible in My Drive or in a shared drive', { path: ref.path })
+    if (isSharedDrive(ref.path)) return this.#sharedDrive(ref, signal)
+    if (ref.fileId !== undefined) return (cached ? this.cache.file(ref.fileId) : undefined) ?? this.get(ref.fileId, signal)
+    const found = await this.lookup(ref, signal)
+    if (!found.length) throw new BackendError('not-found', undefined, { path: ref.path })
+    return this.#choose(ref, found)
+  }
+
+  /** Items named like the last segment of `ref`; Drive allows several in one folder. */
+  async lookup(ref: PathRef, signal?: AbortSignal): Promise<DriveFile[]> {
+    const segment = basename(ref.path)
+    const wanted = segment.normalize('NFC')
+    // Stored names are compared again, because the `=` operator ignores case.
+    const names = storedNames(segment, this.#extensions).map(name => `name = ${quote(name)}`).join(' or ')
+    const found: DriveFile[] = []
+    for await (const page of this.children({ path: dirname(ref.path), type: 'directory' }, signal, names)) found.push(...page.filter(f => this.segment(f).normalize('NFC') === wanted))
+    if (!found.length) {
+      const file = await this.#lagging(ref, signal)
+      if (file) found.push(file)
+    }
+    return found
+  }
+
+  /** Lists can be a little behind. A file that was just stored here is still available by its id. */
+  async #lagging(ref: PathRef, signal?: AbortSignal): Promise<DriveFile | undefined> {
+    const id = this.cache.last(ref.path)
+    const parent = dirname(ref.path)
+    if (id === undefined || (isFixed(parent) && parent !== MY_DRIVE)) return undefined
+    const file = await this.get(id, signal).catch((e: unknown) => { if (isNotFound(e)) return undefined; throw e })
+    if (!file || Boolean(file.trashed) !== inTrash(ref.path) || this.segment(file) !== basename(ref.path)) return undefined
+    return file.parents?.[0] === (await this.folder({ path: parent, type: 'directory' }, signal)).id ? file : undefined
+  }
+
+  /**
+   * What an operation that writes to `ref` would replace. A `fileId` counts only while the file still has that name, so that
+   * a reference derived from another file cannot hit the wrong one.
+   */
+  async occupant(ref: PathRef, signal?: AbortSignal, self?: string): Promise<DriveFile | undefined> {
+    if (ref.fileId !== undefined && ref.fileId !== self) {
+      const file = await this.get(ref.fileId, signal).catch((e: unknown) => { if (isNotFound(e)) return undefined; throw e })
+      if (file && !file.trashed && this.segment(file).normalize('NFC') === basename(ref.path).normalize('NFC')) return file
+    }
+    const found = (await this.lookup(ref, signal)).filter(f => f.id !== self)
+    return found.length ? this.#choose(ref, found) : undefined
+  }
+
+  /** Rejects places in which neither files nor folders can be created. */
+  checkWritable(ref: PathRef): void {
+    if (isFixed(ref.path) || inTrash(ref.path) || dirname(ref.path) === SHARED_WITH_ME || isSharedDrive(ref.path)) {
+      throw new BackendError('access-denied', 'Files and folders can only be created in My Drive and in shared drives')
+    }
+  }
+
+  /** Folder that contains or will contain `ref`. */
+  parent(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> { return this.folder({ path: dirname(ref.path), type: 'directory' }, signal) }
+
+  /** Folder at `ref` with shortcuts followed; cached. */
+  async folder(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> {
+    const recent = ref.fileId === undefined ? this.cache.recent(ref.path) : undefined
+    // A file with the same name may have been used in the meantime.
+    const found = recent?.mimeType === FOLDER || recent?.mimeType === SHORTCUT ? recent : await this.find(ref, signal, true)
+    const folder = await this.follow(found, signal)
+    if (folder.mimeType !== FOLDER) throw new BackendError('not-found', 'This is not a folder', { path: ref.path })
+    this.cache.remember(ref.path, found.id)
+    return folder
+  }
+
+  /** Target of a shortcut, or the file itself. */
+  async follow(file: DriveFile, signal?: AbortSignal): Promise<DriveFile> {
+    if (file.mimeType !== SHORTCUT) return file
+    const id = file.shortcutDetails?.targetId
+    const known = id === undefined ? undefined : this.cache.file(id)
+    if (known) return known
+    try {
+      if (id !== undefined) return await this.get(id, signal)
+    } catch (e) {
+      if (!isNotFound(e)) throw e
+    }
+    throw new BackendError('not-found', 'The target of the shortcut does not exist or is not shared with you anymore')
+  }
+
+  /** Current properties of the targets of all shortcuts in `files`, by id. Broken ones are missing. */
+  async targets(files: DriveFile[], signal?: AbortSignal): Promise<Map<string, DriveFile>> {
+    const ids = [...new Set(files.flatMap(f => f.mimeType === SHORTCUT && f.shortcutDetails?.targetId ? [f.shortcutDetails.targetId] : []))]
+    return this.getAll(ids, signal)
+  }
+
+  /** Properties of many files, by id. Files that are gone or not accessible are missing. */
+  async getAll(ids: string[], signal?: AbortSignal): Promise<Map<string, DriveFile>> {
+    const found = new Map<string, DriveFile>()
+    const results = await this.api.batch<DriveFile>(ids.map(id => ({ method: 'GET', url: `${FILES}/${encodeURIComponent(id)}`, query: { fields: FILE_FIELDS, supportsAllDrives: true }, ids: [id] })), signal)
+    for (const [i, { value, error }] of results.entries()) {
+      if (value) { this.cache.keep(value); found.set(ids[i]!, value) } else if (error && error.code !== 'not-found' && error.code !== 'access-denied') throw error
+    }
+    return found
+  }
+
+  async #contents(ref: PathRef, signal?: AbortSignal): Promise<Scope> {
+    if (ref.path === SHARED_WITH_ME) return { q: 'sharedWithMe = true and trashed = false', corpus: corpusOf({}) }
+    // Contents of trashed folders are trashed as well, but not explicitly. Files of others stay visible in their trash.
+    if (ref.path === TRASH) return { q: 'trashed = true', corpus: EVERYWHERE, accept: f => f.explicitlyTrashed !== false && (f.driveId !== undefined || f.ownedByMe !== false) }
+    const folder = await this.folder(ref, signal)
+    return { q: `${quote(folder.id)} in parents and trashed = ${inTrash(ref.path)}`, corpus: corpusOf(folder), ids: [folder.id] }
+  }
+
+  async #sharedDrive(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> {
+    const segment = basename(ref.path)
+    const id = ref.fileId ?? this.cache.recent(ref.path)?.id ?? (await this.drives(signal)).find(d => toSegment(d.name) === segment)?.id
+    if (id === undefined) throw new BackendError('not-found', undefined, { path: ref.path })
+    // A shared drive has the same id as its top folder.
+    const folder: DriveFile = { id, name: toName(segment), mimeType: FOLDER, driveId: id }
+    this.cache.keep(folder)
+    return folder
+  }
+
+  /** Among files with the same name the requested type, then the one used last, then the newest. */
+  #choose(ref: PathRef, files: DriveFile[]): DriveFile {
+    const last = this.cache.last(ref.path)
+    const exact = basename(ref.path)
+    const rank = (f: DriveFile): number => (this.segment(f) === exact ? 4 : 0) + ((f.mimeType === FOLDER) === (ref.type !== 'file') ? 2 : 0) + (f.id === last ? 1 : 0)
+    return files.reduce((best, f) => rank(f) > rank(best) || (rank(f) === rank(best) && (f.modifiedTime ?? '') > (best.modifiedTime ?? '')) ? f : best)
+  }
+
+  /** Extensions that may have been added to the name of a Google document. */
+  get #extensions(): string[] {
+    return ['document', 'spreadsheet', 'presentation', 'drawing', 'script', 'form'].map(type => this.viewOf(`application/vnd.google-apps.${type}`)!.extension)
+  }
+}

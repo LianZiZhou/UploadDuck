@@ -1,0 +1,45 @@
+{
+  "source": "Keys generated with puttygen, from the tests of https://github.com/kayrus/putty (Apache License 2.0)",
+  "keys": [
+    {
+      "command": "puttygen -t rsa -b 512 -C \"a@b\" -o pass.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 2\nAAAAB3NzaC1yc2EAAAABJQAAAEEAorCK9W8rDXirgPGwRLXZOQYlASsqjMQ2t9xQ\nk1Aw+f8JJ7qYaFEwpcWGWf/br3n83FIl18r3AIIIU/WjiUIlbw==\nPrivate-Lines: 4\nZJsVbNlwaPjIrs9KiYIWTaBXifB7jJH6CdADEd5DV2jhQk+xi5PWdNf1uLnlAPpE\n0OvpMjU66gTsjuirmyi53nRFtqoCjjm7waf3x9lbNDoVUhWTV+JK4NTR2T0nnjnO\nD51wcjdd2aEcpvif7LNSksRJZkJuMJVt2o68SDM4kQlQivc9lBf3HR8t3yxxjNV2\nlmHm9dFVUGKo7nh/eyWzo1AibICdfMnc4pc69FstgM5Nuetl1Lq157XFvKKZyisd\nPrivate-MAC: 7f8e59f1f2268600076dbdef55c6acb91c6c1578"
+    },
+    {
+      "command": "puttygen -t dsa -b 2048 -C \"a@b\" -o pass.dsa.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ssh-dss\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 18\nAAAAB3NzaC1kc3MAAAEBAMLTkybOY3kUIdFXaZq2osYuxwaqYum65goAUvZmanCG\nMim9TRNCw+DA+MiZduKgBcXPuTFZyVNkDDodWW6KhHgT3sMHsIA5Mh9XvyrtQKvv\n1yOGeHUOwjxohQQm5NVr5CQcpkyd3x8bHcaiFEaTZDuw7GksbW2lsa4lyv0GFUc8\n9gaLDMC9ipOwFER2pP7AlIg9qj5Qgrj2z/KkZQGVPObae2L+oqkfwD8rX5cHWzie\nARxQDfVhOagF32Jaxt4+QODGD00cN1oCRtkOUD5HPy96HvOx0xwhDrAU9YQPgl2q\nSaB3Bq6s2C+9Dn01ugQ7ik99cDhFp2HefwUcCGqb8zMAAAAVAOXfaExPDDBbC0JB\n0JQpnyRyfTcBAAABAFKVIBswBAA845IZ8fuMcA8JXzLbJqq5IyYL5P9nDNZFMbSm\n5pJbpV5msnYfJBgeFhX4buXbve7ehctIpVgkShWIIMgT5mKQv6BvaOchkIFwKdQE\ndypPmJOgSCiij3000TVzky4A6KZZI7+XtC+rtjnDjuk6v2dn4hVa2khW/Adr/eHU\nRCDfez1bJobglBs9xtYIOmw1xZzaRQi1nKBUimfxFEGMRinhCss+1qh73K6HRvTC\n9kEgJ4Lrn6NJQFtlFB4P2PEcqfKp3EsbGGlV52XLIv5fHvtt2xR24k2oebcS2fq+\ndXEg5Sg9AnOY7t3KwMWrv+2KRC7XGh+55+pfOdMAAAEBAKplqzkQyLR+55/DJC9s\nJeAsBHhws+xCLkX1waKCrCVjkhsz35WrEGIgsboJ2I9KIZO3be7XReyMLMEAcBBf\nf0RZ6ZlsbqPByoOBYUdahlwLc/m71pUs6X6yLv9MLW46BTmTneZRGtLTdK2ouSbW\nq1gbY2p8dnR2TrCThmde+2U4RzFvI30Layu1Amst6kt9Zcz3eV+lxpR7vNFgq4kB\n2QgVgh8e7keg1ebzl0nRBk4+kFZhLOT5nY4aJ1TRiD4TGuSugBQSfRW60LOf4R28\naWxu7A5Jbsm8fATR3N0bWgOQWc4cRC7t3mb0Xrt2bW2amcWEkZF57uV5Ldv7aKAK\nMXs=\nPrivate-Lines: 1\nIcDcTw/elt2xwgWoweaz0wb4mHVCLc3w64YXc8hxouE=\nPrivate-MAC: 30b6587e0f0e4baf38895408d5d6c903add96816"
+    },
+    {
+      "command": "puttygen -t ecdsa -b 256 -C \"a@b\" -o pass.ecdsa.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ecdsa-sha2-nistp256\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 3\nAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGascQ2IAWOr\neeFFvfkMPrEzIv9YzW4xPAhdnKcHmpBaCGnru7j5YilLdanHF1j3E65/nsUJOAt8\n+j3eSrULEEE=\nPrivate-Lines: 1\n61hg1CoGUcsBB8u5TD48gzdmxMDP6+D+GhD4UzDisD+iKehU8PatDdQIVtRUY8ja\nPrivate-MAC: 07bafdfa36c3184d01f79e0db8f668e761ab4e20"
+    },
+    {
+      "command": "puttygen -t ecdsa -b 384 -C \"a@b\" -o pass.ecdsa.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ecdsa-sha2-nistp384\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 3\nAAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBMLZhNzFeAQG\nbMx96v8vL/a+bI/nF1/8iN6cXgGph/IodS1G/ikq75ufDbKH+0ZmKnlP3j08Vtit\npkdmmIkTukvrrLlYnhN4BY5qyvy259a3j6RUGvYzYA33t5FQW9PCOQ==\nPrivate-Lines: 2\ntQBqst/bUEfUTKGbBv17b1Mb38AYaUT3Wposs+ZydBc1uHg54tM+kzCuon+4/36o\ndRKoYQjl8YUcKtPkihNRKw==\nPrivate-MAC: 898b91d24130483ba2a5cf478ed65386b325aba8"
+    },
+    {
+      "command": "puttygen -t ecdsa -b 521 -C \"a@b\" -o pass.ecdsa.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ecdsa-sha2-nistp521\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 4\nAAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFIXU1DQU+c\nyADEnp95G7N7zxNQ2Bj7bAz5cAIxEcBuGd707/Z96eZGsF4din4Grfse4gFmKsNO\nUzdo0QPZ4BDdLACe5gysjxHi5Qa65y79PjpOo8qYCDIocf/aeX24Q8MlnbNK4lHO\nM8j6NJi2tQsp/Vaf1h+FHViV4meyanYyjZrljQ==\nPrivate-Lines: 2\n7KW71RQdH1EQD2nBdI7y8JmufwoX2bupP8QCcS9/bS+pZQCGu0XuzBd8YswfUl9H\nfKT7hsBrywG5Z3ujmLerhf1bCIKotolmpxGQyPE0bCE=\nPrivate-MAC: 586871c9dad8859f3d9b6efad81d3c26d923040c"
+    },
+    {
+      "command": "puttygen -t ed25519 -b 256 -C \"a@b\" -o pass.ed25519.ppk",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-2: ssh-ed25519\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 2\nAAAAC3NzaC1lZDI1NTE5AAAAIMb3N9pbqMpSJRFb/WF8Wcz80SiW8emW3aLFqdRA\nrs+r\nPrivate-Lines: 1\ni6a/aAknwkK/cVT8nW9zcsOJDvOdPvfBlx0suOtygmSbz9L4yoBAZZu8AHxWDSgm\nPrivate-MAC: 8fa9edfc1b94bec840ee1526d290bf1d8eb9fbc9"
+    },
+    {
+      "command": "puttygen -t rsa -b 2048 -C \"a@b\" -o rsa2048.ppk3",
+      "passphrase": "",
+      "content": "PuTTY-User-Key-File-3: ssh-rsa\nEncryption: none\nComment: a@b\nPublic-Lines: 6\nAAAAB3NzaC1yc2EAAAADAQABAAABAQDNsvsFOGphVzbJJAARnMs2E9p6jheXLTz7\ndnZqNwZCYomnGurAPEuKmxD3GzdT+xP4BLFbAGDkeJHmjiNAPnbJf7G90u2zD28Y\nJ/c/krfKli50ZUOXG1a2DUhIvRM1GewOLhE7q5AOBHLQNFXvU9LR08t9H3u9xPJI\nxNJjP6LqRGn+fP1xqlTbG3NTwCZMMXgXuAUhXGKaKbLUBN5SYmLvLTB6KzdHJQ6x\nH9X+2Ul4hExje5L2X8miQqTxPloNtQNqpEtR2X7ecLyM9v3N1yDUK/NLwJ+PX8C8\nKRbuBi5+xp+k62+btFXIk6CgGpsda/KleLmzTk5QJGLA9DfzrvAd\nPrivate-Lines: 14\nAAABAQCWR5StE7Jku1sDSJHkTDEKqSaNMxJ5GEvdS4bnwpuIFIWM2FV5bJOkB/Y1\nEmUxrdXA9Wy9l2EyigPN9To7zWbrf6dTj66pizUW6NvyTjaIg4Ac+X6P/yEykDGn\nMru9p9qV4YIlngn4s7dN9W5zE0KKmbmpCD9XPXPlRiaO7AcSLujUHp7kPij2i9EL\nvYRy0TS2g/HbQlBiaCS3+RI5K1UrwSP/MUFzmy319ZuI5XZUz7Z7OER4tgFi8qth\nHqPkvBTnbi3ORIhRQQT+faEmKHwyDuXTXlITWj+1k3wY6sdr308OfRut6OcH417U\n/YcZfBK6A3iZ9AJ/ih1Sqd0xCDkBAAAAgQD6IYSnq2k8LcGZvEtMt/izjFQICaJu\nxvIbXBRsTqMmpNZiaDJU4i8NTbvfHBOSkx2Ip9dFQIVy9ijOuwg24VuXyCDY8Rzb\nL/3Wkz/a1q4CJJSXgOpqQF60Dk8nYNRqEc2ykGkn/3GV/uqWbz0ohS1Wr55XiZeJ\nfUSKmI72Yk6BVQAAAIEA0oaSAScm+gat8e6jAGpm1mHwf3iLI34NVgY3TzpL4kyz\nXk0OpxWMY5cgoXmWMnT1yCpun9SYBzyRhrfY8x7VPcNC9X96hNp/nIkp/FIWq/8M\nTV2SIFcxidXpwMbGD8HXjAng+AkNYlK8ow/SDEkYsHWKuZsf99VqiHzgs5Y5U6kA\nAACBAJ3N00Sgdv036FTLnU+NlF4N0kjhzjMDAPWRf9XvwkugiyB2tZ43rVCmXzgE\nFzNeuOrWXPC7xh9Jfbg04rJv7sYZhSIIadTO3y3ToPXHpRNwg9pmC1BaQLMb0I5M\nJUUNn5ASrFQki0/Ok5mwxz+QpktrvUuShkd/4e+sqHZ5mZ0n\nPrivate-MAC: cceed3168be3c35863ebff8ff41457aa5ab449603b5660df1a4eea0201827c44"
+    },
+    {
+      "command": "puttygen -t rsa -b 2048 -C \"a@b\" -o rsa2048.ppk3",
+      "passphrase": "testkey",
+      "content": "PuTTY-User-Key-File-3: ssh-rsa\nEncryption: aes256-cbc\nComment: a@b\nPublic-Lines: 6\nAAAAB3NzaC1yc2EAAAADAQABAAABAQDNsvsFOGphVzbJJAARnMs2E9p6jheXLTz7\ndnZqNwZCYomnGurAPEuKmxD3GzdT+xP4BLFbAGDkeJHmjiNAPnbJf7G90u2zD28Y\nJ/c/krfKli50ZUOXG1a2DUhIvRM1GewOLhE7q5AOBHLQNFXvU9LR08t9H3u9xPJI\nxNJjP6LqRGn+fP1xqlTbG3NTwCZMMXgXuAUhXGKaKbLUBN5SYmLvLTB6KzdHJQ6x\nH9X+2Ul4hExje5L2X8miQqTxPloNtQNqpEtR2X7ecLyM9v3N1yDUK/NLwJ+PX8C8\nKRbuBi5+xp+k62+btFXIk6CgGpsda/KleLmzTk5QJGLA9DfzrvAd\nKey-Derivation: Argon2id\nArgon2-Memory: 8192\nArgon2-Passes: 13\nArgon2-Parallelism: 1\nArgon2-Salt: 745d60746c67666afa47dbf23226c6c9\nPrivate-Lines: 14\ngqyGdBy5Nhxs5w00/7LUKZVUgwKVbTOcDjMh0ItVc5mWr7PoqtJhzrv7o8zEshHL\nvviIJJ2NTo+whHEStAIaxqnJC0/KWSXvnhElH0+27+Yvkz+Z32hyczSbQp/fsBSA\n3ZMQoyR92uAjG+gV7b0mqgsC0JWyaZYvippMNBHArZM8kaXdUYLDgmeXwIf7o/1I\nQVh6RPanavcbDtafumHF2bIRCq5og1UoiaVyysgSMdrDpkkFvjHNwc4+xDEqnH3u\n3v9PLIsolhbWUM7BwC1PnuCiaagbRvXoq+QTfdT5cbQw8lFngTgYT5NDkGJKMjB2\nqoDIOYOK8NsoiUxk2UvPP4XpwfJyHYL1LuS3B85e3/RbVcfM2UIm/75CNb/yLJ09\n1x4oLNBDkZQDhxwsT7VMg+h97eq/zJVhoAUXKN17JoV9hVmi5J46tskLAKhWA2vs\nQuDd6pfxjc8TyaiMLNTDr7/72UNw/mn7zH9GedyhMRhyYnzy8qYOFa5k6/bFnV89\nqRmKUqkaVDDf6dGtOOVvGP4iWj8TzrQsOa2qyj4UNUdj/9BSYHvodNPkOFMhUHqn\nfUU6RUKUV3q1Uoj5E8HaMR7OHNMSx9OA7iWcpuMYAYbcyq4OJcE6ggy3FImrgTe0\n9fBTw4Og3p91nBwOTajVj57wg5cs34YfBUQK+6P38A7+xTLBaVwvawaovAyVdDkD\ny1Ae/WtloFz5aRzt8cNYfxvyzoFrGPRaomFgltLfLBhDELZcpXF8TQFpswN/wo4o\nREFZdIWdiIYROykhX+FbKVMiufqj+snbpPACudio/DeC03Dj5oagDNJ5sfqiHn2m\n93g2/twM3JT/bJOD01jL00yaSgaR4lWTelKbfrtqrgcZR1EryBwHv7VZykR066xJ\nPrivate-MAC: 819054f7340f430ab9896ad76559cd2d489ab23bc517113e1cd425f461fac726"
+    }
+  ]
+}

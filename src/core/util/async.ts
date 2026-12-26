@@ -55,3 +55,23 @@ export async function retry<T>(fn: (attempt: number) => Promise<T>, options: Ret
     }
   }
 }
+
+/**
+ * Runs a request that must not simply be sent again, such as a rename or a conditional write. After a failure that leaves
+ * open whether the server executed it, `check` looks for the outcome; `run` is only repeated when there is none.
+ * `check` has to be sure that what it finds is the result of this request and not something that was there before.
+ */
+export function runOnce<T>(run: () => Promise<T>, check: () => Promise<T | undefined>, options: RetryOptions): Promise<T> {
+  let uncertain = false
+  return retry(async () => {
+    try { return await run() } catch (e) {
+      const err = toBackendError(e)
+      uncertain ||= err.retriable
+      if (isCanceled(err) || !uncertain) throw err
+      const outcome = await check().catch(() => undefined)
+      throwIfAborted(options.signal)
+      if (outcome === undefined) throw err
+      return outcome
+    }
+  }, options)
+}

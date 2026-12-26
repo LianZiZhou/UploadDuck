@@ -1,10 +1,10 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { B2Session } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
 export const protocol: ProtocolModule = {
   descriptors,
+  // Files are immutable; interrupted uploads continue through `multipart` only.
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new B2Session(host, descriptor, context),
 }

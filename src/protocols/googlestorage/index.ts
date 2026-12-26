@@ -1,10 +1,10 @@
 import type { ProtocolModule } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
 import { descriptors } from './descriptor.ts'
+import { GoogleStorageSession } from './session.ts'
 
-// STUB: replaced by the protocol implementation.
 export const protocol: ProtocolModule = {
   descriptors,
+  // An object only becomes visible when it is complete, so there is never a part that could be appended to.
   resumeUpload: false,
-  createSession() { throw new BackendError('unsupported') },
+  createSession: (host, descriptor, context) => new GoogleStorageSession(host, descriptor, context),
 }

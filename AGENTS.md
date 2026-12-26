@@ -23,6 +23,7 @@ You own only the paths named in your task (plus the matching `test/` folder). Ma
 - Errors in files of others are expected while they work. Check only your own paths: `npx tsc --noEmit -p tsconfig.json | Select-String 'src/protocols/ftp|test/protocols/ftp'`.
 - Do not run `npm install`, `git` commands that change anything, or whole-tree formatters. Need a package? Ask `lead`; prefer the platform and the existing dependencies.
 - Do not install software or change system configuration (services, shares, registry, firewall, certificates, credential store entries of others).
+- Tests and scripts never touch the user's clipboard, home folder, Downloads, `%APPDATA%`, `~/.ssh`, `~/.aws` or credential store: give every program its own folders below `.tmp`, set a start path for the `file` protocol, and check it before you write.
 - Temporary files go to `.tmp/<your-name>/`. Test servers bind to `127.0.0.1` on a free port and are stopped afterwards. Never contact real accounts or send credentials anywhere.
 
 ## Clean-room rule
@@ -44,6 +45,7 @@ Cyberduck is GPL software. Work from public documentation (`.ref/docs` has the C
 
 - vitest: `npx vitest run test/protocols/ftp`. Every protocol runs the shared `conformance(...)` suite plus tests of its own specifics.
 - Prefer independent implementations as test peers over mocks written by yourself, since a mock repeats your misunderstandings. Available: Python in `.venv-test/Scripts/python.exe` with pyftpdlib + pyOpenSSL, asyncssh, wsgidav + cheroot, moto (S3, STS, CloudFront, ...). Where nothing is available, write a strict mock from the vendor's documentation (validate method, path, headers, body, signature) and use published test vectors.
+- Many agents test at the same time, and this machine runs out of ephemeral TCP ports now and then. `connect EADDRINUSE`, `socket hang up` or timeouts all over the place are a sign of that, not of a defect: run only your own folder, one run at a time, wait two minutes (sockets in TIME_WAIT) and repeat before you change code. Let tests reuse connections and servers, and never change system settings.
 - Test fixtures that need Python skip themselves with a clear message when `.venv-test` is missing.
 
 ## Finishing

@@ -1,0 +1,10 @@
+.activity-window { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.activity-list { flex: 1; min-height: 0; }
+.activity-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 0 6px 0 2px; }
+.activity-row > .k-button { color: var(--text); }
+.activity-text { flex: 1; min-width: 0; line-height: 16px; }
+.activity-title { font-weight: bold; }
+.activity-title, .activity-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-progress { flex: 0 0 90px; }
+.activity-progress .k-progress { height: 14px; background: var(--face); }
+.activity-buttons { flex: none; display: flex; justify-content: flex-end; padding: 6px 4px 4px; }

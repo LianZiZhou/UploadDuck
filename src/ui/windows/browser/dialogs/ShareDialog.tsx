@@ -1,0 +1,52 @@
+import { useEffect, useState } from 'react'
+import type { Choice, UrlEntry } from '../../../../core/contracts/index.ts'
+import { t } from '../../../../shared/i18n.ts'
+import { Button, CheckBox, ComboBox, Field, ProgressBar, SpinBox, TextBox } from '../../../kit/index.ts'
+import { formatDate } from '../../shared/format.ts'
+import { showError } from '../../shared/errors.ts'
+import { PromptFrame } from '../../shared/PromptFrame.tsx'
+import { displayName } from '../items.ts'
+import type { ShareRequest } from '../ui.ts'
+
+const DAY = 86_400_000
+const LABEL = 100
+
+/** Creates a link to a file (Share) or an upload link to a folder (Request Files) and shows it. */
+export function ShareDialog({ item, direction, password: canProtect, recipients, create, copy, open, onClose }: ShareRequest & { onClose: () => void }) {
+  const [people, setPeople] = useState<Choice[]>([])
+  const [recipient, setRecipient] = useState('')
+  const [protect, setProtect] = useState(false)
+  const [password, setPassword] = useState('')
+  const [limited, setLimited] = useState(false)
+  const [days, setDays] = useState(7)
+  const [working, setWorking] = useState(false)
+  const [link, setLink] = useState<UrlEntry>()
+  useEffect(() => { recipients().then(setPeople, e => void showError(e)) }, [])
+  async function submit() {
+    if (working) return
+    if (link) { copy(link.url); onClose(); return }
+    setWorking(true)
+    try {
+      setLink(await create({ ...(protect && password && { password }), ...(limited && { expires: Date.now() + days * DAY }), ...(recipient && { recipient }) }))
+    } catch (e) { void showError(e) } finally { setWorking(false) }
+  }
+  const name = displayName(item)
+  const expiry = !link ? '' : link.expires ? t('The link expires on {0}.', formatDate(link.expires)) : limited ? t('The server did not set an expiry date for this link.') : t('The link does not expire.')
+  return (
+    <PromptFrame caption={direction === 'download' ? t('Share') : t('Request Files')} icon="share" width={460} onClose={onClose}
+      message={link ? t('The link to {0} is ready.', name) : direction === 'download' ? t('Create a link that gives others access to {0}.', name) : t('Create a link that lets others upload files to {0}.', name)}
+      buttons={link
+        ? [{ label: t('&Copy and Close'), default: true, onClick: () => void submit() }, { label: t('Close'), onClick: onClose }]
+        : [{ label: t('Create Link'), default: true, disabled: working || (protect && !password), onClick: () => void submit() }, { label: t('Cancel'), onClick: onClose }]}>
+      {link ? <>
+        <TextBox width="100%" readOnly autoFocus selectOnFocus value={link.url} onChange={() => {}} />
+        <div className="ud-row"><div className="ud-grow ud-text">{expiry}</div><Button label={t('&Open in Browser')} icon="globe" onClick={() => open(link.url)} /></div>
+      </> : <div>
+        {people.length > 0 && <Field label={t('Share &with:')} labelWidth={LABEL}><ComboBox width="100%" value={recipient} items={[{ value: '', label: t('Everyone with the link') }, ...people.map(c => ({ value: c.id, label: c.label }))]} onChange={setRecipient} /></Field>}
+        {canProtect && <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Password:')} checked={protect} onChange={setProtect} /><TextBox style={{ flex: 1 }} password value={password} disabled={!protect} onChange={setPassword} /></div>}
+        <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Expires after:')} checked={limited} onChange={setLimited} /><SpinBox min={1} max={3650} value={days} disabled={!limited} onChange={setDays} /><span style={{ paddingTop: 4 }}>{t('days')}</span></div>
+        {working && <ProgressBar width="100%" style={{ marginTop: 8 }} />}
+      </div>}
+    </PromptFrame>
+  )
+}

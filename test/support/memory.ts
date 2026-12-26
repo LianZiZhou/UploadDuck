@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
-import type { CopyFeature, DeleteFeature, Host, ItemAttributes, MoveFeature, PathRef, ProtocolModule, RemoteItem, SessionContext, SessionFeatures } from '../../src/core/contracts/index.ts'
+import type { CopyFeature, DeleteFeature, Host, ItemAttributes, MoveFeature, MultipartFeature, MultipartUpload, PathRef, ProtocolModule, RemoteItem, SessionContext, SessionFeatures } from '../../src/core/contracts/index.ts'
 import { BackendError } from '../../src/core/errors.ts'
 import { BaseSession } from '../../src/core/session/base.ts'
 import { defineProtocol } from '../../src/core/session/descriptor.ts'
@@ -16,6 +17,9 @@ export class MemoryServer {
   before: ((operation: string, path: string) => void | Promise<void>) | undefined
   /** Delay per read chunk, ms. */
   latency = 0
+  /** Offers uploads in parts with these limits, which are enforced. */
+  multipart: Pick<MultipartFeature, 'minPartSize' | 'threshold' | 'partMultiple'> | undefined
+  uploads = new Map<string, { upload: MultipartUpload; modified: number | undefined; parts: Map<number, Buffer> }>()
   put(path: string, data: string | Buffer = '', attributes: ItemAttributes = {}): void {
     this.dir(dirname(path))
     this.nodes.set(path, { type: 'file', data: Buffer.from(data as string), attributes: { modified: Date.UTC(2024, 0, 2, 3, 4, 5), mode: 0o644, ...attributes } })
@@ -32,9 +36,11 @@ export function memoryProtocol(server: MemoryServer): ProtocolModule {
 
 export class MemorySession extends BaseSession {
   readonly #server: MemoryServer
+  /** `connected` is already false when `shutdown` runs. */
+  #open = false
   constructor(server: MemoryServer, host: Host, descriptor: typeof memoryDescriptor, context: SessionContext) { super(host, descriptor, context); this.#server = server }
-  protected async open(): Promise<void> { await this.#server.before?.('connect', '/'); this.#server.sessions++ }
-  protected async shutdown(): Promise<void> { if (this.connected) this.#server.sessions-- }
+  protected async open(): Promise<void> { await this.#server.before?.('connect', '/'); this.#server.sessions++; this.#open = true }
+  protected async shutdown(): Promise<void> { if (this.#open) { this.#open = false; this.#server.sessions-- } }
   override get concurrent(): boolean { return true }
 
   #item(path: string): RemoteItem {
@@ -70,6 +76,42 @@ export class MemorySession extends BaseSession {
       o?.onDeleted?.(i)
     }
   } }
+
+  #multipart(limits: NonNullable<MemoryServer['multipart']>): MultipartFeature {
+    const { uploads, nodes } = this.#server
+    const find = (u: MultipartUpload) => { const found = uploads.get(u.id); if (!found) throw new BackendError('not-found', 'No such upload'); return found }
+    return {
+      ...limits, maxParts: 10_000, parallel: true, partSize: size => Math.max(limits.minPartSize, Math.ceil(size / 10_000)),
+      create: async (f, o) => {
+        await this.#op('multipart-create', f.path, o.signal); this.#parent(f.path)
+        const upload = { id: randomUUID(), file: f, createdAt: Date.now() }
+        uploads.set(upload.id, { upload, modified: o.modified, parts: new Map() })
+        return upload
+      },
+      pending: async (f, o) => { await this.#op('multipart-pending', f.path, o?.signal); return [...uploads.values()].map(u => u.upload).filter(u => u.file.path === f.path).reverse() },
+      uploadPart: async (u, number, source, o) => {
+        await this.#op('multipart-part', u.file.path, o.signal)
+        const data = await readAll(source)
+        throwIfAborted(o.signal)
+        if (data.length !== o.size) throw new BackendError('interoperability', `Expected ${o.size} bytes, got ${data.length}`)
+        find(u).parts.set(number, data)
+        return { number, size: data.length }
+      },
+      listParts: async (u, o) => { await this.#op('multipart-list', u.file.path, o?.signal); return [...find(u).parts].map(([number, d]) => ({ number, size: d.length })) },
+      complete: async (u, parts, o) => {
+        await this.#op('multipart-complete', u.file.path, o?.signal)
+        const { parts: stored, modified } = find(u)
+        const list = parts.map(p => p.number).sort((a, b) => a - b).map(n => { const d = stored.get(n); if (!d) throw new BackendError('invalid-argument', `Part ${n} is missing`); return d })
+        const { minPartSize, partMultiple } = limits
+        const bad = list.slice(0, -1).some(d => d.length < minPartSize || (partMultiple === 'equal' ? d.length !== list[0]!.length : partMultiple !== undefined && d.length % partMultiple !== 0))
+        if (bad) throw new BackendError('invalid-argument', 'Part size not accepted')
+        nodes.set(u.file.path, { type: 'file', data: Buffer.concat(list), attributes: { modified: modified ?? Date.now(), mode: 0o644 } })
+        uploads.delete(u.id)
+        return { ref: { path: u.file.path, type: 'file' }, attributes: this.#item(u.file.path).attributes }
+      },
+      abort: async (u, o) => { await this.#op('multipart-abort', u.file.path, o?.signal); uploads.delete(u.id) },
+    }
+  }
 
   get features(): SessionFeatures {
     const self = this
@@ -110,6 +152,7 @@ export class MemorySession extends BaseSession {
       },
       symlink: async (l, target, o) => { const nodes = await self.#op('symlink', l.path, o?.signal); nodes.set(l.path, { type: 'symlink', data: Buffer.alloc(0), attributes: {}, target }); return self.#item(l.path) },
       move: self.#move, copy: self.#copy, delete: self.#delete,
+      ...(server.multipart && { multipart: self.#multipart(server.multipart) }),
       permissions: { set: async (i, mode, o) => { const nodes = await self.#op('chmod', i.path, o?.signal); self.#item(i.path); nodes.get(i.path)!.attributes.mode = mode } },
       timestamps: { set: async (i, times, o) => { const nodes = await self.#op('utime', i.path, o?.signal); self.#item(i.path); if (times.modified !== undefined) nodes.get(i.path)!.attributes.modified = times.modified } },
     }

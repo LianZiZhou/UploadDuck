@@ -1,0 +1,88 @@
+import { createHash } from 'node:crypto'
+import type { SessionContext } from '../../core/contracts/index.ts'
+import { BackendError } from '../../core/errors.ts'
+import type { Login } from './auth.ts'
+import { loginNative, obtainToken } from './auth.ts'
+import type { Config, Policy } from './config.ts'
+import type { Target } from './connection.ts'
+import { IrodsConnection } from './connection.ts'
+import { textOf } from './packing.ts'
+
+/**
+ * PAM tokens of this process. They spare the user another PAM dialog for every session of the connection pool; the
+ * server limits their lifetime. The key contains the password, so a different password never finds a token.
+ */
+const tokens = new Map<string, string>()
+
+export interface Entrance { context: SessionContext; host: string; port: number; config: Config }
+
+export interface Admission {
+  connection: IrodsConnection
+  /** Opens another connection for the same user without asking. */
+  another(signal?: AbortSignal): Promise<IrodsConnection>
+}
+
+/** Opens a connection and authenticates. */
+export async function enter(entrance: Entrance, login: Login): Promise<Admission> {
+  const { context, host, port, config } = entrance
+  const { scheme } = login
+  const target: Target = { host, port, user: login.user, userZone: login.zone }
+  // PAM sends the password itself, so encryption is the default there.
+  const policy: Policy = config.policy === 'automatic' && scheme !== 'native' ? 'CS_NEG_REQUIRE' : config.policy
+  const open = (signal = login.signal) => IrodsConnection.open(context, target, config, policy, signal)
+  const native = async (password: string, signal = login.signal): Promise<IrodsConnection> => {
+    const connection = await open(signal)
+    try {
+      await loginNative(connection, { ...login, signal }, password)
+      return connection
+    } catch (e) {
+      connection.destroy()
+      throw e
+    }
+  }
+  const admit = (connection: IrodsConnection, password: string): Admission => ({ connection, another: signal => native(password, signal) })
+
+  if (scheme === 'native') return admit(await native(login.password), login.password)
+
+  const key = createHash('sha256').update(JSON.stringify([host, port, login.zone, login.user, scheme, login.password])).digest('hex')
+  const known = tokens.get(key)
+  if (known) {
+    try {
+      return admit(await native(known), known)
+    } catch (e) {
+      if (!(e instanceof BackendError) || e.code !== 'login-failure') throw e
+      tokens.delete(key)
+    }
+  }
+  const connection = await open()
+  let token: string
+  try {
+    token = await obtainToken(connection, login)
+    if (connection.atLeast(4, 3, 0)) {
+      await loginNative(connection, login, token)
+      tokens.set(key, token)
+      return admit(connection, token)
+    }
+  } catch (e) {
+    connection.destroy()
+    throw e
+  }
+  // Older servers accept only one authentication per connection.
+  await connection.close()
+  const next = await native(token)
+  tokens.set(key, token)
+  return admit(next, token)
+}
+
+/** Asks the server for its zone, which it tells before authentication. */
+export async function discoverZone({ context, host, port, config }: Entrance, user: string, signal?: AbortSignal): Promise<string> {
+  const connection = await IrodsConnection.open(context, { host, port, user, userZone: '' }, config, config.policy, signal)
+  try {
+    const { body } = await connection.call('GET_MISC_SVR_INFO', '', { signal })
+    const zone = textOf(body, 'rodsZone')
+    if (zone) return zone
+  } finally {
+    await connection.close()
+  }
+  throw new BackendError('invalid-argument', 'Specify the iRODS zone as region of the profile or as part of the user name (user#zone)')
+}

@@ -1,0 +1,207 @@
+/** Operates the info window in Electron with the mock bridge. */
+import { beforeAll, describe, expect, it } from 'vitest'
+import { buildHarness, onPage } from './page.ts'
+
+beforeAll(buildHarness)
+const HOME = '/home/webmaster/public_html'
+const file = { path: `${HOME}/index.html`, type: 'file' }
+const folder = { path: `${HOME}/images`, type: 'directory' }
+const params = (tab: string, ...items: unknown[]) => ({ params: { browserId: 'mock', items: items.length ? items : [file], tab } })
+
+describe.concurrent('info window', () => {
+  it('shows and changes general properties', async () => {
+    const result = await onPage('info', 'general', async () => {
+      await ui.wait(200)
+      const text = ui.text()
+      const tabs = ui.tabs()
+      await ui.type('Modified:', '2026-02-03 04:05:06')
+      await ui.type('Owner:', 'root')
+      const name = document.querySelector<HTMLInputElement>('[role=tabpanel] input')!
+      name.focus()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, 'start.html')
+      name.dispatchEvent(new Event('input', { bubbles: true }))
+      await ui.wait()
+      name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await ui.wait(200)
+      await ui.leave(name)
+      return { text, tabs, time: ui.called('info.setTimestamp'), owner: ui.called('info.setOwner'), rename: ui.called('files.rename'), last: ui.called('info.read').at(-1), title: ui.called('window.setTitle').at(-1) }
+    }, params('general'))
+    for (const text of ['HTML Document', '13.9 KB (14,231 bytes)', 'rw-r--r-- (644)', 'MD5']) expect(result.text).toContain(text)
+    // Tabs in several rows are not in document order.
+    expect(result.tabs.sort()).toEqual(['General', 'Permissions', 'ACL', 'Metadata', 'Versions', 'SFTP', 'Distribution (CDN)'].sort())
+    expect(result.time).toEqual([['mock', [file], new Date(2026, 1, 3, 4, 5, 6).getTime()]])
+    expect(result.owner).toEqual([['mock', [file], 'root']])
+    expect(result.rename).toEqual([['mock', file, 'start.html']])
+    expect(result.last).toEqual(['mock', [{ path: `${HOME}/start.html`, type: 'file' }], 'general'])
+    expect(result.title).toEqual(['Info - start.html'])
+  }, 30_000)
+  it('summarises a selection, calculates sizes and follows the browser', async () => {
+    const result = await onPage('info', 'multiple', async () => {
+      await ui.wait(200)
+      const before = ui.text()
+      await ui.press('Calculate')
+      const calculated = ui.text()
+      ui.emitShell('window.params', { browserId: 'mock', items: [{ path: '/home/webmaster/public_html/robots.txt', type: 'file' }] })
+      await ui.wait(150)
+      const next = ui.text()
+      ui.emit('browser.closed', { browser: 'mock' })
+      await ui.wait(100)
+      return { before, calculated, next, closed: ui.text() }
+    }, params('general', file, folder))
+    expect(result.before).toContain('HTML Document, Folder')
+    expect(result.before).toContain('(Multiple values)')
+    expect(result.calculated).toContain('4.9 MB (5,120,400 bytes), 24 files')
+    expect(result.next).toContain('64 bytes')
+    expect(result.next).not.toContain('24 files')
+    expect(result.closed).toContain('Not connected')
+  }, 30_000)
+  it('changes only the touched permission bits', async () => {
+    const calls = await onPage('info', 'permissions', async () => {
+      await ui.wait(200)
+      const octal = ui.value('Octal:')
+      const boxes = () => [...document.querySelectorAll<HTMLInputElement>('[role=tabpanel] input[type=checkbox]')]
+      const mixed = boxes().filter(b => b.indeterminate).length
+      boxes()[5]!.click() // group write
+      await ui.wait(150)
+      await ui.type('Octal:', '750')
+      await ui.wait(150)
+      await ui.press('Apply changes recursively')
+      await ui.wait(100)
+      await ui.type('Octal:', '9')
+      return { octal, mixed, set: ui.called('info.setPermissions'), error: ui.text().includes('Enter three or four digits') }
+    }, params('permissions', file, folder))
+    expect(calls.octal).toBe('---')
+    expect(calls.mixed).toBe(3)
+    expect(calls.set[0]).toEqual(['mock', [file, folder], 0o020, { recursive: false, mask: 0o020 }])
+    expect(calls.set[1]).toEqual(['mock', [file, folder], 0o750, { recursive: false, mask: 0o7777 }])
+    expect(calls.set[2]![3]).toMatchObject({ recursive: true })
+    expect(calls.error).toBe(true)
+  }, 30_000)
+  it('edits access control and metadata', async () => {
+    const result = await onPage('info', 'metadata', async () => {
+      await ui.wait(200)
+      await ui.type('Value:', 'text/plain')
+      await ui.wait(100)
+      await ui.press('Add...')
+      await ui.press('Content-Encoding')
+      await ui.wait(150)
+      await ui.press('ACL')
+      await ui.wait(150)
+      await ui.press('Add...')
+      await ui.press('Amazon Customer Email Address')
+      const pending = ui.called('info.setAcl').length
+      await ui.type('Grantee:', 'bob@example.net')
+      await ui.wait(150)
+      return { metadata: ui.called('info.setMetadata'), pending, acl: ui.called('info.setAcl') }
+    }, params('metadata'))
+    expect(result.metadata[0]).toEqual(['mock', [file], { 'Content-Type': 'text/plain', 'Cache-Control': 'public,max-age=3600' }, false])
+    expect(result.metadata[1]![2]).toMatchObject({ 'Content-Encoding': 'gzip' })
+    expect(result.pending).toBe(0)
+    expect(result.acl).toHaveLength(1)
+    const { entries } = result.acl[0]![2] as { entries: unknown[] }
+    expect(entries).toHaveLength(3)
+    expect(entries[2]).toEqual({ kind: 'email', identifier: 'bob@example.net', role: 'READ' })
+  }, 30_000)
+  it('manages versions', async () => {
+    const result = await onPage('info', 'versions', async () => {
+      await ui.wait(200)
+      const idle = ui.enabled('Revert')
+      const rows = () => [...document.querySelectorAll<HTMLElement>('[role=tabpanel] [role=row], [role=tabpanel] [role=option]')].filter(r => r.textContent!.includes('KB'))
+      const pick = async (n: number) => { for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) rows()[n]!.dispatchEvent(new (type.startsWith('pointer') ? PointerEvent : MouseEvent)(type, { bubbles: true, button: 0 })); await ui.wait() }
+      await pick(0)
+      await ui.press('Open')
+      await ui.press('Revert')
+      await ui.wait(150)
+      await pick(1)
+      await ui.press('Delete')
+      const question = ui.text()
+      const buttons = [...document.querySelectorAll<HTMLElement>('[role=dialog] button, [role=alertdialog] button')].filter(b => b.textContent === 'Delete')
+      buttons[0]!.click()
+      await ui.wait(150)
+      return { idle, count: rows().length, question, opened: ui.called('shell.openPath'), reverted: ui.called('files.revert'), deleted: ui.called('files.delete') }
+    }, params('versions'))
+    expect(result).toMatchObject({ idle: false, count: 3, opened: [['C:\\Temp\\index.html']] })
+    expect(result.question).toContain('This cannot be undone.')
+    expect(result.reverted).toEqual([['mock', { ...file, versionId: 'v3' }]])
+    expect(result.deleted).toEqual([['mock', [{ ...file, versionId: 'v2' }]]])
+  }, 30_000)
+  it('configures storage', async () => {
+    const result = await onPage('info', 'storage', async () => {
+      await ui.wait(200)
+      const text = ui.text()
+      await ui.check('Bucket Versioning')
+      await ui.wait(100)
+      await ui.check('Transfer Acceleration')
+      await ui.wait(100)
+      await ui.check('Write access logs to selected bucket')
+      await ui.wait(100)
+      await ui.check('Delete files after')
+      await ui.wait(900)
+      return { text, versioning: ui.called('info.setVersioning'), acceleration: ui.called('info.setTransferAcceleration'), logging: ui.called('info.setLogging'), lifecycle: ui.called('info.setLifecycle') }
+    }, { ...params('s3'), size: '480x680' })
+    const volume = { path: '/', type: 'volume' }
+    expect(result.text).toContain('US East (Northern Virginia)')
+    expect(result.versioning).toEqual([['mock', volume, { enabled: false, mfaDelete: false }]])
+    expect(result.acceleration).toEqual([['mock', volume, true]])
+    expect(result.logging).toEqual([['mock', volume, { enabled: true, target: 'logs-bucket' }]])
+    expect(result.lifecycle).toEqual([['mock', volume, { transitionDays: 30, transitionClass: 'GLACIER', expirationDays: 365 }]])
+  }, 30_000)
+  it('switches the delivery method', async () => {
+    const result = await onPage('info', 'website', async () => {
+      ui.handlers['info.readCdn'] = async (_b: unknown, _i: unknown, method: string) => ({ method, enabled: true, status: 'Deployed', cnames: [], indexDocument: 'start.html' })
+      await ui.wait(200)
+      const combo = document.querySelector<HTMLElement>('[role=tabpanel] [role=combobox]')!
+      combo.focus()
+      await ui.key('End', combo)
+      await ui.wait(100)
+      const cdn = ui.labels()
+      await ui.key('ArrowUp', combo)
+      await ui.wait(100)
+      const labels = ui.labels()
+      await ui.type('Error File:', 'oops.html')
+      await ui.wait(100)
+      return { cdn, labels, read: ui.called('info.readCdn').map(c => c[2]), set: ui.called('info.setCdn').map(c => c[2]), index: ui.value('Index File:'), error: ui.value('Error File:') }
+    }, params('cdn'))
+    expect(result.read).toEqual(['website-cdn', 'website'])
+    expect(result.cdn).toEqual(expect.arrayContaining(['CNAMEs:', 'Index File:', 'Error File:', 'Invalidation:']))
+    expect(result.labels).toEqual(['Delivery Method:', 'Status:', 'Index File:', 'Error File:'])
+    expect(result.set).toEqual([{ method: 'website', enabled: true, status: 'Deployed', cnames: [], indexDocument: 'start.html', errorDocument: 'oops.html' }])
+    expect(result).toMatchObject({ index: 'start.html', error: 'oops.html' })
+  }, 30_000)
+  it('shows why a tab cannot be read and tries again', async () => {
+    const result = await onPage('info', 'failure', async () => {
+      ui.handlers['info.read'] = async () => { throw Object.assign(new Error('Forbidden'), { name: 'BackendError', code: 'access-denied', title: 'Access denied', status: 403 }) }
+      await ui.wait(150)
+      await ui.press('Metadata')
+      await ui.wait(100)
+      const failed = ui.text()
+      delete ui.handlers['info.read']
+      await ui.press('Try Again')
+      await ui.wait(100)
+      return { failed, after: ui.text() }
+    }, params('general'))
+    for (const text of ['Access denied', 'Forbidden', 'Status: 403']) expect(result.failed).toContain(text)
+    expect(result.after).toContain('Cache-Control')
+  }, 30_000)
+  it('configures the distribution and recovers from failures', async () => {
+    const result = await onPage('info', 'cdn', async () => {
+      await ui.wait(200)
+      const text = ui.text()
+      await ui.type('CNAMEs:', 'a.example.net, b.example.net')
+      await ui.wait(100)
+      await ui.press('Invalidate')
+      await ui.wait(100)
+      const purged = ui.text().includes('Invalidation requested')
+      ui.handlers['info.setCdn'] = async () => { throw Object.assign(new Error('Denied'), { name: 'BackendError', code: 'access-denied', title: 'Access denied' }) }
+      await ui.check('Enable Amazon CloudFront distribution')
+      await ui.wait(150)
+      const failed = ui.text().includes('Access denied')
+      await ui.press('OK')
+      return { text, purged, failed, enabled: ui.box('Enable Amazon CloudFront distribution').checked, set: ui.called('info.setCdn'), purge: ui.called('info.purgeCdn') }
+    }, { ...params('cdn'), size: '480x620' })
+    for (const text of ['Deployed', 'bucket.s3.amazonaws.com', 'https://d111111abcdef8.cloudfront.net']) expect(result.text).toContain(text)
+    expect(result.set[0]![2]).toMatchObject({ method: 'download', cnames: ['a.example.net', 'b.example.net'] })
+    expect(result.purge).toEqual([['mock', [file], 'download']])
+    expect(result).toMatchObject({ purged: true, failed: true, enabled: true })
+  }, 30_000)
+})

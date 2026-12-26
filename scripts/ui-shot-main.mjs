@@ -10,6 +10,7 @@ const args = process.argv.slice(2)
 const opt = (name, fallback) => { const i = args.indexOf('--' + name); return i < 0 ? fallback : args[i + 1] }
 const [width, height] = opt('size', '900x600').split('x').map(Number)
 app.disableHardwareAcceleration()
+if (opt('profile')) app.setPath('userData', opt('profile'))
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ width, height, useContentSize: true, show: false, frame: false, webPreferences: { offscreen: true, contextIsolation: false } })
   win.webContents.on('console-message', e => process.stderr.write(`[${e.level}] ${e.message}\n`))
