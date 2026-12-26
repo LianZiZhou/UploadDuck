@@ -7,7 +7,7 @@ import type { FolderQuestion } from '../ui.ts'
 import { MIN_PASSPHRASE, strength } from './strength.ts'
 
 interface Base extends FolderQuestion { onClose: () => void }
-type Props = Base & ({ vault: false; onCreate: (answer: { name: string; region?: string }) => void } | { vault: true; saveDefault: boolean; onCreate: (answer: { name: string; passphrase: string; save: boolean; region?: string }) => void })
+type Props = Base & ({ vault: false; onCreate: (answer: { name: string; region?: string }) => void } | { vault: true; /** Whether the option to save is selected at first; undefined when passwords cannot be saved. */ save: boolean | undefined; onCreate: (answer: { name: string; passphrase: string; save: boolean; region?: string }) => void })
 const LABEL = 110
 
 /** New folder or bucket, and new Cryptomator vault. */
@@ -16,7 +16,7 @@ export function NewFolderDialog(p: Props) {
   const [region, setRegion] = useState(p.defaultRegion ?? p.regions[0]?.id ?? '')
   const [passphrase, setPassphrase] = useState('')
   const [repeated, setRepeated] = useState('')
-  const [save, setSave] = useState(p.vault && p.saveDefault)
+  const [save, setSave] = useState(p.vault && p.save === true)
   const problem = nameProblem(name) ?? (p.exists(name) ? t('This name already exists.') : undefined)
   const secretProblem = !p.vault || !passphrase ? undefined
     : passphrase.length < MIN_PASSPHRASE ? tn(MIN_PASSPHRASE, 'The passphrase needs at least 1 character.', 'The passphrase needs at least {0} characters.')
@@ -30,7 +30,7 @@ export function NewFolderDialog(p: Props) {
   return (
     <PromptFrame caption={p.vault ? t('New Encrypted Vault') : p.volume ? t('New Volume') : t('New Folder')} icon={p.vault ? 'vault' : p.volume ? 'volume' : 'folder-new'} width={p.vault ? 460 : 400} onClose={p.onClose}
       message={p.vault ? t('Create a new Cryptomator vault in {0}. File names and contents are encrypted before they are uploaded.', p.directory.path) : p.volume ? t('Create a new volume. Many services require a unique name with lower-case letters, digits and hyphens.') : t('Create a new folder in {0}.', p.directory.path)}
-      aside={p.vault && <CheckBox label={t('&Save Password')} checked={save} onChange={setSave} />}
+      aside={p.vault && p.save !== undefined && <CheckBox label={t('&Save Password')} checked={save} onChange={setSave} />}
       buttons={[{ label: t('Create'), default: true, disabled: !ready, onClick: create }, cancelButton(p.onClose)]}>
       <div>
         <Field label={t('&Name:')} labelWidth={LABEL}><TextBox width="100%" value={name} autoFocus selectOnFocus onChange={setName} /></Field>

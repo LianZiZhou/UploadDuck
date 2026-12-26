@@ -17,7 +17,7 @@
 
 每个协议还要通过一组公共的基础测试：列出、读取、写入、重命名和删除文件与文件夹，其中包括特殊名称、空文件、不存在的文件和取消操作。
 
-`test/interop` 中的测试会连接真实的服务器程序。它们需要单独启动。目前本页只计入了 SMB 的结果。
+所用服务器及其版本列在[本页末尾](#测试中使用的程序)。大多数测试在同一台电脑上进行，没有经过真实的网络。如果服务器允许，公共测试还包括在传输过程中重新启动服务器。
 
 ## 总览
 
@@ -35,10 +35,10 @@
 | [GMX、WEB.DE、mail.com](#托管的-webdav-服务) | `eue` | `eue:/` | 应用专用密码 | 服务器 |
 | [freenet Cloud](#托管的-webdav-服务) | `freenet` | `freenet:/` | 密码 | 服务器 |
 | [Amazon S3 及兼容服务](#amazon-s3-及兼容服务) | `s3` | `s3:/` | 访问密钥、AWS 登录、浏览器、匿名 | 服务器 |
-| [Google Cloud Storage](#google-cloud-storage) | `googlestorage` | `gs:/` | 浏览器、服务帐号 | 替代服务器，API 描述 |
+| [Google Cloud Storage](#google-cloud-storage) | `googlestorage` | `gs:/` | 浏览器、服务帐号 | 服务器（文件）、替代服务器，API 描述 |
 | [Azure Blob Storage](#azure-blob-storage) | `azure` | `azure:/` | 访问密钥、SAS、浏览器、匿名 | 服务器 |
 | [Backblaze B2](#backblaze-b2) | `b2` | `b2:/` | 应用密钥 | 替代服务器 |
-| [OpenStack Swift、Rackspace](#openstack-swift) | `swift` | `swift://` | 密码、应用凭据、API 密钥 | 替代服务器 |
+| [OpenStack Swift、Rackspace](#openstack-swift) | `swift` | `swift://` | 密码、应用凭据、API 密钥 | 服务器（Swift）、替代服务器（Rackspace） |
 | [Spectra BlackPearl](#spectra-blackpearl) | `spectra` | `spectra://` | 访问密钥 | 替代服务器 |
 | [Google Drive](#google-drive) | `googledrive` | `googledrive:/` | 浏览器 | 替代服务器，API 描述 |
 | [Microsoft OneDrive](#microsoft-onedrive-与-sharepoint) | `onedrive` | `onedrive:/` | 浏览器 | 替代服务器 |
@@ -65,7 +65,11 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 **无法使用 Windows 登录的票据和 macOS 内存中的票据**，因为只有系统的库才能读取它们；Linux 上的 `KEYRING:` 和 `KCM:` 也是如此。请选择一个文件并重新登录，例如在 `kinit` 和 UploadDuck 的环境中设置 `KRB5CCNAME=/tmp/krb5cc_1000`。默认文件必须属于您本人，且其他用户不能读取。
 
-选项 `ssh.authentication.gssapi.enable` 和 `webdav.negotiate.enable` 可以关闭 Kerberos。配置文件 *SFTP (Kerberos Authentication)* 会在书签中增加服务器领域的输入框。
+选项 `ssh.authentication.gssapi.enable` 和 `webdav.negotiate.enable` 可以关闭 Kerberos。对于 SFTP，`ssh.authentication.gssapi.ticketcache` 指定票据文件，`ssh.authentication.gssapi.realm` 指定服务器的领域。票据文件只从首选项读取，绝不从书签或配置文件读取，因为制作该文件的人可以让假冒的服务器看起来是真的。
+
+MIT Kerberos for Windows 把票据保存在内存中。如果已安装它，SFTP 登录会用其程序 `klist.exe` 和 `kcpytkt.exe` 把登录票据复制到一个私有文件，读取后立即删除该文件。`ssh.authentication.gssapi.mit` 可以关闭此功能，`ssh.authentication.gssapi.mit.directory` 指定程序所在的文件夹，`ssh.authentication.gssapi.mit.directory.find` 决定是否在 Program Files 中查找它。这三个选项都只从首选项读取。**此功能只用根据 MIT Kerberos 源代码编写的替代程序测试过，从未用真正的 MIT Kerberos for Windows 测试。** WebDAV 和代理不使用这些票据。
+
+配置文件 *SFTP (Kerberos Authentication)* 会在书签中增加服务器领域的输入框。
 
 未测试：以 MIT Kerberos 和 Active Directory 作为 KDC，以 OpenSSH、IIS 和 Apache 作为服务器，以及在 macOS 和 Linux 上的使用。`.github/interop` 中准备了在 Linux 上使用 MIT Kerberos、OpenSSH 和 Apache 的测试，但从未运行过。
 
@@ -73,10 +77,10 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 连接 | 主动和被动模式、IPv6、代理；使用 `AUTH TLS` 的 TLS、在数据通道上恢复 TLS 会话、客户端证书 | 服务器：pyftpdlib 与 pyOpenSSL |
+| 连接 | 主动和被动模式、IPv6、代理；使用 `AUTH TLS` 或从一开始就启用的 TLS（选项 `ftp.tls.implicit`）、在数据通道上恢复 TLS 会话、客户端证书 | 服务器：pyftpdlib 与 pyOpenSSL、SFTPGo、Apache FtpServer；不使用 TLS 时还有 rclone |
 | 列表 | MLSD、STAT、LIST；UNIX、IIS、OS/2、NetWare、VMS、z/OS、AS/400 和 EPLF 格式 | 列表样本；z/OS 和 VMS 使用替代服务器 |
-| 传输 | 续传下载和上传、大文件 | 服务器：pyftpdlib |
-| 属性 | 权限、所有者、组、日期和校验和（服务器有相应命令时） | 替代服务器 |
+| 传输 | 续传下载和上传、大文件 | 服务器：pyftpdlib、SFTPGo、Apache FtpServer、rclone |
+| 属性 | 权限、所有者、组、日期和校验和（服务器有相应命令时） | 替代服务器；校验和还用 SFTPGo 测试过 |
 | 其他 | 任意 FTP 命令、字符集、时区 | 服务器：pyftpdlib |
 
 未测试：vsftpd、ProFTPD、Pure-FTPd、IIS 等常见服务器。
@@ -85,9 +89,9 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
+| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh、SFTPGo（密码、加密的密钥、同时使用密钥和密码）；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
 | 连接 | `~/.ssh/config` 中的别名、跳板主机和 `ProxyCommand`；`known_hosts` | 服务器：asyncssh |
-| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh |
+| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh、SFTPGo、rclone |
 | 服务器提供 shell 时 | 命令、校验和、创建和解开归档（tar、zip） | Git for Windows 的 shell；`zip` 由测试程序代替 |
 
 未测试：带有自身登录功能的完整 OpenSSH 服务器。不支持脱离代理程序使用 FIDO2 密钥。
@@ -96,12 +100,12 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | Basic、Digest（MD5、SHA-256、SHA-512/256）、NTLM、[Kerberos](#kerberos)（`Negotiate`）、客户端证书 | 服务器：wsgidav，Kerberos 使用 Apache Tomcat；RFC 2617 和 RFC 7616 的示例；Windows 的 NTLM 实现 |
-| 文件 | 在服务器上移动和复制、配额、锁定，服务器允许时可以续传 | 服务器：wsgidav |
-| 属性 | 日期、自定义属性 | 服务器：wsgidav |
+| 登录 | Basic、Digest（MD5、SHA-256、SHA-512/256）、NTLM、[Kerberos](#kerberos)（`Negotiate`）、客户端证书 | 服务器：wsgidav、Apache httpd（Basic、Digest、客户端证书）、作为代理的 nginx（客户端证书），Kerberos 使用 Apache Tomcat；RFC 2617 和 RFC 7616 的示例；Windows 的 NTLM 实现 |
+| 文件 | 在服务器上移动和复制、配额、锁定，服务器允许时可以续传 | 服务器：wsgidav、Apache httpd（包括位于 nginx 之后）、Apache Tomcat、Apache Jackrabbit、SFTPGo、rclone |
+| 属性 | 日期、自定义属性 | 服务器：wsgidav、Apache httpd |
 | 特殊行为 | nginx、IIS、SharePoint、SabreDAV | 模仿它们的替代服务器 |
 
-未测试：Apache、nginx、IIS 和 SharePoint 本身。附带的 WebDAV 服务商配置文件所含的地址来自服务商的文档，均未实际试用。
+nginx 的 DAV 模块不能列出文件夹，因此 nginx 只能作为代理使用，或者需要扩展模块；连接时 UploadDuck 会说明这一点。未测试：带有该扩展模块的 nginx、IIS 和 SharePoint。附带的 WebDAV 服务商配置文件所含的地址来自服务商的文档，均未实际试用。
 
 ## SMB
 
@@ -151,21 +155,21 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
 | 签名 | 版本 4，包括分块和预签名链接；旧服务器使用版本 2 | AWS 测试套件和开发者指南的向量；检查每个请求的 moto |
-| 文件 | 并行分段上传、续传、校验和、在服务器上复制、搜索 | 服务器：moto |
-| 属性 | ACL、元数据、存储类别、加密（包括 KMS）、生命周期、版本控制、日志记录、传输加速、从 Glacier 恢复 | 服务器：moto |
-| 链接 | 公开链接和预签名链接 | 服务器：moto |
-| AWS 登录 | AssumeRole、MFA、OpenID Connect、AWS 命令行的配置、实例和容器角色 | STS：moto；其他：对照 botocore 服务模型检查的替代服务器 |
+| 文件 | 并行分段上传、续传、校验和、在服务器上复制、搜索 | 服务器：moto、RustFS、SeaweedFS、VersityGW、rclone |
+| 属性 | ACL、元数据、存储类别、加密（包括 KMS）、生命周期、版本控制、日志记录、传输加速、从 Glacier 恢复 | 服务器：moto。元数据还用 RustFS、SeaweedFS、VersityGW 和 rclone 测试过，版本用前三者，加密用 RustFS |
+| 链接 | 公开链接和预签名链接 | 服务器：moto。预签名链接还用 RustFS、SeaweedFS、VersityGW 和 rclone 测试过 |
+| AWS 登录 | AssumeRole、MFA、OpenID Connect、AWS 命令行的配置、实例和容器角色 | STS：moto，AssumeRole 还用 RustFS 测试过；其他：对照 botocore 服务模型检查的替代服务器 |
 |  | IAM Identity Center、AWS 控制台登录 | 对照 botocore 服务模型检查的替代服务器 |
 | 内容分发 | CloudFront、KeyCDN、静态网站 | CloudFront 和网站：moto；KeyCDN：替代服务器 |
 
-未测试：Amazon S3 本身，以及 moto 以外的兼容服务器。附带的 S3 服务商配置文件所含的地址来自服务商的文档，均未实际试用。
+未测试：Amazon S3 本身，以及所有商业服务商。附带的 S3 服务商配置文件所含的地址来自服务商的文档，均未实际试用。
 
 ## Google Cloud Storage
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
 | 登录 | 浏览器、服务帐号 | 替代服务器 |
-| 文件 | 可续传的上传和并行上传、校验和、在服务器上复制、搜索 | 替代服务器，API 描述；并行上传另用 moto 测试 |
+| 文件 | 可续传的上传和并行上传、校验和、在服务器上复制、搜索 | 替代服务器，API 描述；服务器：fake-gcs-server；并行上传另用 moto 测试 |
 | 属性 | ACL、元数据、存储类别、版本控制、生命周期、日志记录、日期、网站 | 替代服务器，API 描述 |
 | 链接 | 公开链接和签名链接 | Google 的签名链接向量 |
 
@@ -199,12 +203,15 @@ SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。Uploa
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | Keystone 3（密码或应用凭据）、Keystone 2、版本 1、Rackspace API 密钥；多个区域 | 替代服务器 |
-| 文件 | 静态或动态大对象、续传、校验和、在服务器上复制 | 替代服务器 |
-| 属性 | 访问列表、元数据、存储策略、版本、配额 | 替代服务器 |
-| 链接 | 临时链接；Rackspace Cloud Files CDN | 公开发布的示例；替代服务器 |
+| 登录 | Keystone 3（密码或应用凭据）、版本 1；多个区域 | 服务器：OpenStack Keystone、OpenStack Swift |
+| | Keystone 2、Rackspace API 密钥 | 替代服务器 |
+| 文件 | 静态或动态大对象、续传、校验和、在服务器上复制 | 服务器：OpenStack Swift |
+| 属性 | 访问列表、元数据、版本、配额 | 服务器：OpenStack Swift |
+| | 存储策略 | 替代服务器 |
+| 链接 | 临时链接 | 服务器：OpenStack Swift；公开发布的示例 |
+| | Rackspace Cloud Files CDN | 替代服务器 |
 
-未测试：真实的 Swift 集群和 Rackspace 服务。
+Swift 在单个进程中运行，数据保存在内存里。未测试：由多台机器组成的集群和 Rackspace 服务。
 
 ## Spectra BlackPearl
 
@@ -326,3 +333,30 @@ Storegate 没有发布可供替代服务器对照的 API 描述。未测试：�
 | 格式 | 6、7 和 8（SIV_CTRMAC、SIV_GCM）；Unified Vault Format | 由 Cryptomator 自己的程序库（cryptofs）写入的保险库 |
 | 新建保险库 | 格式 7 和 8 | 由 UploadDuck 重新读取。**未用** Cryptomator **验证** |
 | 基本算法 | AES-SIV、AES-GCM、scrypt、密钥封装 | 公开发布的向量 |
+
+## 测试中使用的程序
+
+它们都在 Windows 上运行。OpenSSH 的 SFTP 服务器来自 Git for Windows。
+
+| 程序 | 版本 | 协议 |
+| --- | --- | --- |
+| Apache httpd | 2.4.72 | WebDAV |
+| nginx | 1.30.9 | WebDAV 的代理 |
+| Apache Tomcat | 11.0.30 | WebDAV |
+| Apache Jackrabbit | 2.22.5 | WebDAV |
+| wsgidav | 4.4.1 | WebDAV |
+| SFTPGo | 2.8.0 | FTP、SFTP、WebDAV |
+| rclone | 1.76.1 | FTP、SFTP、WebDAV、S3 |
+| Apache FtpServer | 1.2.1 | FTP |
+| pyftpdlib | 2.2.0 | FTP |
+| asyncssh | 2.25.0 | SFTP |
+| SMBLibrary | 1.5.8 | SMB |
+| impacket | 0.13.1 | SMB |
+| moto | 5.2.7 | S3、STS、CloudFront、Google Cloud Storage |
+| RustFS | 1.1.0 | S3 |
+| SeaweedFS | 4.59 | S3 |
+| VersityGW | 1.12.0 | S3 |
+| Azurite | 3.38.0 | Azure Blob Storage |
+| fake-gcs-server | 1.56.1 | Google Cloud Storage |
+| OpenStack Swift | 2.38.3 | Swift |
+| OpenStack Keystone | 30.0.0 | Swift 的登录 |

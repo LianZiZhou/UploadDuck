@@ -19,6 +19,8 @@ export interface RowOptions {
   showHidden: boolean
   /** Case-insensitive, with `*` and `?`. */
   filter?: string
+  /** The column with versions is shown, so the filter also looks for parts of them. Otherwise only a whole id is found. */
+  versions?: boolean
 }
 
 export function isHidden(item: RemoteItem): boolean {
@@ -50,6 +52,8 @@ function entriesOf(items: RemoteItem[], sort: Sort): { key: string; item: Remote
 export function buildRows(options: RowOptions): Row[] {
   const { listings, sort, outline, expanded, showHidden } = options
   const pattern = options.filter ? globToRegExp(options.filter) : undefined
+  const id = options.filter?.trim().toLowerCase()
+  const matches = (item: RemoteItem, { versionId } = item) => pattern!.test(displayName(item)) || (versionId !== undefined && (options.versions ? pattern!.test(versionId) : versionId.toLowerCase() === id))
   const rows: Row[] = []
   const visit = (directory: string, level: number): boolean => {
     const listing = listings.get(directory)
@@ -63,7 +67,7 @@ export function buildRows(options: RowOptions): Row[] {
       const row: Row = { key, item, level, expandable, expanded: open, loading: open && (listings.get(item.path)?.loading ?? false) }
       const at = rows.push(row) - 1
       const below = open && visit(item.path, level + 1)
-      if (pattern && !below && !pattern.test(displayName(item))) { rows.length = at; continue }
+      if (pattern && !below && !matches(item)) { rows.length = at; continue }
       any = true
     }
     return any

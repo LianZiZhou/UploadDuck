@@ -87,7 +87,7 @@ describe.concurrent('prompts', () => {
   it('warns when another certificate was accepted before', async () => {
     const result = await onPage('prompts', 'certificate-changed', async () => {
       const certificate = { subject: 'CN=a', issuer: 'CN=b', validFrom: 0, validTo: Date.now() + 1e9, serialNumber: '01', sha1: 'aa', sha256: 'bb', altNames: [], pem: '' }
-      await ui.prompt({ id: 'c', kind: 'certificate', hostname: 'www.example.net', reason: 'self-signed certificate', chain: [certificate], changed: true })
+      await ui.prompt({ id: 'c', kind: 'certificate', hostname: 'www.example.net', reason: 'www.example.net shows another certificate than the one you have accepted.\nThe certificate was issued for another name. You might be connecting to a server that is pretending to be www.example.net.', chain: [certificate], changed: true })
       const text = ui.text(), fallback = document.querySelector('button[data-default]')!.textContent
       await ui.wait(500)
       await ui.key('Enter')
@@ -95,6 +95,16 @@ describe.concurrent('prompts', () => {
     })
     expect(result.text).toContain('A different certificate was accepted for this server before.')
     expect(result).toMatchObject({ fallback: 'Disconnect', answers: [['c', { accept: false, always: false }]] })
+  })
+  it('offers to save a passphrase, selected at first where the preferences say so', async () => {
+    const result = await onPage('prompts', 'text-save', async () => {
+      const text = { kind: 'text', title: 'Unlock Vault', message: 'Text', secret: true, save: true }
+      const input = async () => { const e = document.querySelector<HTMLInputElement>('[role=dialog] input[type=password]')!; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(e, 'secret'); e.dispatchEvent(new Event('input', { bubbles: true })); await ui.wait() }
+      const states: boolean[] = []
+      for (const [id, more] of [['a', {}], ['b', { saveDefault: true }]] as const) { await ui.prompt({ id, ...text, ...more }); states.push(ui.box('Save Password').checked); await input(); await ui.press('OK') }
+      return { states, answers: ui.called('prompt.respond').map(a => a[1]) }
+    })
+    expect(result).toEqual({ states: [false, true], answers: [{ value: 'secret', save: false }, { value: 'secret', save: true }] })
   })
   it('labels the login fields alike', async () => {
     const labels = await onPage('prompts', 'login-labels', async () => {

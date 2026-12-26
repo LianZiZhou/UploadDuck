@@ -6,9 +6,10 @@ import type { Connector } from '../../../src/core/contracts/index.ts'
 
 /**
  * How a request fails. `unsent`: no connection, the server learns nothing. `reset`: the connection breaks before the request
- * is carried out, `unanswered`: afterwards. `cut`: the answer ends in the middle. `busy`: 503 SlowDown.
+ * is carried out, `unanswered`: afterwards. `cut`: the connection breaks in the middle of the answer. `short`: a document ends
+ * too early, without a length that would tell. `busy`: 503 SlowDown, `aborted`: 409 OperationAborted.
  */
-export const FAULTS = ['unsent', 'reset', 'unanswered', 'cut', 'busy'] as const
+export const FAULTS = ['unsent', 'reset', 'unanswered', 'cut', 'busy', 'short', 'aborted'] as const
 export type Fault = (typeof FAULTS)[number]
 
 interface Stored { data: Buffer; headers: Record<string, string>; modified: number }
@@ -60,13 +61,17 @@ export class S3Store {
     try { for await (const c of req) parts.push(c as Buffer) } catch { return }
     this.log.push(`${req.method} ${decodeURIComponent(req.url!)}${req.headers['x-amz-copy-source'] ? ' from ' + decodeURIComponent(String(req.headers['x-amz-copy-source'])) : ''}${fault ? ' <- ' + fault : ''}`)
     if (fault === 'reset') return reset()
-    const { status, headers = {}, body = '' } = fault === 'busy' ? { status: 503, body: '<Error><Code>SlowDown</Code></Error>' } : this.#handle(req, Buffer.concat(parts))
+    const { status, headers = {}, body = '' } = fault === 'busy' ? { status: 503, body: '<Error><Code>SlowDown</Code></Error>' } : fault === 'aborted' ? { status: 409, body: '<Error><Code>OperationAborted</Code></Error>' } : this.#handle(req, Buffer.concat(parts))
     if (fault === 'unanswered') return reset()
     const data = Buffer.from(body as string)
+    if (fault === 'short' && headers['content-type'] === 'application/xml' && data.length) {
+      res.writeHead(status, { ...headers, connection: 'close' }).end(data.subarray(0, data.length >> 1))
+      return
+    }
     const all = { 'content-length': String(data.length), 'x-amz-request-id': '1', connection: 'close', ...headers }
     res.writeHead(status, all)
-    if (fault === 'cut' && data.length && req.method !== 'HEAD') { res.write(data.subarray(0, data.length >> 1)); setImmediate(() => setImmediate(reset)); return }
-    if (fault === 'cut') return reset()
+    if ((fault === 'cut' || fault === 'short') && data.length && req.method !== 'HEAD') { res.write(data.subarray(0, data.length >> 1)); setImmediate(() => setImmediate(reset)); return }
+    if (fault === 'cut' || fault === 'short') return reset()
     res.end(req.method === 'HEAD' ? undefined : data)
   }
 

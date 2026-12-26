@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { APP, ROOT, SHOTS } from './folders.ts'
 import { createProfile } from './profile.ts'
 import type { Profile } from './profile.ts'
-import { createServers } from './servers.ts'
+import { createServers, hasServers } from './servers.ts'
 import type { Servers } from './servers.ts'
 
 interface MessageBox { type?: string; message: string; detail?: string; buttons: string[]; response?: string }
@@ -154,7 +154,8 @@ export const test = base.extend<Fixtures>({
     // Programs that have just been ended still hold their folders for a moment.
     if (!failed) await expect(() => profile.remove()).toPass({ timeout: 20_000 })
   },
-  servers: async ({ duck }, use) => {
+  servers: async ({ duck }, use, info) => {
+    info.skip(!hasServers, '.venv-test with the packages of test/requirements.txt is missing')
     const servers = createServers(duck.profile)
     await use(servers)
     servers.close()

@@ -35,6 +35,11 @@ export interface ConnectionOptions {
 /** Of the login or operation that is running. Its questions are withdrawn when it is cancelled. */
 const operation = new AsyncLocalStorage<AbortSignal>()
 
+/** Set for work that the user has not asked for. */
+const unattended = new AsyncLocalStorage<boolean>()
+/** Runs something in the background that must not bother anybody: questions of connections it opens are declined at once. */
+export function quietly<T>(run: () => Promise<T>): Promise<T> { return unattended.run(true, run) }
+
 /** Failures of a login that will not go away by trying again. */
 const NEEDS_USER = new Set(['login-failure', 'login-canceled', 'host-key-rejected', 'certificate-rejected'])
 
@@ -80,7 +85,10 @@ export class Connection {
       account: path => hostToUrl(this.#host, o.descriptor, path), held: path => o.vaultHeld(this, path),
     })
     const prompts = context.prompts.for(o.browser, this.#open.signal)
-    this.prompts = { ask: (question, signal) => prompts.ask(question, signal ?? operation.getStore()) }
+    this.prompts = { ask: async (question, signal) => {
+      if (unattended.getStore()) throw new BackendError('canceled')
+      return prompts.ask(question, signal ?? operation.getStore())
+    } }
     this.#sessions = context.sessions.scoped({ prompts: this.prompts, transcript: o.transcript, ...(o.credentials && { initial: { host: o.host, credentials: o.credentials } }) })
     this.#factory = async (host, overrides) => {
       const { trash } = context.platform, plain = await this.#sessions(host, overrides)
@@ -89,7 +97,8 @@ export class Connection {
       plain.connect = async signal => {
         try { await (signal ? operation.run(signal, () => connect(signal)) : connect()); this.#refused = undefined; this.secure = plain.encrypted ?? o.descriptor.secure } catch (e) {
           const err = toBackendError(e)
-          if (NEEDS_USER.has(err.code)) this.#refused = err
+          // Without the user, nobody was refused.
+          if (NEEDS_USER.has(err.code) && !unattended.getStore()) this.#refused = err
           throw err
         }
         if (host.protocol === 'ftp' && this.secure) o.onSecured(host)

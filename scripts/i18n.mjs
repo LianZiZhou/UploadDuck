@@ -503,7 +503,8 @@ export function checkCatalogue(tag, catalogue, texts, scopes) {
     else if (marks[1] && !(EAST_ASIAN.test(tag) ? /\(&[A-Z0-9]\)/.test(value) : candidates(marks[1], tag).length)) say(errors, 'the mnemonic cannot be typed')
     for (const [pattern, what] of END) if (pattern.test(source) !== pattern.test(value)) say(errors, `only one text has ${what}`)
     for (const word of new Set(withoutMnemonic(source).match(LITERAL) ?? [])) if (!withoutMnemonic(value).includes(word)) say(errors, `${word} has to stay`)
-    if (/[\u200b-\u200d\ufeff\ufffd]/.test(value) && tag !== 'th') say(errors, 'invisible or damaged character')
+    // The interface shows direction marks and other invisible characters as U+FFFD, see visibleText() in src/ui/kit/text.ts.
+    if (/[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufffd]/.test(value)) say(errors, 'invisible or damaged character')
     const limit = known.get(source)?.limit
     if (limit && widthOf(withoutMnemonic(value)) > Math.max(limit, widthOf(withoutMnemonic(source)))) say(warnings, `wider than ${limit} pixels`)
     if (value === source && / \p{L}+ /u.test(source)) say(warnings, 'not translated')

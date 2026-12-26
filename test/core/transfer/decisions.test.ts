@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SessionFeatures } from '../../../src/core/contracts/index.ts'
@@ -268,6 +268,48 @@ describe('leftovers on the server', () => {
       expect([reason, t.state, h.server.uploads.size, h.server.nodes.get('/big.bin')!.data.equals(data)]).toEqual([reason, 'complete', 0, true])
     }
   })
+})
+
+it('keeps the position in the list when an upload fails, and the record as long as its transfer', async () => {
+  const h: Harness = start({ preferences: { 'connection.retry': '0' }, features: (f, s) => { const g = gradual(() => h)(f, s); return { ...g, write: async (p, source, o) => {
+    if (!cut) return g.write!(p, source, o)
+    const { Readable } = await import('node:stream')
+    let sent = 0
+    return g.write!(p, Readable.from((async function* () { for await (const c of source as AsyncIterable<Buffer>) { yield c; if ((sent += c.length) > 2 * MiB) throw new BackendError('connection-lost') } })(), { objectMode: false }), o)
+  } } } })
+  let cut = true
+  const data = randomBytes(5 * MiB)
+  put(h.local('big.bin'), data)
+  const t = await h.run({ kind: 'upload', roots: [{ remote: { path: '/big.bin', type: 'file' }, local: h.local('big.bin') }] })
+  expect(t.state).toBe('failed')
+  expect(t.transferred).toBeGreaterThan(2 * MiB)
+  await h.queue.close()
+  // Two months later.
+  const uploads = join(h.paths.transfers, 'uploads'), [record] = readdirSync(uploads), then = new Date(Date.now() - 60 * 86_400_000)
+  utimesSync(join(uploads, record!), then, then)
+  writeFileSync(join(uploads, 'other.json'), '{}'); utimesSync(join(uploads, 'other.json'), then, then)
+  cut = false
+  const again = start({ root: h.root, servers: h.servers })
+  await again.queue.load()
+  expect(readdirSync(uploads)).toEqual([record])
+  await again.queue.restart(t.id, 'resume')
+  expect((await again.queue.wait(t.id)).state).toBe('complete')
+  expect(h.server.nodes.get('/big.bin')!.data.equals(data)).toBe(true)
+})
+
+it('moves the old file to the trash when the server file is replaced while it is continued', async () => {
+  const first = Buffer.alloc(4 * MiB, 'a'), second = Buffer.alloc(4 * MiB, 'b')
+  let reads = 0
+  const h: Harness = start({ trash: true, preferences: { 'queue.download.segments': 'false' }, features: f => ({ ...f, read: async (p, o) => {
+    const stream = await f.read(p, o)
+    if (o?.length === undefined && ++reads === 1) h.server.put('/big.bin', second, { modified: Date.UTC(2025, 1, 1) })
+    return stream
+  } }) })
+  h.server.put('/big.bin', first)
+  put(h.local('big.bin'), first.subarray(0, 2 * MiB))
+  expect((await h.run({ kind: 'download', exists: 'resume', roots: [{ remote: { path: '/big.bin', type: 'file' }, local: h.local('big.bin') }] })).state).toBe('complete')
+  expect(readFileSync(h.local('big.bin')).equals(second)).toBe(true)
+  expect(h.trashed.map(t => t.length)).toEqual([2 * MiB])
 })
 
 it('copes with names that are almost too long', async () => {

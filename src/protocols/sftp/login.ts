@@ -202,7 +202,11 @@ class Authentication {
     const { context, host, server, signal } = this.#o
     if (!context.options.getBoolean('ssh.authentication.gssapi.enable', true)) return undefined
     const service = `host@${server.hostname}`
-    const options = { log: context.log, ...(host.kerberosRealm && { realm: host.kerberosRealm }), ...(signal && { signal }) }
+    const cache = expandHome(context.options.getString('ssh.authentication.gssapi.ticketcache', '').trim())
+    const realm = host.kerberosRealm || context.options.getString('ssh.authentication.gssapi.realm', '').trim()
+    const mit = context.options.getBoolean('ssh.authentication.gssapi.mit', true)
+      && { directory: context.options.getString('ssh.authentication.gssapi.mit.directory', '').trim(), find: context.options.getBoolean('ssh.authentication.gssapi.mit.directory.find', true) }
+    const options = { log: context.log, ...(cache && { cache }), ...(mit && { mit }), ...(realm && { realm }), ...(signal && { signal }) }
     const { usable, reason } = await ticketStatus(service, options)
     if (!usable) {
       // Most users have no Kerberos, and nobody has to know unless there is no other way.

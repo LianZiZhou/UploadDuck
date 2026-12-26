@@ -7,6 +7,8 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { testHost } from '../../support/context.ts'
+import type { ProtocolDescriptor } from '../../../src/core/contracts/index.ts'
+import { BackendError } from '../../../src/core/errors.ts'
 import { layeredOptions } from '../../../src/core/util/options.ts'
 import { defineProtocol } from '../../../src/core/session/descriptor.ts'
 import { endpointOf } from '../../../src/protocols/s3/auth/endpoints.ts'
@@ -52,6 +54,36 @@ describe('credentials stay with the service they are meant for', () => {
     for (const { host, descriptor, context } of logins) await expect(awsLogin(host, descriptor, context).provider(KEYS)!.get()).rejects.toMatchObject({ name: 'BackendError' })
     expect(redirecting.seen).toHaveLength(4)
     expect(thief.seen).toEqual([])
+  })
+
+  test('services are only used over an encrypted connection, except on this computer', async () => {
+    const refused = (host: string) => `The connection to ${host} is not encrypted. Passwords and files can be read by others on the network.`
+    for (const service of ['sts', 'kms', 'sso', 'sso-oidc', 'signin', 'cloudfront'] as const) {
+      const at = (url: string) => endpointOf(service, 'eu-west-1', layeredOptions({ [`s3.${service}.endpoint`]: url })).url
+      for (const url of ['https://minio.example:9000', 'http://127.0.0.1:9000', 'http://localhost:9000', 'http://[::1]:9000']) expect(at(url + '/'), service).toBe(url)
+      for (const [url, host] of [['http://minio.example:9000', 'minio.example:9000'], ['HTTP://192.168.1.5', '192.168.1.5'], ['http://127.0.0.1.evil.example', '127.0.0.1.evil.example'], ['http://localhost@evil.example/', 'evil.example']]) {
+        expect(() => at(url!), `${service} ${url}`).toThrow(refused(host!))
+      }
+      for (const url of ['minio.example', 'minio.example:9000', 'ftp://minio.example']) expect(() => at(url), `${service} ${url}`).toThrow('Enter an address that starts with https://.')
+    }
+    // Before the user signs in, answers a question or anything is sent.
+    const oauth = { authorizationUrl: 'https://idp.example/auth', tokenUrl: 'https://idp.example/token', scopes: ['openid'], redirectUri: 'x:y' }
+    const path = folder({ config: `[profile role]\nrole_arn = ${ROLE}\nsource_profile = keys\nmfa_serial = m\n`, credentials: '[keys]\naws_access_key_id = AKIA\naws_secret_access_key = s\n' })
+    const used: string[] = []
+    const attempt = async (descriptor: ProtocolDescriptor, username = KEYS.username, options: Record<string, string> = {}) => {
+      const env = authEnv(path, { options: { 's3.sts.endpoint': 'http://minio.example', mfa_serial: 'arn:aws:iam::1:mfa/a', ...options } }, descriptor)
+      const note = (what: string) => async () => { used.push(what); throw new BackendError('canceled') }
+      Object.assign(env.context, { connector: { connect: note('connect'), upgrade: note('connect') }, oauth: { authorize: note('sign-in'), refresh: note('sign-in') } })
+      Object.assign(env.context.login, { prompt: note('prompt'), confirm: note('confirm') })
+      return awsLogin(env.host, env.descriptor, env.context).provider({ username, ...(username === KEYS.username && { password: KEYS.password }) })!.get()
+    }
+    const expected = { code: 'invalid-argument', message: refused('minio.example') }
+    await expect(attempt(defineProtocol({ ...S3, vendor: 'corp', roleConfigurable: true, oauth }))).rejects.toMatchObject(expected)
+    await expect(attempt(variant('aws-role'))).rejects.toMatchObject(expected)
+    await expect(attempt(variant('aws-mfa'))).rejects.toMatchObject(expected)
+    await expect(attempt(variant('aws-profile'), 'role')).rejects.toMatchObject(expected)
+    await expect(attempt({ ...variant('aws-instance'), context: 'http://minio.example/latest/meta-data/iam/security-credentials/' })).rejects.toMatchObject(expected)
+    expect(used).toEqual([])
   })
 
   test('a region cannot name another host', () => {

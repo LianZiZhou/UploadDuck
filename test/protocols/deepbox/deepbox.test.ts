@@ -425,7 +425,9 @@ describe('deepbox', () => {
   it('creates links for downloads and uploads', async () => {
     add('a.txt', 'abc')
     await s.features.mkdir!(folder(`${DOCS}/d`))
-    const { download, upload } = s.features.share!
+    const { download, upload, maxDays } = s.features.share!
+    // Download links always last 30 minutes.
+    expect(maxDays).toEqual({ download: 0 })
     const link = await download!.create(file(`${DOCS}/a.txt`))
     expect(link.kind).toBe('signed')
     expect(link.expires! - Date.now()).toBeGreaterThan(29 * 60_000)

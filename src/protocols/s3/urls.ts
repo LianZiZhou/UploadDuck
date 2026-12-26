@@ -55,6 +55,8 @@ export async function urls(s: S3Session, item: RemoteItem, options: OpOptions = 
 export function shareFeature(s: S3Session): ShareFeature {
   return {
     password: false,
+    // Temporary credentials can end earlier; the finished link tells when.
+    ...(Number.isFinite(s.maxPresignSeconds) && { maxDays: { download: Math.floor(s.maxPresignSeconds / DAY) } }),
     download: {
       supported: item => !isFolder(item) && !isBucket(item) && !isRoot(item) && item.fileId === undefined,
       async create(item, options = {}) {

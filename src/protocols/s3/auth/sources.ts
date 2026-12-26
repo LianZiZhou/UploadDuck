@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { BackendError, isCanceled, toBackendError } from '../../../core/errors.ts'
 import { awsCodeOf } from './client.ts'
 import { ConsoleSignIn, cachedLogin } from './console.ts'
+import { endpointOf } from './endpoints.ts'
 import { containerCredentials, instanceCredentials } from './metadata.ts'
 import { processCredentials } from './process.ts'
 import { awsDirectory, loadAwsConfig } from './profiles.ts'
@@ -16,6 +17,12 @@ import type { RoleRequest } from './sts.ts'
 import type { AuthEnv, AwsCredentials } from './types.ts'
 
 const regionOf = (env: AuthEnv): string | undefined => env.host.region || env.descriptor.region || undefined
+/** Region of the token service, whose address is checked before the user signs in or enters a code. */
+function tokenRegion(env: AuthEnv): string | undefined {
+  const region = regionOf(env)
+  endpointOf('sts', region, env.context.options)
+  return region
+}
 const CODE_REASON = 'Enter the current code of your MFA device.'
 
 function roleRequest(env: AuthEnv, roleArn: string | undefined, name?: string): RoleRequest {
@@ -36,7 +43,7 @@ async function askForRole(env: AuthEnv): Promise<string> {
 
 /** STS AssumeRole with an access key. MFA is used when configured, and offered when the role denies access without it. */
 export async function roleCredentials(env: AuthEnv, credentials: AwsCredentials, signal: AbortSignal): Promise<Loaded> {
-  const region = regionOf(env)
+  const region = tokenRegion(env)
   const options = { signal, ...(region && { region }) }
   const role = roleRequest(env, roleOf(env) ?? await askForRole(env))
   const serial = mfaOf(env)
@@ -53,7 +60,7 @@ export async function roleCredentials(env: AuthEnv, credentials: AwsCredentials,
 
 /** STS GetSessionToken with MFA. */
 export async function mfaSessionCredentials(env: AuthEnv, credentials: AwsCredentials, signal: AbortSignal): Promise<Loaded> {
-  const region = regionOf(env)
+  const region = tokenRegion(env)
   const durationSeconds = setting(env, 's3.assumerole.durationseconds')
   const options = { signal, ...(region && { region }), ...(durationSeconds && { durationSeconds }) }
   const serial = mfaOf(env)
@@ -71,8 +78,8 @@ export async function webIdentityCredentials(env: AuthEnv, signal: AbortSignal):
   const { host, descriptor, context } = env
   const config = descriptor.oauth
   if (!config) throw new BackendError('invalid-argument', 'The connection profile names no OpenID Connect provider.')
+  const region = tokenRegion(env)
   const arn = roleOf(env) ?? (descriptor.roleConfigurable ? await askForRole(env) : undefined)
-  const region = regionOf(env)
   let tokens = await context.oauth.authorize(host, descriptor, config, { signal })
   const tokenOf = () => tokens.idToken ?? tokens.accessToken
   const exchange = () => {

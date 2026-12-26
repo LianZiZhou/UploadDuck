@@ -168,7 +168,8 @@ export class Transfers {
     this.#connections.set(holder, connection)
     const release = () => { this.#connections.delete(holder); return this.#browsers.release(connection, holder) }
     try {
-      await this.#openVaults(connection, host, this.#run(transfer))
+      // A removed transfer has no run anymore; what it has left on the server is being cleaned up.
+      await this.#openVaults(connection, host, this.#snapshots.has(transfer.id) ? this.#run(transfer) : undefined)
       const mode = this.#mode(host)
       const vaults = vaultsOf(host)
       const check = () => {

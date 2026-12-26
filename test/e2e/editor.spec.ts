@@ -20,6 +20,7 @@ async function chooseEditor(duck: Duck, page: Page, program: string): Promise<vo
 }
 
 test('edit in an external editor, upload after every save', async ({ duck, servers }) => {
+  test.skip(process.platform === 'darwin', 'macOS hands files to applications with events, which a script does not get')
   const server = await servers.sftp({ password: 'secret' })
   const file = join(server.root, 'notes & plans.txt')
   writeFileSync(file, 'original\n')

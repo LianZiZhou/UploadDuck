@@ -147,14 +147,14 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
         optional(remote, s => s.features.location?.get(container, o)),
         optional(remote, s => s.features.versioning?.config?.get(container, o)),
         optional(remote, async s => s.features.lifecycle && { value: await s.features.lifecycle.get(container, o), transitionClasses: s.features.lifecycle.transitionClasses }),
-        optional(remote, s => s.features.logging?.get(container, o)),
+        optional(remote, async s => s.features.logging && { value: await s.features.logging.get(container, o), ...(s.features.logging.account && { account: true }) }),
         optional(remote, s => s.features.logging?.targets?.(container, o)),
         optional(remote, s => s.features.transferAcceleration?.get(container, o)),
       ])
       return {
         ...(links && { urls: links }), ...(classes?.length && { storageClass: { options: classes, ...(storageClass !== undefined && { value: storageClass }) } }),
         ...(algorithms && { encryption: { options: algorithms, ...(encryption && { value: encryption }) } }), ...(location !== undefined && { location }),
-        ...(versions && { versioning: versions }), ...(lifecycle && { lifecycle }), ...(logging && { logging: { value: logging, targets: targets ?? [] } }),
+        ...(versions && { versioning: versions }), ...(lifecycle && { lifecycle }), ...(logging && { logging: { ...logging, targets: targets ?? [] } }),
         ...(acceleration !== undefined && { transferAcceleration: acceleration }),
       }
     },

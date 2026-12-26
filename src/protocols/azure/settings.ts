@@ -177,6 +177,7 @@ export function loggingFeature(client: AzureClient): LoggingFeature {
   const request = { query: { restype: 'service', comp: 'properties' } }
   const read = async (signal?: AbortSignal) => child(await client.xml({ ...request, ...(signal && { signal }) }), 'Logging')
   return {
+    account: true,
     async get(_volume, o) {
       const logging = await read(o?.signal)
       return { enabled: ['Read', 'Write', 'Delete'].some(kind => textOf(logging, kind) === 'true'), target: '$logs' }

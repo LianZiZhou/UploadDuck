@@ -22,7 +22,7 @@ const duck = { username: 'duck', password: 'invented quack' }
 const root = { path: '/', type: 'directory' as const }
 
 /** Time-based one-time password, RFC 6238. */
-function oneTimeCode(secret: string, now = Date.now()): string {
+function oneTimeCode(secret: string, now: number): string {
   let bits = ''
   for (const c of secret.replace(/=+$/, '')) bits += 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')
   const key = Buffer.from(bits.match(/.{8}/g)!.map(b => parseInt(b, 2)))
@@ -134,20 +134,20 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
         await server.asUser(user, 'POST', 'user/totp/save', { enabled: true, config_name: 'Default', secret: { status: 'Plain', payload: secret }, protocols: ['SSH'] })
       })
       afterAll(async () => { await server?.close() })
-      // The codes of the previous and the next period are accepted as well, and a code can be used again.
-      const login = () => using(target, async (session, { context }) => {
+      // SFTPGo accepts every code once, and besides the present period also the one before and after it.
+      const login = (period: number) => using(target, async (session, { context }) => {
         expect(await listAll(session, root)).toEqual([])
         expect(context.prompts).toHaveLength(1)
         expect(context.prompts[0]!.fields.password!.label).toMatch(/code/i)
         // The code must not replace the stored password.
         expect(context.saved[0]!.password).toBe(user.password)
-      }, { answers: [{ username: user.username, password: oneTimeCode(secret) }] })
+      }, { answers: [{ username: user.username, password: oneTimeCode(secret, Date.now() + period * 30_000) }] })
 
-      it('asks for the code', login)
+      it('asks for the code', () => login(0))
       it('asks for the code after the server has refused another user', async () => {
         const { session } = await create(target, { credentials: { username: 'somebody', password: 'wrong' } })
         await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
-        await login()
+        await login(1)
       })
     })
     it('refuses a changed host key', async () => {

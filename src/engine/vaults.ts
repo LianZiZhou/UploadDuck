@@ -90,12 +90,14 @@ export class VaultAccess {
         throw err
       }
     }
+    // Without the credential store there is nothing to offer.
+    const offer = options.getBoolean('connection.login.keychain', true) && { save: true, saveDefault: options.getBoolean('cryptomator.vault.keychain', false) }
     const saved = await secrets.getSecret(SERVICE, account(path))
     let problem = saved === undefined ? undefined : await attempt(saved)
     if (saved !== undefined && problem === undefined) return true
     for (;;) {
       const message = `${problem === undefined ? '' : problem + '. '}Provide your passphrase to unlock the Cryptomator Vault ${basename(path)}`
-      const answer = await prompts.ask({ kind: 'text', title: 'Unlock Vault', message, secret: true, save: options.getBoolean('cryptomator.vault.keychain', false) }, remote.signal)
+      const answer = await prompts.ask({ kind: 'text', title: 'Unlock Vault', message, secret: true, ...offer }, remote.signal)
       if (!answer) { this.#declined.add(path); this.#known.set(path, 'locked'); return false }
       problem = await attempt(answer.value)
       if (problem !== undefined) continue

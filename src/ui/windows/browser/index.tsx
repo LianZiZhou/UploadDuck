@@ -37,7 +37,7 @@ async function open(id: string, params: WindowParams, windows: WindowList): Prom
   const { duck } = window
   const prefs = await loadPrefs(duck.engine, e => void showError(e))
   const info = await duck.shell.call('app.info')
-  const ui = createPageUi(() => prefs.bool('cryptomator.vault.keychain'))
+  const ui = createPageUi(() => prefs.bool('connection.login.keychain') ? prefs.bool('cryptomator.vault.keychain') : undefined)
   return createController({ id, params, duck, prefs, ui, info, page, clipboard: createClipboard(), activateWindow: windows.activate })
 }
 

@@ -23,6 +23,11 @@ const variable = (key: string) => 'UPLOADDUCK_' + key.toUpperCase().replace(/[^A
 const NOT_IN_PROFILES = [
   'ssh.config.file', 's3.aws.directory', 's3.sso.endpoint', 's3.sso-oidc.endpoint', 's3.signin.endpoint', 'sharepoint.graph.url', 'cdn.keycdn.endpoint', 's3.kms.endpoint', 's3.cloudfront.endpoint',
   'connection.proxy.url',
+  // Whoever made a ticket knows its key and could pass off a false server as proven. The realm may come from a bookmark: the own KDC decides
+  // whether there is a ticket for it, and the host key is still checked.
+  'ssh.authentication.gssapi.ticketcache',
+  // Name programs that are run.
+  'ssh.authentication.gssapi.mit', 'ssh.authentication.gssapi.mit.directory', 'ssh.authentication.gssapi.mit.directory.find',
 ]
 /** Profiles have a documented key for this one and bring their own login. */
 const NOT_IN_BOOKMARKS = [...NOT_IN_PROFILES, 's3.sts.endpoint']

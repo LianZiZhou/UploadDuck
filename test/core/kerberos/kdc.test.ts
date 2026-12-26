@@ -187,5 +187,10 @@ describe('name of the service', () => {
     await createInitiator('host@files.quack.test', { ...await client({ 'QUACK.TEST': [at(kdc)] }), delegate: true })
     expect(forwarding(kdc)).toEqual(['udp krbtgt/QUACK.TEST'])
   })
+  it.each(['A B', 'A/B', 'A@B', 'A\nB', 'A\u001b[2J'])('refuses the realm %j before anybody is asked', async realm => {
+    const kdc = await start()
+    await expect(createInitiator('host@files.quack.test', { ...await client({ 'QUACK.TEST': [at(kdc)] }), realm })).rejects.toMatchObject({ code: 'invalid-argument', message: 'host@files.quack.test is not the name of a service' })
+    expect(kdc.requests).toEqual([])
+  })
   it.each(['host', '@files', 'host@', 'host@a/b', 'host@a@b'])('refuses %j', async name => { await expect(createInitiator(name, await client({}))).rejects.toMatchObject({ code: 'invalid-argument' }) })
 })

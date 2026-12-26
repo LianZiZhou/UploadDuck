@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, shot, test } from './support/app.ts'
 import { S3_KEY, S3_SECRET } from './support/servers.ts'
-import { button, check, connected, dialog, field, list, menu, names, openConnection, path, press, row, SFTP, status, trustCertificate } from './support/ui.ts'
+import { button, check, connected, connectSftp, dialog, field, list, menu, names, openConnection, path, press, row, SFTP, shortcut, status, trustCertificate } from './support/ui.ts'
 
 test('SFTP: unknown host key, wrong password, then the right one', async ({ duck, servers }) => {
   const server = await servers.sftp({ password: 'correct horse' })
@@ -44,6 +44,22 @@ test('SFTP: unknown host key, wrong password, then the right one', async ({ duck
   await expect(status(page)).toContainText('Ready')
   await openConnection(page, { ...login, password: 'correct horse' })
   await connected(page, '/')
+})
+
+test.describe('without the credential store', () => {
+  test.use({ settings: { 'connection.login.keychain': 'false' } })
+  test('SFTP: the dialog does not offer to save the password', async ({ duck, servers }) => {
+    const server = await servers.sftp({ password: 'correct horse' })
+    const page = await duck.start()
+    await shortcut(page, 'Control+o')
+    const box = dialog(page, 'Open Connection')
+    await expect(field(box, 'Password')).toBeVisible()
+    await expect(box.getByText('Save Password')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(box).toBeHidden()
+    await connectSftp(page, server, 'correct horse')
+    expect(duck.profile.secrets()).toEqual({})
+  })
 })
 
 test('SFTP: a changed host key is refused by default', async ({ duck, servers }) => {
@@ -122,7 +138,7 @@ test('S3: enable a connection profile, create a bucket, open a signed URL', asyn
   await openConnection(page, { protocol: 'S3 (HTTP)', port: server.port, username: S3_KEY, password: S3_SECRET })
   await connected(page, '/')
   await list(page).focus()
-  await page.keyboard.press('Control+Shift+n')
+  await shortcut(page, 'Control+Shift+n')
   const volume = dialog(page, 'New Volume')
   await field(volume, 'Name:').fill('e2e-bucket')
   await shot(duck, page, 'dialog-new-volume')
@@ -130,7 +146,7 @@ test('S3: enable a connection profile, create a bucket, open a signed URL', asyn
   await row(page, 'e2e-bucket').dblclick()
   await expect(path(page)).toHaveValue('/e2e-bucket')
   await list(page).focus()
-  await page.keyboard.press('Control+Shift+f')
+  await shortcut(page, 'Control+Shift+f')
   const file = dialog(page, 'New File')
   await file.getByRole('textbox').fill('empty & more.txt')
   await button(file, 'Create').click()

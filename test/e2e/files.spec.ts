@@ -90,7 +90,7 @@ test('browse, outline, new folder, rename, duplicate, delete', async ({ duck, se
 
   // ---- delete a file and a folder with contents
   await row(page, 'copy.txt').click()
-  await row(page, 'web').click({ modifiers: ['Control'] })
+  await row(page, 'web').click({ modifiers: ['ControlOrMeta'] })
   await expect(status(page)).toContainText('2 selected')
   await press(page, 'Delete')
   const remove = page.getByRole('dialog')

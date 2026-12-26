@@ -12,5 +12,5 @@ it.each(['true', 'false'])('proposes to save vault passwords as chosen in the pr
   const other = await h.connect()
   other.answer(() => null)
   await other.call('browser.list', other.id, folder('/v'))
-  expect(other.prompts).toMatchObject([{ kind: 'text', title: 'Unlock Vault', save: value === 'true' }])
+  expect(other.prompts).toMatchObject([{ kind: 'text', title: 'Unlock Vault', save: true, saveDefault: value === 'true' }])
 })

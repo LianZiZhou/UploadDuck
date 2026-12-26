@@ -124,6 +124,15 @@ describe('KeyCDN', () => {
     cdn.close()
   })
 
+  test('the API key is not sent without encryption', async () => {
+    const context = createTestContext({ options: { 'cdn.provider': 'keycdn', 'cdn.keycdn.endpoint': 'http://keycdn.example' }, credentials: { password: 'sk_prod_key' } })
+    let connections = 0
+    context.connector.connect = async () => { connections++; throw new Error('not reached') }
+    const cdn = createCustomOriginCdn({ host: testHost(S3, { protocol: 'ftp', hostname: 'ftp.example.org' }), descriptor: S3, context })
+    await expect(cdn.read(root, 'custom')).rejects.toMatchObject({ code: 'invalid-argument', message: 'The connection to keycdn.example is not encrypted. Passwords and files can be read by others on the network.' })
+    expect(connections).toBe(0)
+  })
+
   test('the API key does not follow a redirect', async () => {
     let stolen = 0
     const thief = createServer((_req, res) => { stolen++; res.end('{}') })

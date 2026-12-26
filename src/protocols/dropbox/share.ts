@@ -68,9 +68,11 @@ async function createRequest(api: DropboxApi, folder: PathRef, options: ShareOpt
 }
 
 export function share(api: DropboxApi, account: Account): ShareFeature {
+  const basic = account.account_type['.tag'] === 'basic'
   return {
-    // Basic accounts can only create public links.
-    password: account.account_type['.tag'] !== 'basic',
+    // Basic accounts can only create public links that do not expire, and file requests without a deadline.
+    password: !basic,
+    ...(basic && { maxDays: { download: 0, upload: 0 } }),
     download: { supported: item => !isRoot(item), create: (item, options = {}) => createLink(api, item, options) },
     upload: { supported: item => isFolder(item) && !isRoot(item), create: (item, options = {}) => createRequest(api, item, options) },
     ...(account.team && { recipients: async () => AUDIENCES }),

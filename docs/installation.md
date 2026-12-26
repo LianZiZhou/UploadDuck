@@ -56,6 +56,8 @@ See [Command line](cli.md).
 
 Linux uses `XDG_CONFIG_HOME` and `XDG_STATE_HOME` when they are set. The environment variable `UPLOADDUCK_HOME` puts everything into one folder of your choice, for example on a USB drive. Passwords stay in the credential store of the operating system in any case.
 
-The folder contains `preferences.json`, and `Bookmarks`, `History` and `Profiles` with one file per entry. To move to another computer, copy it while UploadDuck is not running, and enter the passwords again.
+If the application crashes because of an error in native code, it keeps a report in the folder `Crashes` inside the folder for log files. When it starts, it deletes all but the three newest reports, and those older than 30 days. Reports are never uploaded. **A report holds parts of the memory and may contain passwords**, so think twice before you give one to somebody. `uduck` writes no such reports.
+
+The folder with the settings contains `preferences.json`, and `Bookmarks`, `History` and `Profiles` with one file per entry. To move to another computer, copy it while UploadDuck is not running, and enter the passwords again.
 
 Uninstalling leaves this folder in place. Delete it yourself if you no longer need it.

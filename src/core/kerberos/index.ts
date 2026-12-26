@@ -9,6 +9,8 @@ import type { Call, Environment } from './environment.ts'
 import { KerberosInitiator } from './gss.ts'
 import type { Initiator } from './gss.ts'
 import { formatPrincipal } from './messages.ts'
+import { copyTicket } from './mit.ts'
+import type { MitOptions } from './mit.ts'
 import { SpnegoInitiator } from './spnego.ts'
 import { cachedTicket, forwardedTicket, loginTicket, serviceTicket } from './tickets.ts'
 import type { Service } from './tickets.ts'
@@ -22,6 +24,10 @@ export type { Environment } from './environment.ts'
 
 export interface KerberosOptions {
   log?: Logger
+  /** Credential cache selected by the user, like `KRB5CCNAME`. Never take it from a bookmark: whoever has made the file knows its keys. */
+  cache?: string
+  /** Use the tickets of MIT Kerberos for Windows, which its own programs have to copy. */
+  mit?: MitOptions
   /** Realm of the server. By default it comes from the configuration, the KDC or DNS. */
   realm?: string
   /** Wrap the tokens in SPNEGO, as HTTP `Negotiate` requires. */
@@ -44,12 +50,12 @@ export interface TicketStatus {
   reason?: string
 }
 
-/** Whether the user has a ticket to log in to a service, given as `host@files.example.net`. Only reads local files and never rejects. */
+/** Whether the user has a ticket to log in to a service, given as `host@files.example.net`. Uses no network and never rejects. */
 export async function ticketStatus(service: string, options: KerberosOptions): Promise<TicketStatus> {
   try {
     const target = parseService(service, options.realm)
     const call = createCall(options)
-    const { cache } = await selectCache(target, call)
+    const { cache } = await selectCache(target, call, options)
     const user = formatPrincipal(cache.principal)
     if (cachedTicket(cache, target, target.host, call)) return { usable: true, user }
     const login = loginTicket(cache, call)
@@ -63,7 +69,7 @@ export async function ticketStatus(service: string, options: KerberosOptions): P
 export async function createInitiator(service: string, options: KerberosOptions): Promise<Initiator> {
   const target = parseService(service, options.realm)
   const call = createCall(options)
-  const { cache, config } = await selectCache(target, call)
+  const { cache, config } = await selectCache(target, call, options)
   const { credential, clock, renamed } = await serviceTicket(cache, target, config, call)
   const forwarded = options.delegate && !renamed ? await forwardedTicket(cache, clock, config, call) : undefined
   if (options.delegate && !forwarded) call.log.warn('The Kerberos ticket cannot be delegated')
@@ -79,7 +85,7 @@ function createCall({ log = silent, signal, timeout = 10_000, environment }: Ker
 function parseService(text: string, realm?: string): Service {
   const at = text.indexOf('@')
   const service = text.slice(0, at), host = text.slice(at + 1).toLowerCase().replace(/\.$/, '')
-  if (at < 1 || !host || /[/@\s]/.test(host)) throw new BackendError('invalid-argument', `${text} is not the name of a service`)
+  if (at < 1 || !host || /[/@\s]/.test(host) || /[/:@\s\x00-\x1f\x7f]/.test(realm ?? '')) throw new BackendError('invalid-argument', `${text} is not the name of a service`)
   return { service, host, ...(realm && { realm }) }
 }
 
@@ -90,9 +96,9 @@ const NO_TICKET: Partial<Record<NodeJS.Platform, string>> = {
 }
 
 /** Of several caches the one with a user in the realm of the service. */
-async function selectCache(target: Service, call: Call): Promise<{ cache: CredentialCache; config: KerberosConfig }> {
+async function selectCache(target: Service, call: Call, { cache: selected, mit }: KerberosOptions): Promise<{ cache: CredentialCache; config: KerberosConfig }> {
   const config = await loadConfig(call.environment)
-  const caches = await readCaches(config, call.environment)
+  const caches = await readCaches(config, call.environment, selected, mit && (name => copyTicket(mit, call, name)))
   const realm = target.realm ?? realmOfHost(config, target.host)
   const usable = caches.filter(c => !('reason' in loginTicket(c, call)))
   const cache = usable.find(c => c.principal.realm === realm) ?? usable[0] ?? caches[0]

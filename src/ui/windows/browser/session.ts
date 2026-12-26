@@ -88,16 +88,17 @@ export function createSession({ id, engine, prefs, onError, onClosed }: SessionO
   }) as DuckBridge['engine']['call']
 
   // ---- rows
-  let rowsFor: SessionState | undefined, rowsCache: Row[] = []
+  let rowsFor: SessionState | undefined, rowsCache: Row[] = [], rowsVersions = false
   function rows(state = get()): Row[] {
-    const last = rowsFor
-    if (last && ROW_INPUTS.every(k => last[k] === state[k])) return rowsCache
+    const last = rowsFor, versions = prefs.get('browser.columns').split(',').includes('version')
+    if (last && versions === rowsVersions && ROW_INPUTS.every(k => last[k] === state[k])) return rowsCache
     rowsFor = state
+    rowsVersions = versions
     const { workdir, search, sort, showHidden, listings, expanded, filter } = state
     const base = { sort, showHidden, outline: state.view === 'outline' }
     rowsCache = !workdir ? []
       : search ? buildSearchRows({ ...base, directory: search.directory, results: search.results, collapsed: search.collapsed, known })
-      : buildRows({ ...base, directory: workdir.path, listings, expanded, filter })
+      : buildRows({ ...base, directory: workdir.path, listings, expanded, filter, versions })
     return rowsCache
   }
   let selectedFor: { rows: Row[]; selection: ReadonlySet<string>; items: RemoteItem[] } | undefined

@@ -3,6 +3,7 @@ import { Check, Choice, Group, Hint, useFlag } from '../controls.tsx'
 
 export function CryptomatorPage() {
   const enabled = useFlag('cryptomator.enable')
+  const store = useFlag('connection.login.keychain')
   return (
     <>
       <Group label={t('Cryptomator')}>
@@ -11,7 +12,7 @@ export function CryptomatorPage() {
         <Hint>{t('You are asked for the password when a folder with a vault is opened.')}</Hint>
       </Group>
       <Group label={t('Passwords')}>
-        <Check k="cryptomator.vault.keychain" label={t('&Save vault passwords by default')} disabled={!enabled} />
+        <Check k="cryptomator.vault.keychain" label={t('&Save vault passwords by default')} disabled={!enabled || !store} />
         <Hint>{t('Selects the option Save Password in the prompt. Vaults without a saved password have to be unlocked again after reconnecting.')}</Hint>
       </Group>
       <Group label={t('New Vaults')}>

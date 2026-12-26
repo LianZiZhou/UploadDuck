@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, shot, test } from './support/app.ts'
-import { bookmark, button, check, connected, allowHostKey, field, menu, path, press, row, select, SFTP } from './support/ui.ts'
+import { allowHostKey, bookmark, button, check, connected, field, menu, path, press, row, select, SFTP, shortcut } from './support/ui.ts'
 
 test('create and edit a bookmark, reopen it after a restart', async ({ duck, servers }) => {
   const server = await servers.sftp({ password: 'bookmark secret' })
@@ -39,7 +39,7 @@ test('create and edit a bookmark, reopen it after a restart', async ({ duck, ser
   // ---- after a restart
   page = await duck.start()
   await bookmark(page, 'My Pond').click()
-  await page.keyboard.press('Control+e')
+  await shortcut(page, 'Control+e')
   editor = await duck.window(/^Bookmark - My Pond$/)
   await expect(field(editor, 'Path')).toHaveValue('/www')
   await field(editor, 'Nickname').fill('Our Pond')
@@ -66,7 +66,7 @@ test('the workspace opens two servers again after a restart', async ({ duck, ser
   writeFileSync(join(first.root, 'first.txt'), '1')
   writeFileSync(join(second.root, 'second.txt'), '2')
   const login = async (page: Awaited<ReturnType<typeof duck.start>>, port: number, password: string) => {
-    await page.keyboard.press('Control+o')
+    await shortcut(page, 'Control+o')
     const box = page.getByRole('dialog', { name: 'Open Connection' })
     await select(box.getByRole('combobox').first(), SFTP)
     await field(box, 'Server').fill('127.0.0.1')

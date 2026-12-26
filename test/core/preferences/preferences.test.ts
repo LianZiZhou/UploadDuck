@@ -153,7 +153,8 @@ describe('createPreferences', () => {
   })
   it('does not let bookmarks and profiles run programs or redirect logins', () => {
     // `ssh.config.file` names a file with ProxyCommand, `s3.aws.directory` one with credential_process.
-    const keys = ['ssh.config.file', 's3.aws.directory', 's3.sso.endpoint', 's3.sso-oidc.endpoint', 's3.signin.endpoint', 'sharepoint.graph.url', 'cdn.keycdn.endpoint', 'connection.proxy.url']
+    const keys = ['ssh.config.file', 's3.aws.directory', 's3.sso.endpoint', 's3.sso-oidc.endpoint', 's3.signin.endpoint', 'sharepoint.graph.url', 'cdn.keycdn.endpoint', 'connection.proxy.url', 'ssh.authentication.gssapi.ticketcache',
+      'ssh.authentication.gssapi.mit', 'ssh.authentication.gssapi.mit.directory', 'ssh.authentication.gssapi.mit.directory.find']
     const foreign = Object.fromEntries([...keys, 's3.sts.endpoint'].map(key => [key, '//evil.example/x']))
     const descriptor = defineProtocol({ id: 's3', name: 'S3', description: 'S3', schemes: ['s3'], category: 'storage', secure: true, defaultPort: 443, properties: foreign })
     const prefs = createPreferences(paths(), { env: { 'ssh.config.file': '/home/me/ssh_config' } })

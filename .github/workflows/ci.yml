@@ -95,6 +95,19 @@ jobs:
         env:
           # There is no secret that a pull request could steal.
           CSC_FOR_PULL_REQUEST: 'true'
+      - name: Test whole scenarios against real servers
+        # The files that were packed; the packed program itself cannot load the stand-ins for file dialogs and the like.
+        run: $DISPLAY_SERVER npm run test:e2e
+        env:
+          UPLOADDUCK_E2E_APP: dist
+      - name: Keep pictures and logs of failed scenarios
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ matrix.system }}
+          path: .tmp/e2e/results
+          include-hidden-files: true
+          if-no-files-found: ignore
       - name: Check the packed licences
         run: npm run licenses -- "--packed=${{ matrix.resources }}"
       - name: Test the packed application

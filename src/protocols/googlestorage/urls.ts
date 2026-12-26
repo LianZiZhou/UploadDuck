@@ -72,6 +72,7 @@ export function shareFeature(api: StorageApi): ShareFeature {
   const { account } = api.tokens
   return {
     password: false,
+    maxDays: { download: account ? MAX_PRESIGN_SECONDS / DAY : 0 },
     download: {
       supported: item => item.type === 'file' && !item.versionId,
       async create(item: PathRef, { expires, recipient = EVERYONE, password, signal }: ShareOptions = {}) {

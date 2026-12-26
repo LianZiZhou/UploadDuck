@@ -19,15 +19,21 @@ import { FakeCredentials } from './support.ts'
 let peer: Peer, root: string, engine: Engine, store: Session, features: SessionFeatures
 let limits: (f: SessionFeatures) => SessionFeatures
 const folder = (path: string): PathRef => ({ path, type: 'directory' }), file = (path: string): PathRef => ({ path, type: 'file' })
-const B = '/vaults'
+/** Every test has a bucket of its own, so that one that fails leaves nothing in the way of the next. */
+let B = '', buckets = 0
+/** Questions that a test did not expect. */
+let unexpected: string[] = []
 
 describe.skipIf(!available)('vaults on S3', () => {
-  beforeAll(async () => { peer = await startPeer(); store = await connectS3(peer.port, { descriptor: plain }); features = store.features; await features.mkdir!({ path: B, type: 'volume' }) })
+  beforeAll(async () => { peer = await startPeer(); store = await connectS3(peer.port, { descriptor: plain }); features = store.features })
   afterAll(async () => { await store?.close(); await peer?.stop() })
   beforeEach(async () => {
     await mkdir(resolve('.tmp/review-engine'), { recursive: true })
     root = await mkdtemp(resolve('.tmp/review-engine/s3-'))
     limits = f => f
+    unexpected = []
+    B = `/vaults-${++buckets}`
+    await features.mkdir!({ path: B, type: 'volume' })
     const sub = (name: string) => join(root, name)
     const paths = createAppPaths({ support: root, bookmarks: sub('Bookmarks'), history: sub('History'), profiles: sub('Profiles'), sessions: sub('Sessions'), transfers: sub('Transfers'), logs: sub('Logs'), temp: sub('Temp'), downloads: sub('Downloads') })
     const services = await createServices(paths, { openExternal: async () => {}, notify() {}, resolveSystemProxy: async () => 'DIRECT', setProgress() {} })
@@ -39,7 +45,7 @@ describe.skipIf(!available)('vaults on S3', () => {
   afterEach(async () => {
     await engine.shutdown()
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-    for (const i of await listAll(store, { path: B, type: 'volume' })) await features.delete!.run([i])
+    expect(unexpected).toEqual([])
   })
 
   function open(id: string) {
@@ -47,7 +53,11 @@ describe.skipIf(!available)('vaults on S3', () => {
     engine.connectWindow(remote, id, 'browser')
     const client = createRpcClient<EngineMethods, EngineEvents>(local)
     const prompts: PromptRequest[] = [], answers: unknown[] = []
-    client.on('prompt', p => { prompts.push(p); void client.call('prompt.respond', p.id, (p.kind === 'text' ? { value: 'correct', save: false } : answers.shift()) as never) })
+    client.on('prompt', p => {
+      prompts.push(p)
+      if (p.kind !== 'text' && !answers.length) unexpected.push('message' in p ? p.message : p.kind)
+      void client.call('prompt.respond', p.id, (p.kind === 'text' ? { value: 'correct', save: false } : answers.shift() ?? { ok: false }) as never)
+    })
     return { ...client, prompts, answers, id, connect: () => client.call('browser.connect', id, { uuid: id, protocol: 's3', vendor: 'test', hostname: '127.0.0.1', port: peer.port, username: KEYS.username! }, KEYS) }
   }
   /** All objects below a folder with their contents, read by a session that knows nothing about vaults. */

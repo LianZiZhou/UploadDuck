@@ -46,6 +46,69 @@ it('opens finished downloads on request', async () => {
   await until(() => expect(h.external).toEqual([pathToFileURL(join(h.paths.downloads, 'a.txt')).href]))
 })
 
+describe('the rest of an upload on the server, when its transfer is removed', () => {
+  /** Stops an upload in parts half-way and closes its window. */
+  async function interrupted(remote: string): Promise<string> {
+    s.multipart = { minPartSize: 1, threshold: 1024 }
+    let parts = 0
+    s.before = async op => { if (op === 'multipart-part' && ++parts > 1) await new Promise(r => setTimeout(r, 5000).unref()) }
+    const { id } = await w.call('transfers.add', { kind: 'upload', host: testHost(), exists: 'overwrite', roots: [{ remote: file(remote), local: await local('big.bin', 'x'.repeat(3 * 1024 * 1024)) }] }, w.id)
+    await until(() => expect(s.uploads.size).toBe(1))
+    await until(() => expect(parts).toBeGreaterThan(1))
+    await w.call('transfers.stop', [id])
+    await finished(w, id)
+    s.before = undefined
+    expect(s.uploads.size).toBe(1)
+    await w.call('browser.disconnect', w.id)
+    await until(() => expect(s.sessions).toBe(0))
+    return id
+  }
+  const settled = () => new Promise(r => setTimeout(r, 500))
+
+  it('is cleaned up with the saved password', async () => {
+    const id = await interrupted('/big.bin'), t = h.window('t', 'transfers')
+    s.password = 'secret'
+    h.credentials.passwords.set('one alice', { password: 'secret' })
+    await t.call('transfers.remove', [id])
+    await until(() => expect(s.uploads.size).toBe(0))
+    expect([w.prompts, t.prompts]).toEqual([[], []])
+  })
+  it('is no reason to ask for a password', async () => {
+    const id = await interrupted('/big.bin'), t = h.window('t', 'transfers')
+    s.password = 'secret'
+    await t.call('transfers.remove', [id])
+    await settled()
+    expect([w.prompts, t.prompts]).toEqual([[], []])
+    // Whoever comes next is asked as usual.
+    t.answer(() => ({ username: 'alice', password: 'secret' }))
+    s.put('/a.txt', 'one')
+    expect((await run(t, { kind: 'download', roots: [{ remote: file('/a.txt') }] })).state).toBe('complete')
+    expect(t.prompts.map(p => p.kind)).toEqual(['login'])
+  })
+  it('is no reason to ask for the passphrase of a vault', async () => {
+    await w.call('files.mkvault', w.id, folder('/'), 'v', { passphrase: 'correct' })
+    const id = await interrupted('/v/big.bin'), t = h.window('t', 'transfers')
+    await t.call('transfers.remove', [id])
+    await settled()
+    expect([w.prompts, t.prompts]).toEqual([[], []])
+  })
+  it('does not silence the questions of a transfer that starts meanwhile', async () => {
+    const id = await interrupted('/big.bin'), t = h.window('t', 'transfers')
+    s.password = 'secret'
+    // Both need a connection at the same time, and it takes a while.
+    const { load } = h.credentials
+    let logins = 0
+    h.credentials.load = async host => { logins++; await new Promise(r => setTimeout(r, 200)); return load.call(h.credentials, host) }
+    s.put('/a.txt', 'one')
+    t.answer(() => ({ username: 'alice', password: 'secret' }))
+    await t.call('transfers.remove', [id])
+    await until(() => expect(logins).toBe(1))
+    const transfer = await run(t, { kind: 'download', roots: [{ remote: file('/a.txt') }] })
+    expect(transfer.state).toBe('complete')
+    expect(t.prompts.map(p => p.kind)).toEqual(['login'])
+  })
+})
+
 it('refreshes the windows after an upload', async () => {
   s.dir('/d')
   const other = await h.connect()

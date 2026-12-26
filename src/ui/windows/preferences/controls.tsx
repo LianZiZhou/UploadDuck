@@ -121,6 +121,9 @@ export function Amount({ k, label, min, max, step, unit, scale = 1, disabled, la
   )
 }
 
+/** Options without an effect on this system are not shown. The Advanced page lists all of them. */
+export const platform = (): string | undefined => document.documentElement.dataset.platform
+
 /** Reads a boolean that enables other controls. */
 export const useFlag = (k: string): boolean => usePrefs().get(k) === 'true'
 

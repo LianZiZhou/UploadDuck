@@ -15,7 +15,7 @@ export interface Capabilities {
   permissions: boolean; owner: boolean; group: boolean; timestamps: boolean; acl: boolean; metadata: boolean
   storageClass: boolean; encryption: boolean; location: boolean; versions: boolean; revert: boolean; versioningConfig: boolean
   lifecycle: boolean; logging: boolean; transferAcceleration: boolean; serverSearch: boolean; quota: boolean
-  shareDownload: boolean; shareUpload: boolean; sharePassword: boolean; shareSearch: boolean; command: boolean; restore: boolean; cdn: boolean
+  shareDownload: boolean; shareUpload: boolean; sharePassword: boolean; shareSearch: boolean; /** See `ShareFeature.maxDays`. */ shareMaxDays?: { download?: number; upload?: number }; command: boolean; restore: boolean; cdn: boolean
   archive: ArchiveFormat[]
   regions: Choice[]; defaultRegion?: string
 }
@@ -46,7 +46,8 @@ export interface InfoData {
   location?: string
   versioning?: { enabled: boolean; mfaDelete?: boolean }
   lifecycle?: { value: LifecycleConfig; transitionClasses: Choice[] }
-  logging?: { value: LoggingConfig; targets: string[] }
+  /** `account`: see `LoggingFeature`. */
+  logging?: { value: LoggingConfig; targets: string[]; account?: boolean }
   transferAcceleration?: boolean
   cdn?: { name: string; methods: CdnMethod[]; distribution: CdnDistribution; supports: { index: boolean; cname: boolean; logging: boolean; analytics: boolean; purge: boolean } }
   urls?: UrlEntry[]
@@ -64,7 +65,7 @@ export type PromptRequest = { id: string; browserId?: BrowserId } & (
     /** `cancel` is the default button, because agreeing cannot be undone. */
     cautious?: boolean
   }
-  | { kind: 'text'; title: string; message: string; value?: string; secret?: boolean; save?: boolean; optional?: boolean; confirmSecret?: boolean }
+  | { kind: 'text'; title: string; message: string; value?: string; secret?: boolean; save?: boolean; /** The option to save is selected at first. */ saveDefault?: boolean; optional?: boolean; confirmSecret?: boolean }
   | { kind: 'host-key'; hostname: string; port: number; type: string; fingerprint: string; changed: boolean }
   | { kind: 'certificate'; hostname: string; reason: string; chain: CertificateInfo[]; /** Another certificate was accepted for this server before. */ changed?: boolean }
   | { kind: 'exists'; transfer: TransferSnapshot; items: TransferPromptItem[] }

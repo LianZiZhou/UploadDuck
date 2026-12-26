@@ -10,7 +10,6 @@ const NOT_WINDOWS = ['darwin', 'linux']
 const EXPECTED = [
   { file: /^test\/interop\//, reason: 'needs servers that a person installs, or interop.yml' },
   { file: /^test\/main\/packaged\.test/, reason: 'runs in a step of its own after packing' },
-  { file: /^test\/protocols\/swift\/real\.test/, reason: 'needs an installation of OpenStack Swift' },
   { file: /^test\/protocols\/smb\//, on: NOT_WINDOWS, reason: 'the servers need pywin32' },
   { file: /^test\/main\/(terminal|isolated)\.test/, group: /Windows|desktop/, on: NOT_WINDOWS, reason: 'about Windows' },
   { file: /^test\/(cli|core|protocols\/local)\//, group: /Windows|current folder|registry|shell of this computer|in use|cannot read|damaged file/, on: NOT_WINDOWS, reason: 'about Windows' },

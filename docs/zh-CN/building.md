@@ -27,6 +27,7 @@ npm run dev
 | `npm run typecheck` | 检查类型 |
 | `npm test` | 运行测试 |
 | `npm run test:electron -- test/protocols/sftp` | 用 Electron 自带的 Node.js 运行测试 |
+| `npm run test:e2e` | 用真实的应用程序运行完整场景，见[下文](#用真实的应用程序运行场景) |
 | `npm run licenses` | 收集所有随附软件包的许可证，见[下文](#软件包的许可证) |
 | `npm run pack` | 在 `release/` 中生成应用程序文件夹 |
 | `npm run dist` | 在 `release/` 中生成当前系统的安装包 |
@@ -43,11 +44,22 @@ python -m venv .venv-test
 
 Azure 的测试使用 Microsoft 的模拟器：`npm install --prefix .tools/azurite azurite`。缺少服务器的测试会自动跳过并给出说明。在构建服务器上，这会被视为错误：`scripts/check-skipped.mjs` 列出了那里允许跳过的测试组及其原因。
 
+有两组测试还需要其他内容，缺少时会跳过：
+
+- **OpenStack Swift 和 Keystone：** 需要各自独立的环境 `.venv-swift` 和 `.venv-keystone`，因为它们的软件包与其他软件包不兼容。用 `python -m pip install --no-deps setuptools -r test/requirements-swift.txt` 安装，另一个环境使用 `test/requirements-keystone.txt`。
+- **Kerberos：** 需要 Java，以及由 `node test/core/kerberos/kerby.ts` 下载的服务器。
+
 添加选项时，请在 `src/shared/defaults.ts` 中声明，并在 `src/ui/windows/preferences/catalogue.ts` 中说明。`node scripts/check-options.mjs` 会找出未声明、没有说明或从未被读取的选项。
 
 可以只运行一部分测试，例如 `npx vitest run test/protocols/ftp`。用户界面的测试会打开 Electron 窗口；在没有显示器的 Linux 上，请在命令前加上 `xvfb-run`。
 
 Electron 使用 BoringSSL 而不是 OpenSSL，缺少一些算法。凡是涉及加密或 TLS 的测试，请再用 `npm run test:electron` 运行一次。
+
+### 用真实的应用程序运行场景
+
+`npm run test:e2e` 会构建并启动应用程序，然后像用户一样操作它：连接、传输、编辑、使用保险库、在传输过程中退出。服务器在您的电脑上运行，来自 `.venv-test`；没有它时会跳过这些场景。约 30 个场景大约需要七分钟。应用程序使用 `.tmp/e2e` 下的独立文件夹，失败场景的截图和日志也在那里。
+
+如果要测试已经完成的构建而不是重新构建，请在环境变量 `UPLOADDUCK_E2E_APP` 中指定其文件夹，例如 `dist`。
 
 ## 安装包
 
@@ -71,7 +83,7 @@ npm run dist -- -c.mac.identity=- -c.mac.hardenedRuntime=false
 
 | 工作流 | 触发方式 | |
 | --- | --- | --- |
-| `ci.yml` | 推送到 `main` 或 `master`、拉取请求 | 在 Windows、macOS 和 Linux 上检查类型和许可证，运行全部测试，并生成未打包的应用程序 |
+| `ci.yml` | 推送到 `main` 或 `master`、拉取请求 | 在 Windows、macOS 和 Linux 上检查类型和许可证，运行全部测试和场景，并生成未打包的应用程序 |
 | `release.yml` | `v1.2.0` 这样的标签 | 同样的测试，然后生成安装包并附加到发布**草稿** |
 | `interop.yml` | 手动，以及每周一次 | 与容器中的真实服务器进行测试 |
 

@@ -180,6 +180,46 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
       expect(r).toEqual({ error: 'Invalid regular expression: Unterminated group', kept: '(abc', typing: 0, errors: 0, prefs: [['queue.download.skip.regex', 'abc']], verdict: true })
     })
 
+    test('shows only what has an effect on this system', () => {
+      const r = inWindow<Record<string, string[]>>('preferences', `
+        const result = {}
+        const labels = () => all('.pref-page label.k-check, .pref-page .k-group-label').map(textOf)
+        const open = async name => { await click(find('.pref-pages .k-row', name)) }
+        const startup = async () => { const box = field('Connect to bookmark:'); return [labels().includes('Open new browser window on startup'), box.closest('.k-combo').classList.contains('k-disabled')].join() }
+        await duck.engine.call('prefs.set', 'browser.open.untitled', 'false')
+        for (const platform of ['win32', 'darwin', 'linux']) {
+          document.documentElement.dataset.platform = platform
+          await open('Browser')
+          const browser = await startup()
+          await open('Transfers')
+          const mark = labels().includes('Mark files as downloaded from the internet')
+          await click(find('[role=tab]', 'Permissions'))
+          const permissions = labels().filter(l => l === 'Downloads' || l === 'Uploads').join()
+          await click(find('[role=tab]', 'Timestamps'))
+          result[platform] = [browser, mark, permissions, textOf(document.querySelector('.pref-page .pref-hint'))]
+        }
+        return result
+      `, { size: '740x600' })
+      const hint = 'Changing the modification date slows down uploads of many files with FTP.'
+      expect(r).toEqual({ win32: ['false,false', true, 'Uploads', hint], darwin: ['true,true', true, 'Downloads,Uploads', hint], linux: ['false,false', false, 'Downloads,Uploads', hint] })
+    })
+
+    test('permissions: names what uploads really keep, and opening the page changes nothing', () => {
+      const r = inWindow<Record<string, unknown>>('preferences', `
+        const result = {}
+        for (const platform of ['win32', 'linux']) {
+          document.documentElement.dataset.platform = platform
+          await click(find('.pref-pages .k-row', 'Browser'))
+          await click(find('.pref-pages .k-row', 'Transfers'))
+          await click(find('[role=tab]', 'Permissions'))
+          const group = all('.pref-page .k-group').find(g => textOf(g.querySelector('.k-group-label')) === 'Uploads')
+          result[platform] = all('input[type=radio]', group).map(i => textOf(i.closest('label')) + (i.checked ? ' *' : ''))
+        }
+        return { ...result, written: did('prefs.set') }
+      `, { size: '740x600' })
+      expect(r).toEqual({ win32: ['Same as on the server *', 'Use default permissions'], linux: ['Same as the local file or folder *', 'Use default permissions'], written: [] })
+    })
+
     test('permissions: octal digits and check boxes follow each other', () => {
       const r = inWindow<Record<string, unknown>>('preferences', `
         find('label', 'Use default permissions').querySelector('input').click(); await wait(60)
@@ -193,7 +233,7 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
       `, { size: '740x600', params: { tab: 'transfers/permissions' } })
       expect(r).toEqual({
         typed: '664', checked: [true, true, false, false, false, false, false, false, false],
-        prefs: [['queue.download.permissions.default', 'true'], ['queue.download.permissions.file.default', '664'], ['queue.download.permissions.file.default', '600']],
+        prefs: [['queue.upload.permissions.default', 'true'], ['queue.upload.permissions.file.default', '664'], ['queue.upload.permissions.file.default', '600']],
       })
     })
 

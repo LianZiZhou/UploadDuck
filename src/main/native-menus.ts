@@ -20,11 +20,12 @@ export interface MenusOptions {
 }
 
 /** Menu bar and dock menu on macOS, jump list on Windows. Elsewhere the pages draw all menus themselves. */
-export function installMenus(options: MenusOptions): void {
+export function installMenus(options: MenusOptions & { hidden: boolean }): void {
   if (process.platform === 'darwin') { installMacMenus(options); return }
   // The default menu would add accelerators such as reload.
   Menu.setApplicationMenu(null)
-  if (process.platform === 'win32' && app.isPackaged) {
+  // Windows keeps the list in the profile of the user, whichever folder the application works in.
+  if (process.platform === 'win32' && app.isPackaged && !options.hidden) {
     app.setUserTasks([{ program: process.execPath, arguments: NEW_BROWSER, iconPath: process.execPath, iconIndex: 0, title: t('New Browser'), description: t('Opens a new browser window') }])
   }
 }

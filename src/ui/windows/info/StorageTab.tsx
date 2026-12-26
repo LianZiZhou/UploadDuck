@@ -117,12 +117,13 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
             {logging && (
               <>
                 <CheckBox label={t('Write access &logs to selected bucket')} checked={logging.enabled} onChange={enabled => saveLogging({ ...logging, enabled, ...(enabled && !logging.target && { target: data.logging?.targets[0] ?? volume.path.slice(1) }) })} />
+                {data.logging?.account && <div className="ud-text">{t('This setting applies to the whole storage account.')}</div>}
                 <Field label={t('Log bucket:')} labelWidth={LABEL}>
                   <ComboBox width="100%" disabled={!logging.enabled} value={logging.target ?? ''} items={[...new Set([...(data.logging?.targets ?? []), ...(logging.target ? [logging.target] : [])])].map(b => ({ value: b, label: b }))} onChange={target => saveLogging({ ...logging, target })} />
                 </Field>
-                <Field label={t('Log prefix:')} labelWidth={LABEL}>
+                {!data.logging?.account && <Field label={t('Log prefix:')} labelWidth={LABEL}>
                   <CommitBox disabled={!logging.enabled} value={logging.prefix ?? ''} epoch={epoch} placeholder="logs/" onCommit={prefix => saveLogging({ enabled: logging.enabled, ...(logging.target && { target: logging.target }), ...(prefix && { prefix }) })} />
-                </Field>
+                </Field>}
               </>
             )}
           </div>

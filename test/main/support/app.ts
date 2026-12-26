@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { vi } from 'vitest'
 
@@ -32,6 +32,18 @@ export async function buildApp(name: string): Promise<string> {
   await build({ bundle: true, platform: 'browser', format: 'cjs', target: 'chrome140', outdir: dist, outExtension: { '.js': '.cjs' }, external: ['electron'], logLevel: 'error', entryPoints: { preload: 'src/preload/index.ts' } })
   await build({ bundle: true, platform: 'browser', format: 'iife', target: 'chrome140', outdir: join(dist, 'ui'), logLevel: 'error', entryPoints: { index: `${HERE}/page.ts` } })
   return dir
+}
+
+/**
+ * The same application as a program of its own name, like a package: crashes are recorded only there. The helper for them is left
+ * out, because Electron would register it for the user in the registry. Returns the program.
+ */
+export async function packApp(dir: string): Promise<string> {
+  const from = dirname(electronPath), to = join(dir, 'program')
+  await cp(from, to, { recursive: true, filter: file => !['electron.exe', 'electron_wer.dll', 'default_app.asar'].includes(basename(file)) })
+  await cp(electronPath, join(to, 'UploadDuck.exe'))
+  for (const part of ['dist', 'package.json']) await cp(join(dir, part), join(to, 'resources', 'app', part), { recursive: true })
+  return join(to, 'UploadDuck.exe')
 }
 
 /** The programs that were ended hold their folders for a moment. */

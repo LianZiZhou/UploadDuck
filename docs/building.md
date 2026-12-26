@@ -27,6 +27,7 @@ npm run dev
 | `npm run typecheck` | Checks the types |
 | `npm test` | Runs the tests |
 | `npm run test:electron -- test/protocols/sftp` | Runs tests with Electron's Node.js |
+| `npm run test:e2e` | Runs whole scenarios with the real application, see [below](#scenarios-with-the-real-application) |
 | `npm run licenses` | Collects the licences of all shipped packages, see [below](#licences-of-packages) |
 | `npm run pack` | Builds the application as a folder in `release/` |
 | `npm run dist` | Builds the installers for this system in `release/` |
@@ -43,11 +44,22 @@ python -m venv .venv-test
 
 The tests for Azure use Microsoft's emulator: `npm install --prefix .tools/azurite azurite`. Tests whose server is missing skip themselves and say so. On the build machines this is an error: `scripts/check-skipped.mjs` lists the groups that may be skipped there, with the reason.
 
+Two groups of tests need more, and are skipped without it:
+
+- **OpenStack Swift and Keystone:** environments of their own, `.venv-swift` and `.venv-keystone`, because their packages do not go together with the others. Install them with `python -m pip install --no-deps setuptools -r test/requirements-swift.txt`, and `test/requirements-keystone.txt` for the other one.
+- **Kerberos:** Java, and the servers that `node test/core/kerberos/kerby.ts` downloads.
+
 If you add an option, declare it in `src/shared/defaults.ts` and describe it in `src/ui/windows/preferences/catalogue.ts`. `node scripts/check-options.mjs` finds options that are not declared, not described or read nowhere.
 
 Run a part with `npx vitest run test/protocols/ftp`. The tests of the user interface open Electron windows; on Linux without a display put `xvfb-run` in front.
 
 Electron contains BoringSSL instead of OpenSSL, which lacks some algorithms. Run everything that has to do with cryptography or TLS a second time with `npm run test:electron`.
+
+### Scenarios with the real application
+
+`npm run test:e2e` builds the application, starts it, and operates it like a user: connecting, transferring, editing, vaults, quitting in the middle of a transfer. The servers run on your computer and come from `.venv-test`; without it the scenarios are skipped. The about 30 scenarios take about seven minutes. The application gets folders of its own below `.tmp/e2e`, where you also find pictures and logs of failed scenarios.
+
+To test a finished build instead of a new one, name its folder in the environment variable `UPLOADDUCK_E2E_APP`, for example `dist`.
 
 ## Packages
 
@@ -71,7 +83,7 @@ npm run dist -- -c.mac.identity=- -c.mac.hardenedRuntime=false
 
 | Workflow | Started by | |
 | --- | --- | --- |
-| `ci.yml` | every push to `main` or `master`, pull requests | Types, licences, all tests and an unpacked application on Windows, macOS and Linux |
+| `ci.yml` | every push to `main` or `master`, pull requests | Types, licences, all tests, the scenarios and an unpacked application on Windows, macOS and Linux |
 | `release.yml` | a tag such as `v1.2.0` | The same tests, then the installers, attached to a **draft** release |
 | `interop.yml` | by hand, every week | Tests against real servers in containers |
 

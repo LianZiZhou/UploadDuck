@@ -19,6 +19,8 @@ export interface ShareRequest {
   item: RemoteItem
   direction: 'download' | 'upload'
   password: boolean
+  /** Longest life of the link; 0 when it cannot be chosen. */
+  maxDays?: number
   /** Recipients are found by a search term; otherwise all of them are listed. */
   search: boolean
   recipients: (query?: string) => Promise<Choice[]>

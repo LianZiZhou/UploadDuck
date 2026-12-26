@@ -11,6 +11,8 @@ export interface TextQuestion {
   secret?: boolean
   /** Offers to save the secret. */
   save?: boolean
+  /** The option to save is selected at first. */
+  saveDefault?: boolean
   /** Adds a Skip button that answers with an empty text. */
   optional?: boolean
   /** The secret has to be typed twice. */
@@ -22,10 +24,10 @@ export interface TextQuestion {
 }
 export type TextAnswer = { value: string; save?: boolean } | null
 
-export function TextDialog({ title, message, value: initial = '', secret, save, optional, confirmSecret, icon, ok, validate, onClose }: TextQuestion & { onClose: (answer: TextAnswer) => void }) {
+export function TextDialog({ title, message, value: initial = '', secret, save, saveDefault = false, optional, confirmSecret, icon, ok, validate, onClose }: TextQuestion & { onClose: (answer: TextAnswer) => void }) {
   const [value, setValue] = useState(initial)
   const [repeated, setRepeated] = useState('')
-  const [keep, setKeep] = useState(false)
+  const [keep, setKeep] = useState(saveDefault)
   const mismatch = Boolean(confirmSecret) && value !== repeated
   const problem = value ? validate?.(value) ?? (mismatch && repeated ? t('The passphrases do not match.') : undefined) : undefined
   const answer = (text: string) => onClose({ value: text, ...(save && { save: keep && text !== '' }) })

@@ -1,16 +1,18 @@
 import { t } from '../../../../shared/i18n.ts'
 import { showError } from '../../shared/errors.ts'
 import { protocolIcon } from '../../shared/protocols.ts'
-import { Amount, Check, Choice, Group, Hint, Radio, Text, useFlag, useLoaded } from '../controls.tsx'
+import { Amount, Check, Choice, Group, Hint, Radio, Text, platform, useFlag, useLoaded } from '../controls.tsx'
 
 export function BrowserPage() {
-  const open = useFlag('browser.open.untitled')
+  // Only on a Mac the application runs without a window.
+  const mac = platform() === 'darwin'
+  const open = useFlag('browser.open.untitled') || !mac
   const spring = useFlag('browser.springload')
   const bookmarks = useLoaded(() => window.duck.engine.call('bookmarks.list', 'bookmarks'), showError) ?? []
   return (
     <>
       <Group label={t('Startup')}>
-        <Check k="browser.open.untitled" label={t('&Open new browser window on startup')} />
+        {mac && <Check k="browser.open.untitled" label={t('&Open new browser window on startup')} />}
         <Choice k="browser.open.bookmark.default" label={t('Connect to bookmark:')} disabled={!open} items={[{ value: '', label: t('None') }, ...bookmarks.map(b => ({ value: b.uuid, label: b.nickname || b.hostname, icon: protocolIcon({ id: b.protocol }) }))]} />
       </Group>
       <Group label={t('View')}>

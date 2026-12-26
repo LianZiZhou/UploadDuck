@@ -159,7 +159,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
     },
     async newSymlink(item: RemoteItem) {
       const directory = session.folder(dirname(item.path))
-      const name = await ui.text({ title: t('New Symbolic Link'), message: t('Enter the name of the symbolic link to {0}.', item.name), value: t('{0} link').replace('{0}', () => item.name), ok: t('Create'), icon: 'symlink', validate: newNameProblem(directory) })
+      const name = await ui.text({ title: t('New Symbolic Link'), message: t('Enter the name of the symbolic link to {0}.', item.name), value: t('{0} link', item.name), ok: t('Create'), icon: 'symlink', validate: newNameProblem(directory) })
       if (name) await call('files.symlink', id, targetRef(item), name)
     },
     async duplicateAs(item: RemoteItem) {
@@ -310,9 +310,9 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
     },
     share(item: RemoteItem, direction: 'download' | 'upload') {
       const { capabilities } = connection()
-      const ref = targetRef(item)
+      const ref = targetRef(item), maxDays = capabilities.shareMaxDays?.[direction]
       return ui.share({
-        item, direction, password: capabilities.sharePassword, search: capabilities.shareSearch,
+        item, direction, password: capabilities.sharePassword, ...(maxDays !== undefined && { maxDays }), search: capabilities.shareSearch,
         recipients: query => query === undefined ? call('files.shareRecipients', id, ref) : call('files.shareRecipients', id, ref, query),
         create: options => call('files.share', id, ref, { direction, ...options }),
         copy: url => { shell.call('clipboard.writeText', url).catch(e => void ui.error(e)) },

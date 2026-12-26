@@ -124,6 +124,55 @@ describe('other identity services', () => {
   })
 })
 
+describe('passwords over plain HTTP', () => {
+  const question = () => `The password for ${new URL(mock.identityUrl).host} will be sent without encryption. Do you want to continue?`
+  const secrets = () => mock.identityLog.filter(l => l.path !== 'GET /v3')
+
+  it('are only sent when the user agrees', async () => {
+    const refused = create(mock, { context: undefined, confirm: false })
+    await expect(refused.session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+    expect(refused.context.confirms).toEqual([question()])
+    expect(secrets()).toEqual([])
+    // The refusal is not remembered.
+    const { session, context } = await open(mock)
+    expect(context.confirms).toEqual([question()])
+    await session.close()
+  })
+  it('are asked about once for all connections, and not again for a new token or a second password', async () => {
+    const sessions = [1, 2, 3].map(() => create(mock, { credentials: { username: 'demo:alice', password: 'wrong' }, answers: [DEMO] }))
+    const asked: Parameters<typeof sessions[0]['context']['login']['confirm']>[] = []
+    for (const { context } of sessions) context.login.confirm = async (...question) => { asked.push(question); await new Promise(r => setTimeout(r, 20)); return true }
+    await Promise.all(sessions.map(s => s.session.connect()))
+    mock.addContainer('c'); mock.expireTokens()
+    await sessions[0]!.session.features.stat(volume('/c'))
+    const later = await open(mock)
+    expect(later.context.confirms).toEqual([])
+    expect(asked).toEqual([['Unsecured connection', question(), { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: 'connection.unsecure.127.0.0.1' }]])
+    for (const { session } of [...sessions, later]) await session.close()
+  })
+  it('are sent without a question when the warning is off or the connection is secure', async () => {
+    for (const o of [{ options: { 'connection.unsecure.warning': 'false' } }, { secure: true }]) {
+      const { session, context } = await open(mock, { ...o, confirm: false })
+      expect(context.confirms).toEqual([])
+      await session.close()
+    }
+  })
+  it('do not wait for an answer after a cancellation, and a late refusal does not count for the next connection', async () => {
+    const { session, context } = create(mock), abort = new AbortController()
+    let answer = (_: boolean) => {}
+    const shown = new Promise<void>(open => { context.login.confirm = () => new Promise(resolve => { answer = resolve; open() }) })
+    const connecting = session.connect(abort.signal)
+    await shown
+    abort.abort()
+    await expect(connecting).rejects.toMatchObject({ code: 'canceled' })
+    answer(false)
+    await new Promise(r => setTimeout(r))
+    const next = await open(mock)
+    expect(next.context.confirms).toEqual([question()])
+    await next.session.close()
+  })
+})
+
 describe('regions', () => {
   it('merges the containers of all regions and creates new ones in the chosen region', async () => {
     mock.addContainer('one'); mock.addContainer('two', 'RegionTwo'); mock.addContainer('both'); mock.addContainer('both', 'RegionTwo')
@@ -233,6 +282,12 @@ describe('tokens', () => {
     await expect(refused.session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
     expect(refused.context.confirms).toEqual([expect.stringContaining('localhost')])
     expect(mock.log).toEqual([])
+    // Not to be asked about files again must not silence the question about the password.
+    const { session, context } = create(mock, { secure: true })
+    const keys: unknown[] = []
+    context.login.confirm = async (_title, _message, options) => { keys.push(options?.suppressKey); return false }
+    await expect(session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
+    expect(keys).toEqual(['connection.unsecure.127.0.0.1/storage'])
     const accepted = await open(mock, { secure: true, confirm: true })
     expect(accepted.context.confirms).toHaveLength(1)
     await accepted.session.close()

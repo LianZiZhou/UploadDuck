@@ -53,8 +53,10 @@ class RemoteNames {
   constructor(connection: Connection) { this.#sensitive = connection.pool.descriptor.caseSensitive }
   choose(name: string): string {
     const key = (choice: string) => this.#sensitive ? choice.normalize('NFC') : choice.normalize('NFC').toLowerCase()
-    let choice = name
-    for (let n = 2; !this.#used.add(key(choice)); n++) choice = numbered(name, n)
+    // A name from another server must not lead out of the folder.
+    const clean = name === '.' || name === '..' ? '_'.repeat(name.length) : name.replaceAll('/', '_')
+    let choice = clean
+    for (let n = 2; !this.#used.add(key(choice)); n++) choice = numbered(clean, n)
     return choice
   }
 }
@@ -66,8 +68,9 @@ export function remoteName(local: string): string { return process.platform === 
 
 /**
  * All current files of a remote folder with an identifier that is unique in it and does not depend on the order, because some
- * providers allow several files with the same name. A repeated listing after a failure does not repeat files. Links come last, since looking at their
- * targets needs the session. Without `onUnreadable` the listing fails when the folder contains files that cannot be shown.
+ * providers allow several files with the same name. A repeated listing after a failure does not repeat files. Links come
+ * last, since looking at their targets needs the session. Without `onUnreadable` the listing fails when the folder contains
+ * files that cannot be shown.
  */
 export async function listRemote(run: Run, connection: Connection, directory: PathRef, onItem: (item: RemoteItem, key: string, session: Session) => void | Promise<void>, onUnreadable?: ListOptions['onUnreadable']): Promise<void> {
   const seen = new DigestSet()

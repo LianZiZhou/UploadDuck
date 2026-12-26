@@ -19,7 +19,7 @@ async function save(folder: string, record: Record): Promise<void> {
 }
 
 /** Files next to the folder of a working copy. The record goes last, so that an interrupted removal can be continued. */
-const COMPANIONS = ['.download', '.snapshot', '.json.tmp', '.json']
+const COMPANIONS = ['.download', '.snapshot', '.reading', '.json.tmp', '.json']
 async function removeCompanions(folder: string): Promise<void> {
   for (const suffix of COMPANIONS) await rm(folder + suffix, { force: true })
 }
@@ -40,7 +40,7 @@ export async function removeLeftovers(temp: string, onRecovered?: (path: string)
     if (unsent === undefined || Date.now() - reported > KEEP_MS) { await removeWorkingCopy(folder); continue }
     // The time counts from the first report: nothing disappears before the user has heard of it.
     if (!record?.reported) await save(folder, { pid: 0, file: unsent, hash: record?.hash ?? 'unknown', reported }).catch(() => undefined)
-    for (const suffix of ['.download', '.snapshot']) await rm(folder + suffix, { force: true }).catch(() => undefined)
+    for (const suffix of ['.download', '.snapshot', '.reading']) await rm(folder + suffix, { force: true }).catch(() => undefined)
     onRecovered?.(unsent)
   }
 }

@@ -59,6 +59,7 @@ export async function urls(b2: B2Services, item: RemoteItem, { signal }: OpOptio
 export function shareFeature(b2: B2Services): ShareFeature {
   return {
     password: false,
+    maxDays: { download: MAX_VALIDITY / DAY },
     download: {
       supported: sharable,
       async create(item, { password, expires, signal } = {}) {

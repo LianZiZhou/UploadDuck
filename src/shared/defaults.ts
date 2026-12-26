@@ -44,6 +44,8 @@ export const DEFAULTS: Record<string, string> = {
   'connection.proxy.url': '', 'connection.proxy.bypass': '<local>', 'connection.pool.idle.seconds': '60',
   'ssh.config.file': '', // empty = ~/.ssh/config
   'ssh.authentication.agent.enable': 'true', 'ssh.authentication.gssapi.enable': 'true', 'ssh.authentication.publickey.default.enable': 'false',
+  'ssh.authentication.gssapi.ticketcache': '', 'ssh.authentication.gssapi.realm': '', // empty = automatic
+  'ssh.authentication.gssapi.mit': 'true', 'ssh.authentication.gssapi.mit.directory': '', 'ssh.authentication.gssapi.mit.directory.find': 'true', // MIT Kerberos for Windows
   'ssh.algorithms.legacy.enable': 'false', 'ssh.compression.enable': 'false', 'ssh.shell.enable': 'true',
   'sftp.read.maxunconfirmed': '64', 'sftp.write.maxunconfirmed': '64',
   'ssh.knownhosts': '~/.ssh/known_hosts', 'ssh.knownhosts.hostname.hash': 'false',

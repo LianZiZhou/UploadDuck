@@ -199,6 +199,8 @@ function apply(config: XmlNode, wanted: Settings, shown: Settings, origin: Origi
   const known = loggingOf(config)
   const target = logging.target || known.target || origin.logBucket
   if (logging.enabled && !target) throw new BackendError('invalid-argument', 'Choose the bucket that receives the access logs.')
+  // AWS does not document how a log bucket is named in China and the European Sovereign Cloud.
+  if (logging.enabled && target !== known.target && /\.amazonaws\.(com\.cn|eu)$/.test(origin.domain)) throw new BackendError('unsupported', 'The service is not available', { title: 'Access logs', path: '/' + target })
   const node = child(config, 'Logging') ?? element('Logging', element('Enabled'), element('IncludeCookies', 'false'))
   setText(node, 'Enabled', String(logging.enabled))
   if (!logging.enabled || target !== known.target) setText(node, 'Bucket', logging.enabled ? `${target}.s3.amazonaws.com` : '')

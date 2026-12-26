@@ -2,6 +2,7 @@ import { isIP } from 'node:net'
 import { BackendError } from '../../../core/errors.ts'
 import { untilAborted } from '../../../core/session/gate.ts'
 import { parseEndpoint } from '../endpoints.ts'
+import { endpointOf } from './endpoints.ts'
 import type { AuthEnv } from './types.ts'
 
 /** Origin of credentials that the user did not enter for the connection. `question` gets the name of the server. */
@@ -25,10 +26,10 @@ function serverOf({ host, descriptor }: AuthEnv): { url: URL | null; amazon: boo
 }
 export function isAmazon(env: AuthEnv): boolean { return serverOf(env).amazon }
 
-/** A token service named by a connection profile or the preferences, unless it is one of Amazon. */
+/** A token service named by a connection profile or the preferences, unless it is one of Amazon. Rejects an unencrypted one. */
 function foreignTokenService({ context }: AuthEnv): URL | undefined {
-  const url = URL.parse(context.options.getString('s3.sts.endpoint', '').trim())
-  return !url || /^sts(-fips)?(\.[a-z]+(-[a-z]+)+-\d+)?\.(amazonaws\.(com|com\.cn|eu)|api\.aws)$/.test(url.hostname) ? undefined : url
+  const url = new URL(endpointOf('sts', undefined, context.options).url)
+  return /^sts(-fips)?(\.[a-z]+(-[a-z]+)+-\d+)?\.(amazonaws\.(com|com\.cn|eu)|api\.aws)$/.test(url.hostname) ? undefined : url
 }
 
 /** Agreed on since the start of the program. The preferences of the user keep an answer longer, bookmarks never do. */

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { chmod, copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
+import { chmod, link, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { watch } from 'chokidar'
@@ -125,7 +125,7 @@ export class EditSession {
         await this.#watcher.close()
         await this.#reappeared()
         await this.#synchronize()
-        const hash = await this.#hashLocal().catch(() => '')
+        const hash = await this.#mutex.run(() => this.#hashLocal()).catch(() => '')
         if (hash !== undefined && hash !== this.#hash) return
       }
       await removeWorkingCopy(this.#folder)
@@ -203,12 +203,24 @@ export class EditSession {
     })
   }
 
+  /**
+   * Reads the working copy without getting in the way of the editor. Windows does not replace a file that is open, but it does
+   * when the file is open under a second name only.
+   */
+  async #read<T>(read: (path: string) => Promise<T>): Promise<T> {
+    const second = this.#folder + '.reading'
+    await rm(second, { force: true })
+    // Not every file system knows links.
+    const linked = await link(this.localPath, second).then(() => true, () => false)
+    try { return await read(linked ? second : this.localPath) } finally { await rm(second, { force: true }).catch(() => undefined) }
+  }
+
   /** Copies the working copy once it is complete. Undefined while an editor is just replacing it. */
   async #snapshot(target: string): Promise<{ path: string; size: number; hash: string } | undefined> {
     for (let attempt = 0; ; attempt++) {
       try {
         const before = await stat(this.localPath)
-        await copyFile(this.localPath, target)
+        await this.#read(path => pipeline(createReadStream(path), createWriteStream(target, { mode: 0o600 })))
         await sleep(Math.min(this.#o.debounce, 200))
         const after = await stat(this.localPath)
         if (before.size === after.size && before.mtimeMs === after.mtimeMs && (await stat(target)).size === after.size) return { path: target, size: after.size, hash: await hashStream(createReadStream(target), 'sha256') }
@@ -248,7 +260,7 @@ export class EditSession {
 
   /** Undefined when the working copy was deleted. */
   async #hashLocal(): Promise<string | undefined> {
-    try { return await hashStream(createReadStream(this.localPath), 'sha256') } catch (e) {
+    try { return await this.#read(path => hashStream(createReadStream(path), 'sha256')) } catch (e) {
       if (codeOf(e) === 'ENOENT') return undefined
       throw e
     }

@@ -24,11 +24,11 @@ it('system languages find their catalogue', () => {
 describe.each(TAGS)('%s', tag => {
   const catalogue = readCatalogue(tag)
 
-  it('is consistent', () => {
+  it('is consistent and complete', () => {
     const { errors, missing } = checkCatalogue(tag, catalogue, texts, scopes)
     expect(errors).toEqual([])
     // New texts are shown in English until they are translated; `node scripts/i18n.mjs` lists them.
-    if (missing.length) console.warn(`${tag}: ${missing.length} of ${texts.length} texts are not translated`)
+    expect(missing.length, `not translated: ${missing.slice(0, 5).join(' | ')}`).toBeLessThan(texts.length * 0.02)
   })
   it('translates engine messages with their values filled in', () => {
     setCatalogue(tag, catalogue)

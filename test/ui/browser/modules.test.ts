@@ -91,6 +91,17 @@ describe('rows', () => {
     expect(paths(buildSearchRows({ ...options, outline: true, collapsed: new Set(['/a']) }))).toEqual(['/a', '/top.txt'])
   })
   it('drops items inside selected folders', () => { expect(topmost([dir('/a'), file('/a/b/c'), file('/ab')]).map(i => i.path)).toEqual(['/a', '/ab']) })
+  it('finds versions: a part of the id while the column shows it, otherwise the whole id', () => {
+    const current = { ...file('/a/index.html', 1), versionId: '4_z27c88_d20260601_m093000' }
+    const old = { ...file('/a/index.html', 1, { previousVersion: true }), versionId: '4_z27c88_d20250101_m120000' }
+    const find = (filter: string, versions: boolean) => buildRows({ directory: '/a', listings: new Map([['/a', { items: [current, old, file('/a/20260601.log')], loading: false }]]), sort: { column: 'name', ascending: true }, outline: false, expanded: new Set(), showHidden: true, filter, versions }).map(r => r.item.versionId ?? r.item.name)
+    expect(find('20260601', true)).toEqual(['20260601.log', current.versionId])
+    // Nobody could see why the other file is in the list.
+    expect(find('20260601', false)).toEqual(['20260601.log'])
+    expect(find(' 4_Z27C88_d20250101_m120000 ', false)).toEqual([old.versionId])
+    expect(find('*m12*', true)).toEqual([old.versionId])
+    expect(find('html', false)).toHaveLength(2)
+  })
   it('survives a server that lists a folder inside itself', () => {
     const listings = new Map([['/a', { items: [dir('/a'), dir('/a/b'), file('/a/x')], loading: false }], ['/a/b', { items: [dir('/a'), file('/a/b/y')], loading: false }]])
     const rows = buildRows({ directory: '/a', listings, sort: { column: 'name', ascending: true }, outline: true, expanded: new Set(['/a', '/a/b']), showHidden: false })

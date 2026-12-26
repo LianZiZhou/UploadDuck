@@ -3,6 +3,7 @@ import { BackendError } from '../../core/errors.ts'
 import { HttpClient, basicAuth } from '../../core/net/http.ts'
 import type { HttpRequest } from '../../core/net/http.ts'
 import type { SessionContext } from '../../core/contracts/index.ts'
+import { serviceAddress } from '../s3/auth/endpoints.ts'
 import { NO_DISTRIBUTION } from './types.ts'
 import type { Distribution } from './types.ts'
 import type { CdnMethod } from '../../core/contracts/index.ts'
@@ -25,7 +26,7 @@ export class KeyCdn {
   constructor(context: SessionContext, apiKey: string) {
     this.#context = context
     this.#http = new HttpClient({
-      context, baseUrl: context.options.getString('cdn.keycdn.endpoint', '') || ENDPOINT, headers: { authorization: basicAuth(apiKey, ''), accept: 'application/json' },
+      context, baseUrl: serviceAddress(context.options.getString('cdn.keycdn.endpoint', '') || ENDPOINT), headers: { authorization: basicAuth(apiKey, ''), accept: 'application/json' },
       mapError: (response, body) => {
         const message = description(body)
         // The API answers 401 as well as 403 for an unknown key.

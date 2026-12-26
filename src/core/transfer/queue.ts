@@ -236,9 +236,9 @@ function checked(record: TransferRecord | undefined): TransferRecord | undefined
   }
 }
 
-async function prune(folder: string, pattern: RegExp, age: number): Promise<void> {
+async function prune(folder: string, pattern: RegExp, age: number, isNeeded: (name: string) => boolean = () => false): Promise<void> {
   for (const name of await readdir(folder).catch(() => [])) {
-    if (!pattern.test(name)) continue
+    if (!pattern.test(name) || isNeeded(name)) continue
     const path = join(folder, name), info = await stat(path).catch(() => undefined)
     if (info && Date.now() - info.mtimeMs > age) await rm(path, { force: true }).catch(() => undefined)
   }
@@ -273,7 +273,8 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
       // Another transfer of the same file may go on with the upload.
       const names = [...transfer.uploads].filter(name => ![...transfers.values()].some(t => t.uploads.has(name)))
       if (names.length) {
-        const cleaned = removeLeftovers(deps, environment.connections, transfer.snapshot(), names, AbortSignal.any([closing.signal, AbortSignal.timeout(CLEANING)])).finally(() => cleaning.delete(cleaned))
+        // Connections of its own: nobody is asked for a password here, and a transfer that starts meanwhile must be able to ask.
+        const cleaned = removeLeftovers(deps, new Connections(deps), transfer.snapshot(), names, AbortSignal.any([closing.signal, AbortSignal.timeout(CLEANING)])).finally(() => cleaning.delete(cleaned))
         cleaning.add(cleaned)
       }
       notify(undefined, id)
@@ -339,7 +340,7 @@ export function createTransferQueue(deps: TransferDeps): TransferQueue {
         await prune(paths.temp, new RegExp(`^uploadduck-copy-${id}-`), -1)
         notify(transfer.snapshot())
       }
-      await prune(join(paths.transfers, 'uploads'), /\.json(\.tmp)?$/, 30 * DAY)
+      await prune(join(paths.transfers, 'uploads'), /\.json(\.tmp)?$/, 30 * DAY, name => [...transfers.values()].some(t => t.uploads.has(name)))
       await prune(paths.temp, /^uploadduck-(transfer|copy)-/, 7 * DAY)
     },
     async close() {

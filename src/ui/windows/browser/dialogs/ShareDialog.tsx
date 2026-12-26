@@ -10,6 +10,7 @@ import type { ShareRequest } from '../ui.ts'
 
 const DAY = 86_400_000
 const LABEL = 100
+const LONGEST = 3650
 /** Shorter terms are refused by the servers. */
 const MIN_QUERY = 3
 const TYPING_MS = 300
@@ -40,13 +41,13 @@ function RecipientSearch({ find, recipient, onChange }: { find: (query: string) 
 }
 
 /** Creates a link to a file (Share) or an upload link to a folder (Request Files) and shows it. */
-export function ShareDialog({ item, direction, password: canProtect, search, recipients, create, copy, open, onClose }: ShareRequest & { onClose: () => void }) {
+export function ShareDialog({ item, direction, password: canProtect, maxDays = LONGEST, search, recipients, create, copy, open, onClose }: ShareRequest & { onClose: () => void }) {
   const [people, setPeople] = useState<Choice[]>([])
   const [recipient, setRecipient] = useState('')
   const [protect, setProtect] = useState(false)
   const [password, setPassword] = useState('')
   const [limited, setLimited] = useState(false)
-  const [days, setDays] = useState(7)
+  const [days, setDays] = useState(Math.min(7, maxDays))
   const [working, setWorking] = useState(false)
   const [link, setLink] = useState<UrlEntry>()
   /** A name was typed. Without a choice from the results the link would be open to everyone. */
@@ -76,7 +77,7 @@ export function ShareDialog({ item, direction, password: canProtect, search, rec
         {search && <RecipientSearch find={recipients} recipient={recipient} onChange={(id, typed) => { setRecipient(id); setSearching(typed) }} />}
         {people.length > 0 && <Field label={t('Share &with:')} labelWidth={LABEL}><ComboBox width="100%" value={recipient} items={[{ value: '', label: t('Everyone with the link') }, ...people.map(c => ({ value: c.id, label: t(c.label) }))]} onChange={setRecipient} /></Field>}
         {canProtect && <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Password:')} checked={protect} onChange={setProtect} /><TextBox style={{ flex: 1 }} password value={password} disabled={!protect} onChange={setPassword} /></div>}
-        <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Expires after:')} checked={limited} onChange={setLimited} /><SpinBox min={1} max={3650} value={days} disabled={!limited} onChange={setDays} /><span style={{ paddingTop: 4 }}>{t('days')}</span></div>
+        {maxDays > 0 && <div className="k-field"><CheckBox style={{ width: LABEL }} label={t('&Expires after:')} checked={limited} onChange={setLimited} /><SpinBox min={1} max={Math.min(maxDays, LONGEST)} value={days} disabled={!limited} onChange={setDays} /><span style={{ paddingTop: 4 }}>{t('days')}</span></div>}
         {working && <ProgressBar width="100%" style={{ marginTop: 8 }} />}
       </div>}
     </PromptFrame>

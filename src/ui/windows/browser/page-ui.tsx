@@ -13,8 +13,8 @@ import { DownloadDialog, RestoreDialog, SynchronizeDialog } from './dialogs/Tran
 import { UploadDialog } from './dialogs/UploadDialog.tsx'
 import type { Ui } from './ui.ts'
 
-/** Dialogs of the window; `saveSecrets` is the initial state of the check boxes that store passwords. */
-export function createPageUi(saveSecrets: () => boolean): Ui {
+/** Dialogs of the window; `saveVault` tells whether to offer saving the password of a new vault, and whether that is selected at first. */
+export function createPageUi(saveVault: () => boolean | undefined): Ui {
   return {
     error: (error, options) => showError(error, options),
     async message(title, message) { await showMessageBox({ caption: title, message, icon: 'info', buttons: [{ id: 'ok', label: t('OK'), default: true, cancel: true }] }) },
@@ -27,7 +27,7 @@ export function createPageUi(saveSecrets: () => boolean): Ui {
     },
     text: async question => (await askText(question))?.value,
     newFolder: question => showDialog(close => <NewFolderDialog {...question} vault={false} onCreate={close} onClose={() => close(undefined)} />),
-    newVault: question => showDialog(close => <NewFolderDialog {...question} vault saveDefault={saveSecrets()} onCreate={close} onClose={() => close(undefined)} />),
+    newVault: question => showDialog(close => <NewFolderDialog {...question} vault save={saveVault()} onCreate={close} onClose={() => close(undefined)} />),
     upload: question => showDialog(close => <UploadDialog {...question} onClose={close} />),
     synchronize: question => showDialog(close => <SynchronizeDialog {...question} onClose={close} />),
     download: () => showDialog(close => <DownloadDialog onClose={close} />),

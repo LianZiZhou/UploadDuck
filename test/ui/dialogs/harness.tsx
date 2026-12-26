@@ -12,6 +12,8 @@ import { InfoWindow } from '../../../src/ui/windows/info/index.tsx'
 import { usePrompts } from '../../../src/ui/windows/shared/prompts.tsx'
 import { ShareDialog } from '../../../src/ui/windows/browser/dialogs/ShareDialog.tsx'
 import { makeItem } from '../../../src/core/util/paths.ts'
+import { NewFolderDialog } from '../../../src/ui/windows/browser/dialogs/NewFolderDialog.tsx'
+import { DEFAULTS } from '../../../src/shared/defaults.ts'
 import { setCatalogue } from '../../../src/shared/i18n.ts'
 
 const bridge = createMockBridge()
@@ -40,12 +42,22 @@ function Connection({ host }: { host?: Host }) {
   )
 }
 
-function Share({ search }: { search: boolean }) {
+function Vault({ save }: { save?: boolean }) {
+  const directory = { path: '/docs', type: 'directory' as const }
+  return (
+    <WindowFrame caption="Vault">
+      <NewFolderDialog vault directory={directory} volume={false} regions={[]} exists={() => false} save={save} onCreate={answer => { calls.push(['created', answer]) }} onClose={() => { calls.push(['closed']) }} />
+      <DialogHost />
+    </WindowFrame>
+  )
+}
+
+function Share({ search, maxDays }: { search: boolean; maxDays?: number }) {
   const { engine, shell } = window.duck
   const item = makeItem('/docs/report.pdf', 'file')
   return (
     <WindowFrame caption="Share">
-      <ShareDialog item={item} direction="download" password search={search} recipients={async query => {
+      <ShareDialog item={item} direction="download" password search={search} {...(maxDays !== undefined && { maxDays })} recipients={async query => {
         // This is asked at once, before a test had the chance to prepare its answer.
         while (query === undefined && !ui.handlers['files.shareRecipients']) await wait(20)
         return engine.call('files.shareRecipients', 'mock', item, query)
@@ -129,6 +141,9 @@ const pages: Record<string, () => React.ReactNode> = {
   connection: () => <Connection host={params.host} />,
   bookmark: () => <BookmarkWindow id="mock" params={params} />,
   info: () => <InfoWindow id="mock" params={params} />,
-  share: () => <Share search={params.tab === 'search'} />,
+  share: () => <Share search={params.tab === 'search'} {...(params.tab?.startsWith('days-') && { maxDays: Number(params.tab.slice(5)) })} />,
+  vault: () => <Vault {...(params.tab && { save: params.tab === 'save' })} />,
 }
+// The credential store is switched off.
+if (params.tab === 'no-store') ui.handlers['prefs.all'] = async () => ({ ...DEFAULTS, 'connection.login.keychain': 'false' })
 createRoot(document.getElementById('root')!).render(pages[query.get('kind')!]!())

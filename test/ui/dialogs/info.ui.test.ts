@@ -247,6 +247,24 @@ describe.concurrent('info window', () => {
     expect(result.logging).toEqual([['mock', volume, { enabled: true, target: 'logs-bucket' }]])
     expect(result.lifecycle).toEqual([['mock', volume, { transitionDays: 30, transitionClass: 'GLACIER', expirationDays: 365 }]])
   }, 30_000)
+  it('says that logging concerns the whole account, which has no prefix', async () => {
+    const result = await onPage('info', 'account-logging', async () => {
+      await ui.wait(200)
+      const bucket = ui.text()
+      ui.handlers['info.read'] = async (_b, refs) => ({ items: refs.map((r: object) => ({ ...r, name: 'f', attributes: {} })), logging: { value: { enabled: false, target: '$logs' }, targets: ['$logs'], account: true } })
+      ui.emitShell('window.params', { browserId: 'mock', items: [{ path: '/container/f', type: 'file' }] })
+      await ui.wait(200)
+      const account = ui.text()
+      await ui.check('Write access logs to selected bucket')
+      await ui.wait(100)
+      return { bucket, account, sent: ui.called('info.setLogging').map(c => c[2]) }
+    }, { ...params('s3'), size: '480x680' })
+    expect(result.bucket).toContain('Log prefix:')
+    expect(result.bucket).not.toContain('whole storage account')
+    expect(result.account).toContain('This setting applies to the whole storage account.')
+    expect(result.account).not.toContain('Log prefix:')
+    expect(result.sent).toEqual([{ enabled: true, target: '$logs' }])
+  }, 30_000)
   it('asks before a rule deletes files, and never sends it unasked', async () => {
     const result = await onPage('info', 'lifecycle', async () => {
       await ui.wait(200)

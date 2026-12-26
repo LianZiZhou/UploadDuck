@@ -296,9 +296,12 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
     return
   }
   if (type === 'file') {
-    await target(vault, io, { path: to.path, type }, options, async content => { await move!.run(await vault.content(io, { ...source, type }, options), content, { ...signalOf(options), ...overwrite }) })
-    // The file has its new name. What is left of the old one is empty.
-    await vault.tidy(io, from)
+    try {
+      await target(vault, io, { path: to.path, type }, options, async content => { await move!.run(await vault.content(io, { ...source, type }, options), content, { ...signalOf(options), ...overwrite }) })
+    } finally {
+      // What is left of the old name is empty once the file has the new one, also when only the answer got lost.
+      await vault.tidy(io, from)
+    }
     return
   }
   if (type === 'directory') await vault.link(io, await vault.folder(io, dirname(to.path), options), to.path, await vault.folder(io, source.path, options), options)

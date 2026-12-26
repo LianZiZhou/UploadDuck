@@ -56,6 +56,13 @@ describe('reading', () => {
     await expect(w.call('info.read', w.id, [file('/b/gone')], 's3')).rejects.toMatchObject({ code: 'not-found' })
   })
 
+  it('tells when logging is a setting of the whole account', async () => {
+    s.put('/b/a.txt')
+    s.adapt = f => ({ ...f, logging: { account: true, get: async () => ({ enabled: true, target: '$logs' }), set: async () => {}, targets: async () => ['$logs'] } })
+    w = await h.connect()
+    expect((await w.call('info.read', w.id, [file('/b/a.txt')], 's3')).logging).toEqual({ value: { enabled: true, target: '$logs' }, targets: ['$logs'], account: true })
+  })
+
   it('shows what several files have in common', async () => {
     s.put('/a'); s.put('/b')
     const sets: Record<string, Record<string, string>> = { '/a': { x: '1', y: '2' }, '/b': { x: '1', y: '3' } }

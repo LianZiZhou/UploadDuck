@@ -1,5 +1,4 @@
-import { appendFileSync, createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { createReadStream } from 'node:fs'
+import { createReadStream, createWriteStream, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -7,7 +6,6 @@ import type { PathRef, Session, SessionFeatures } from '../../src/core/contracts
 import { joinPath } from '../../src/core/util/paths.ts'
 import { bufferStream, readAll } from '../../src/core/util/streams.ts'
 import { conformance, file, folder, listAll } from '../support/conformance.ts'
-import { DATA } from './process.ts'
 import { transfers } from './queue.ts'
 import { digestOf, mib, Sample } from './sample.ts'
 import { create, descriptorOf, open, prepare, using } from './target.ts'
@@ -64,7 +62,6 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
     beforeAll(async () => { target = await start(); await using(target, s => prepare(target, s)) }, 300_000)
     afterAll(async () => { await target?.close() }, 60_000)
     beforeEach(context => { if (limits.skip?.includes(context.task.name)) context.skip() })
-    if (process.env.INTEROP_REPORT) report(name)
 
     conformance(name, {
       connect: async () => limited((await open(target)).session, limits.without), root: () => target.root,
@@ -234,14 +231,3 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
     }
   })
 }
-
-/** Collects results for the table in the report. */
-function report(server: string): void {
-  beforeEach(context => {
-    context.onTestFinished(({ task }) => {
-      mkdirSync(DATA, { recursive: true })
-      appendFileSync(join(DATA, 'report.jsonl'), JSON.stringify({ server, test: task.name, state: task.result?.state ?? 'skip', error: task.result?.errors?.[0]?.message?.slice(0, 1500) }) + '\n')
-    })
-  })
-}
-export const readReport = (): string => readFileSync(join(DATA, 'report.jsonl'), 'utf8')

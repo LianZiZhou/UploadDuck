@@ -315,6 +315,18 @@ describe('links from other applications', () => {
   })
 })
 
+describe('filter', () => {
+  it('follows the column with versions', async () => {
+    const t = await connected({ engine: { 'browser.list': async () => [{ ...file(`${HOME}/a.txt`), versionId: 'abcdef' }, file(`${HOME}/b.txt`)] } })
+    t.session.setFilter('cde')
+    expect(t.names()).toEqual([])
+    t.prefs.set('browser.columns', 'name,version')
+    expect(t.names()).toEqual(['a.txt'])
+    t.prefs.set('browser.columns', 'name')
+    expect(t.names()).toEqual([])
+  })
+})
+
 describe('Quick Look', () => {
   it('shows one selected file on a Mac', async () => {
     const quickLook = vi.fn(async () => {})

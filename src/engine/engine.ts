@@ -21,6 +21,7 @@ import { Activities } from './activities.ts'
 import { inOrder } from './bookmarks.ts'
 import { Browsers } from './browsers.ts'
 import { capabilitiesOf } from './capabilities.ts'
+import { quietly } from './connection.ts'
 import { sameServer } from './context.ts'
 import type { EngineContext, EngineDeps } from './context.ts'
 import { Edits } from './edits.ts'
@@ -309,8 +310,9 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     'transfers.add': (request, browser) => transfers.add(request, browser),
     'transfers.restart': (id, mode) => transfers.restart(id, mode),
     'transfers.stop': async ids => { await Promise.all(ids.map(id => transfers.queue.stop(id))) },
-    'transfers.remove': ids => transfers.queue.remove(ids),
-    'transfers.removeCompleted': () => transfers.queue.removeCompleted(),
+    // What is left on the server is cleaned up afterwards, which is no reason to ask for a password.
+    'transfers.remove': ids => quietly(() => transfers.queue.remove(ids)),
+    'transfers.removeCompleted': () => quietly(() => transfers.queue.removeCompleted()),
     'transfers.setBandwidth': async (id, bytes) => transfers.queue.setBandwidth(id, bytes),
     'transfers.setMaxTransfers': async n => {
       if (!Number.isInteger(n) || n < 1) throw new BackendError('invalid-argument', 'At least one transfer has to be allowed')

@@ -4,11 +4,15 @@ import { BackendError, toBackendError } from '../../../core/errors.ts'
 import { createConnector } from '../../../core/net/connector.ts'
 import { HttpClient } from '../../../core/net/http.ts'
 import type { HttpResponse } from '../../../core/net/http.ts'
+import { isLoopback } from '../../../core/proxy/rules.ts'
 import { learnTime, localTime } from './clock.ts'
+import { unencrypted } from './endpoints.ts'
 import type { Loaded } from './provider.ts'
 import type { AuthEnv } from './types.ts'
 
 const INSTANCE = 'http://169.254.169.254/latest/meta-data/iam/security-credentials/'
+/** The service has no encryption, but its packets do not leave the instance. */
+const INSTANCE_HOSTS = new Set(['169.254.169.254', '[fd00:ec2::254]'])
 const TIMEOUT = 3000
 
 interface RoleCredentials { Code?: string; Message?: string; AccessKeyId?: string; SecretAccessKey?: string; Token?: string; Expiration?: string }
@@ -31,6 +35,7 @@ async function parse(response: HttpResponse): Promise<Loaded['credentials']> {
 export function instanceCredentials(env: AuthEnv, url: string | undefined, signal?: AbortSignal): Promise<Loaded> {
   return withClient(env, async http => {
     const base = new URL(url || INSTANCE)
+    if (base.protocol !== 'https:' && !INSTANCE_HOSTS.has(base.hostname) && !isLoopback(base.hostname)) throw unencrypted(base.host)
     // The answer of another server must not be taken for credentials.
     const common = { timeout: TIMEOUT, retries: 1, redirect: 'manual' as const, ...(signal && { signal }) }
     let token: string | undefined

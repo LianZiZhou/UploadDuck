@@ -6,8 +6,9 @@ const { homedir, tmpdir } = require('node:os')
 const { basename, join } = require('node:path')
 
 // Downloads, SSH host keys and temporary files follow these folders.
-for (const folder of [homedir(), tmpdir(), process.env.UPLOADDUCK_HOME ?? '']) {
-  if (process.env.UPLOADDUCK_E2E_FOLDER && folder.startsWith(process.env.UPLOADDUCK_E2E_FOLDER)) continue
+const { UPLOADDUCK_E2E_FOLDER: own, UPLOADDUCK_E2E_TEMP: temp, UPLOADDUCK_HOME: support = '' } = process.env
+for (const folder of [homedir(), tmpdir(), support]) {
+  if (own && (folder.startsWith(own) || folder === temp)) continue
   console.error(`The application would use ${folder || 'the profile of the user'}`)
   process.exit(1)
 }
@@ -96,8 +97,8 @@ shell.openPath = async path => { desktop.requests.push({ action: 'openPath', arg
 shell.showItemInFolder = record('showItemInFolder')
 // The trash of the test is a folder of its profile.
 shell.trashItem = async path => {
-  const trash = join(process.env.UPLOADDUCK_E2E_FOLDER, 'trash')
-  if (!path.startsWith(process.env.UPLOADDUCK_E2E_FOLDER)) throw new Error(`Not a file of the test: ${path}`)
+  const trash = join(own, 'trash')
+  if (!path.startsWith(own)) throw new Error(`Not a file of the test: ${path}`)
   await mkdir(trash, { recursive: true })
   await rename(path, join(trash, basename(path)))
 }

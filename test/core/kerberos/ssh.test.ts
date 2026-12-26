@@ -1,13 +1,17 @@
+import { readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Credentials } from '../../../src/core/contracts/index.ts'
+import { parseCache } from '../../../src/core/kerberos/ccache.ts'
 import * as environments from '../../../src/core/kerberos/environment.ts'
+import { createAppPaths, createPreferences } from '../../../src/core/preferences/index.ts'
 import { connectSsh } from '../../../src/protocols/sftp/connect.ts'
 import { descriptors } from '../../../src/protocols/sftp/descriptor.ts'
 import type { Transport } from '../../../src/protocols/sftp/transport.ts'
 import { openChannel } from '../../../src/protocols/sftp/transport.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
+import { buildMitPrograms, canBuild } from './mit-programs.ts'
 import { freePort, peerInstalled, startPeer, temporaryFolder, testEnvironment } from './peer.ts'
 import type { Peer } from './peer.ts'
 
@@ -21,13 +25,15 @@ describe.skipIf(!peerInstalled)('SSH login with Kerberos', { timeout: 60_000 }, 
   let config: string[]
 
   /** Everything below the session sees only this folder. */
-  function use(cache: string, lines = config): void {
-    const environment = { ...environments.systemEnvironment(), ...testEnvironment(folder, lines, { KRB5CCNAME: file(cache) }) }
+  function use(cache: string, lines = config, variables: Record<string, string> = {}): void {
+    const environment = { ...environments.systemEnvironment(), ...testEnvironment(folder, lines, { KRB5CCNAME: file(cache), ...variables }) }
     vi.spyOn(environments, 'systemEnvironment').mockReturnValue(environment)
   }
-  async function connect(port: number, o: { credentials?: Credentials; answers?: Credentials[]; options?: Record<string, string>; realm?: string } = {}) {
+  async function connect(port: number, o: { credentials?: Credentials; answers?: Credentials[]; options?: Record<string, string>; realm?: string; custom?: Record<string, string>; preferences?: Record<string, string> } = {}) {
     const context = createTestContext({ credentials: { username: 'duck', ...o.credentials }, ...(o.answers && { answers: o.answers }), options: { 'ssh.config.file': file('none'), 'ssh.authentication.agent.enable': 'false', ...o.options } })
-    const host = testHost(descriptors[0]!, { hostname: 'localhost', port, ...(o.realm && { kerberosRealm: o.realm }) })
+    const host = testHost(descriptors[0]!, { hostname: 'localhost', port, ...(o.realm && { kerberosRealm: o.realm }), ...(o.custom && { custom: o.custom }) })
+    // As in the application, where not every option may come from a bookmark.
+    if (o.preferences || o.custom) context.options = createPreferences(createAppPaths({ support: file('support') }), { env: { 'ssh.config.file': file('none'), 'ssh.authentication.agent.enable': 'false', ...o.preferences } }).forHost(host, descriptors[0]!)
     const info = () => context.lines.filter(l => l.kind === 'info').map(l => l.line)
     const transport = await connectSsh(host, descriptors[0]!, context).catch((e: unknown) => { throw Object.assign(e as Error, { info: info(), prompts: context.prompts }) })
     const user = await whoami(transport)
@@ -76,6 +82,37 @@ describe.skipIf(!peerInstalled)('SSH login with Kerberos', { timeout: 60_000 }, 
   it('takes the realm of the bookmark', async () => {
     use('duck')
     expect((await connect(ports.gssapi, { realm: 'QUACK.TEST' })).user).toBe('duck')
+  })
+  it('reads the ticket from the file in the preferences, but never from one in a bookmark', async () => {
+    use('goose')
+    const cache = { 'ssh.authentication.gssapi.ticketcache': file('duck') }
+    expect((await connect(ports.gssapi, { preferences: cache })).info).toContain('Trying the Kerberos ticket of duck@QUACK.TEST')
+    use('duck')
+    const foreign = { 'ssh.authentication.gssapi.ticketcache': file('goose') }
+    expect((await connect(ports.gssapi, { custom: foreign })).info).toContain('Trying the Kerberos ticket of duck@QUACK.TEST')
+  })
+  it.runIf(canBuild)('uses the ticket of MIT Kerberos for Windows, with programs that only the preferences can name', async () => {
+    const programs = buildMitPrograms(file('mit'))
+    const ticket = parseCache(readFileSync(file('duck')), 'duck').credentials.find(c => c.server.name[0] === 'krbtgt')!
+    programs.set(ticket)
+    use('', config, { KRB5CCNAME: '', SystemRoot: process.env.SystemRoot!, USERPROFILE: folder })
+    const directory = { 'ssh.authentication.gssapi.mit.directory': programs.folder }
+    // Neither from a bookmark nor when it is switched off.
+    await expect(connect(ports.gssapi, { custom: directory })).rejects.toMatchObject({ code: 'unsupported' })
+    await expect(connect(ports.gssapi, { preferences: { ...directory, 'ssh.authentication.gssapi.mit': 'false' } })).rejects.toMatchObject({ code: 'unsupported' })
+    expect(programs.calls()).toEqual([])
+    const { context, info } = await connect(ports.gssapi, { preferences: directory })
+    expect(info).toContain('Trying the Kerberos ticket of duck@QUACK.TEST')
+    expect(context.prompts).toEqual([])
+    expect(programs.calls().map(c => c[0])).toEqual(['klist', 'kcpytkt'])
+  })
+  it('takes the realm from an option of the bookmark or the preferences, after the one in the bookmark itself', async () => {
+    use('duck')
+    const other = { 'ssh.authentication.gssapi.realm': 'POND.TEST' }
+    // The KDC has no trust with the other realm, so that the ticket is used for nothing.
+    for (const o of [{ custom: other }, { preferences: other }]) await expect(connect(ports.gssapi, o)).rejects.toMatchObject({ info: expect.arrayContaining([expect.stringContaining('krbtgt/POND.TEST@QUACK.TEST')]) as string[] })
+    expect((await connect(ports.gssapi, { custom: other, realm: 'QUACK.TEST' })).user).toBe('duck')
+    expect((await connect(ports.gssapi, { custom: { 'ssh.authentication.gssapi.realm': 'QUACK.TEST' }, preferences: other })).user).toBe('duck')
   })
   it('goes on with the password when the ticket belongs to another user', async () => {
     use('goose')

@@ -119,6 +119,13 @@ describe.concurrent('connection dialog', () => {
     })
     expect(result).toMatchObject({ first: ['deploy', '2222', true], second: ['root', '22', true], third: ['alice', '2222', true], host: { protocol: 'sftp', hostname: 'one', username: 'alice', port: 2222, identityFile: 'C:\\keys\\one' } })
   })
+  it('does not offer to save passwords while the credential store is switched off', async () => {
+    const open = (name: string, params: { tab?: string }) => onPage('connection', name, async () => { await ui.wait(300); return ui.text().includes('Save Password') }, { params })
+    expect(await open('store-off', { tab: 'no-store' })).toBe(false)
+    expect(await open('store-on', {})).toBe(true)
+    const vault = (name: string, params: { tab?: string }) => onPage('vault', name, async () => { const label = [...document.querySelectorAll('[role=dialog] label')].find(l => l.textContent === 'Save Password'); return label ? label.querySelector('input')!.checked : null }, { params })
+    expect([await vault('vault-off', {}), await vault('vault-save', { tab: 'save' }), await vault('vault-ask', { tab: 'ask' })]).toEqual([null, true, false])
+  }, 60_000)
   it('changes the fields together with the protocol', async () => {
     const result = await onPage('connection', 'protocol-at-once', async () => {
       const create = window.duck.engine.call

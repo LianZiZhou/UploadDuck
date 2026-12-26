@@ -2,6 +2,7 @@ import type { Credentials, Host, OpOptions, PathRef, ProtocolDescriptor, RemoteI
 import { BackendError } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import { BaseSession } from '../../core/session/base.ts'
+import { untilAborted } from '../../core/session/gate.ts'
 import { cloudFilesCdn } from '../cdn/rackspace.ts'
 import type { CdnProvider } from '../cdn/types.ts'
 import { list, read, stat } from './browse.ts'
@@ -22,6 +23,9 @@ import { createVersioning } from './versions.ts'
 const RENEW_BEFORE = 60_000
 /** Tokens younger than this are not renewed ahead of time, whatever a wrong clock or a cached token suggests. */
 const MIN_AGE = 5 * 60_000
+
+/** Users who agreed to send the password without encryption, by server. One answer serves all connections of a transfer. */
+const consents = new Map<string, Promise<boolean>>()
 
 export class SwiftSession extends BaseSession {
   #identity: HttpClient | undefined
@@ -50,10 +54,11 @@ export class SwiftSession extends BaseSession {
   protected async open(signal?: AbortSignal): Promise<void> {
     const { host, descriptor, context } = this
     const name = host.hostname.includes(':') && !host.hostname.startsWith('[') ? `[${host.hostname}]` : host.hostname
-    const http = this.#identity = new HttpClient({ context, baseUrl: `${descriptor.secure ? 'https' : 'http'}://${name}:${host.port}`, mapError: identityError })
+    const address = new URL(`${descriptor.secure ? 'https' : 'http'}://${name}:${host.port}`)
+    const http = this.#identity = new HttpClient({ context, baseUrl: address.origin, mapError: identityError })
     const rackspace = isRackspace(host, descriptor)
     const identity = descriptor.context ? identityFor(descriptor.context, rackspace) : await discoverIdentity(http, rackspace, signal)
-    await this.#authenticate(http, identity, signal)
+    await this.#authenticate(http, identity, address, signal)
     const storage = this.#storage = new HttpClient({
       context, mapError: storageError,
       authorize: async request => {
@@ -92,7 +97,7 @@ export class SwiftSession extends BaseSession {
 
   // ---- login
 
-  async #authenticate(http: HttpClient, identity: Identity, signal?: AbortSignal): Promise<void> {
+  async #authenticate(http: HttpClient, identity: Identity, address: URL, signal?: AbortSignal): Promise<void> {
     const { host, descriptor, context } = this
     const title = `Log in to ${host.hostname}`
     await this.authenticate({
@@ -101,6 +106,7 @@ export class SwiftSession extends BaseSession {
         username: { label: descriptor.usernamePlaceholder ?? 'Username' }, password: { label: descriptor.passwordPlaceholder ?? 'Password', secret: true }, save: true,
       },
     }, c => !!c.username && !!c.password, async credentials => {
+      await this.#requireConsent(address, signal)
       let asked = false
       const choose = async (projects: Project[]) => {
         const answer = await context.login.prompt(host, descriptor, {
@@ -117,6 +123,19 @@ export class SwiftSession extends BaseSession {
       // Saved with the project, so that the question is asked only once.
       if (asked) credentials.username = username
     })
+  }
+
+  /** Nothing before this question contains the password. */
+  async #requireConsent({ protocol, origin, host }: URL, signal?: AbortSignal): Promise<void> {
+    if (protocol === 'https:' || !this.context.options.getBoolean('connection.unsecure.warning', true)) return
+    let consent = consents.get(origin)
+    if (!consent) {
+      const refused = () => { consents.delete(origin) }
+      consent = this.context.login.confirm('Unsecured connection', `The password for ${host} will be sent without encryption. Do you want to continue?`, { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${this.host.hostname}` })
+        .then(agreed => { if (!agreed) refused(); return agreed }, e => { refused(); throw e })
+      consents.set(origin, consent)
+    }
+    if (!await untilAborted(consent, signal)) throw new BackendError('login-canceled')
   }
 
   #accept(access: Access): void {
@@ -146,7 +165,7 @@ export class SwiftSession extends BaseSession {
     if (!this.descriptor.secure) return found
     const secured = found.map(e => ({ ...e, storageUrl: this.#upgrade(e.storageUrl), ...(e.cdnUrl && { cdnUrl: this.#upgrade(e.cdnUrl) }) }))
     const plain = secured.flatMap(e => [e.storageUrl, e.cdnUrl ?? '']).find(url => url.startsWith('http:'))
-    if (plain && !await this.context.login.confirm('Unsecured connection', `The identity service is secure, but files are transferred without encryption to ${new URL(plain).host}.`, { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${this.host.hostname}` })) throw new BackendError('login-canceled')
+    if (plain && !await this.context.login.confirm('Unsecured connection', `The identity service is secure, but files are transferred without encryption to ${new URL(plain).host}.`, { ok: 'Continue Unencrypted', cancel: 'Disconnect', suppressKey: `connection.unsecure.${this.host.hostname}/storage` })) throw new BackendError('login-canceled')
     return secured
   }
 

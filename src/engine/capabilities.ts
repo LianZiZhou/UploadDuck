@@ -28,6 +28,7 @@ export function capabilitiesOf(session: Session, options: OptionReader): Capabil
     versions: Boolean(f.versioning) || own, revert: Boolean(f.versioning?.revert) || own, versioningConfig: Boolean(f.versioning?.config),
     lifecycle: Boolean(f.lifecycle), logging: Boolean(f.logging), transferAcceleration: Boolean(f.transferAcceleration), serverSearch: Boolean(f.search), quota: Boolean(f.quota),
     shareDownload: Boolean(f.share?.download), shareUpload: Boolean(f.share?.upload), sharePassword: Boolean(f.share?.password), shareSearch: f.share?.recipientSearch === true,
+    ...(f.share?.maxDays && { shareMaxDays: f.share.maxDays }),
     command: Boolean(f.command), restore: Boolean(f.restore), cdn: Boolean(f.cdn) || customOrigin(descriptor, f),
     archive: f.archive ? [...f.archive.formats] : [],
     regions: f.location ? f.location.options() : [], ...(f.location?.defaultRegion !== undefined && { defaultRegion: f.location.defaultRegion }),

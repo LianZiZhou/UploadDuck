@@ -153,14 +153,16 @@ export async function obtain(run: Run, unit: Unit, file: FileProgress, partial: 
       throw new BackendError('checksum-mismatch', problem === 'replaced' ? 'The file was changed on the server while it was downloaded' : 'The checksum of the downloaded file does not match the checksum on the server', { path: unit.remote.path })
     }
     file.reset()
-    // It was another file after all.
-    if (problem === 'damaged' && unit.decision) unit.decision = 'replace'
+    // The existing file is not the beginning of this one after all.
+    if (unit.decision) unit.decision = 'replace'
   }
 }
+
 /** Encrypted files that only a complete read can check are never resumed or divided. */
 export async function readsWhole(run: Run, session: Session, unit: Unit): Promise<boolean> {
   return unit.whole ??= await session.features.ranges?.(refOf(unit.remote), { signal: run.signal }) === false
 }
+
 const askWhole = (run: Run, unit: Unit) => attempt(run, () => run.source.use(run.signal, session => readsWhole(run, session, unit)))
 
 /** Whether the existing file, which another program has written, is the beginning of this one. */
@@ -350,6 +352,7 @@ async function changed(run: Run, session: Session, unit: Unit, length = Infinity
   unit.source = now
   return true
 }
+
 interface Segments { segment: number; done: number[] }
 
 /** Progress of an interrupted run, unless the state does not fit the file. What is not on the disk is fetched again. */
@@ -371,6 +374,7 @@ async function repeats(handle: FileHandle, segment: number, size: number, path: 
   try { await handle.read(a, 0, length, 0); await handle.read(b, 0, length, segment) } catch (e) { throw localError(e, path) }
   return a.equals(b)
 }
+
 function divide(run: Run, size: number, start: number): Segments {
   const smallest = Math.max(1024 * 1024, run.options.getNumber('queue.download.segments.size', 5_242_880))
   const segment = Math.max(smallest, Math.min(LARGEST_SEGMENT, Math.ceil(size / 1000)))

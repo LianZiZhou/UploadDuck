@@ -34,6 +34,7 @@ const methods = (windowId: string) => ({
   'browser.command': async (_browser: string, command: string) => {
     const [name, ...args] = JSON.parse(command) as [string, ...unknown[]]
     if (name === 'crash') setTimeout(() => process.exit(7), 20)
+    else if (name === 'native-crash') setTimeout(() => (process as unknown as { crash(): void }).crash(), 20)
     else if (name === 'emit') for (const s of servers.values()) s.emit(args[0] as 'log', args[1] as never)
     else if (name === 'platform') return (platform.call as (...a: unknown[]) => Promise<unknown>)(...args)
     else if (name === 'calls') return calls

@@ -353,9 +353,13 @@ export class Vault {
     try {
       for await (const chunk of io.features.list(this.ref(container, 'directory'), { ...signalOf(options), ...(options?.versions && { versions: true }) })) items.push(...chunk)
     } catch (e) {
-      // Some servers do not say `not-found` when a file is in place of the folder.
-      if (e instanceof BackendError && ['not-found', 'conflict', 'invalid-argument'].includes(e.code)) return []
-      throw e
+      if (isNotFound(e)) return []
+      // Some servers say this when a file is in place of the folder, but others when they are busy. A folder that is there
+      // must not pass for a missing one, or it would be created again with another id.
+      if (!(e instanceof BackendError) || (e.code !== 'conflict' && e.code !== 'invalid-argument')) throw e
+      const there = await io.features.stat(this.ref(container), signalOf(options)).catch(() => undefined)
+      if (there?.type !== 'file') throw e
+      return []
     }
     return items
   }

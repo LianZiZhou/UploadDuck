@@ -95,7 +95,7 @@ export function objection(stat: { isFile(): boolean; uid: number; mode: number; 
   return stat.nlink === 1 ? undefined : 'The Kerberos credential cache {0} has several names'
 }
 
-async function readCacheFile(path: string, name = `FILE:${path}`, uid = -1): Promise<CredentialCache | undefined> {
+export async function readCacheFile(path: string, name = `FILE:${path}`, uid = -1): Promise<CredentialCache | undefined> {
   // Windows has neither user ids nor a public folder for temporary files.
   const owner = uid >= 0 ? uid : undefined
   try {
@@ -121,29 +121,35 @@ async function readFolder(folder: string, owner?: number): Promise<CredentialCac
   return caches.filter(c => c !== undefined)
 }
 
-/** Reads the cache with this name, e.g. `/tmp/krb5cc_1000` or `DIR:/run/user/1000/krb5cc`. */
-async function readNamed(name: string, owner?: number): Promise<CredentialCache[]> {
+function parseName(name: string): [kind: string, rest: string] {
   // A single letter is a drive.
   const [, type, rest] = /^([A-Za-z]{2,}):(.*)$/s.exec(name) ?? [undefined, 'FILE', name]
-  const kind = type!.toUpperCase()
-  if (kind === 'DIR' && !rest!.startsWith(':')) return readFolder(rest!, owner)
+  return [type!.toUpperCase(), rest!]
+}
+
+/** Reads the cache with this name, e.g. `/tmp/krb5cc_1000` or `DIR:/run/user/1000/krb5cc`. */
+async function readNamed(name: string, owner?: number): Promise<CredentialCache[]> {
+  const [kind, rest] = parseName(name)
+  if (kind === 'DIR' && !rest.startsWith(':')) return readFolder(rest, owner)
   if (kind !== 'FILE' && kind !== 'DIR') {
     const place = SYSTEM_CACHES[kind]
     throw new BackendError('unsupported', `The Kerberos credential cache ${name} is not supported${place ? `, because its tickets are in ${place}` : ''}. ${USE_FILE}`)
   }
-  const cache = await readCacheFile(kind === 'DIR' ? rest!.slice(1) : rest!, name, owner)
+  const cache = await readCacheFile(kind === 'DIR' ? rest.slice(1) : rest, name, owner)
   return cache ? [cache] : []
 }
 
-/** All caches where tickets of the user are expected, the default one first. */
-export async function readCaches(config: KerberosConfig, e: Environment): Promise<CredentialCache[]> {
-  const { KRB5CCNAME } = e.variables
-  if (KRB5CCNAME) return readNamed(KRB5CCNAME)
-  const configured = config.cacheName ?? (e.platform === 'win32' ? await windowsSetting(e) : undefined)
-  if (configured) return readNamed(configured, e.uid)
+/**
+ * The cache that the user has selected, or all where tickets are expected, the default one first. `copy` gets tickets that are not in
+ * a file from the cache with the given name or from the default one.
+ */
+export async function readCaches(config: KerberosConfig, e: Environment, selected = e.variables.KRB5CCNAME, copy?: (name?: string) => Promise<CredentialCache | undefined>): Promise<CredentialCache[]> {
+  const name = selected || (config.cacheName ?? (e.platform === 'win32' ? await windowsSetting(e) : undefined))
+  const copied = name && ['FILE', 'DIR'].includes(parseName(name)[0]) ? undefined : await copy?.(name)
+  if (name) return copied ? [copied] : readNamed(name, selected ? undefined : e.uid)
   // `kinit` of MIT Kerberos and of Java, respectively.
   const files = e.platform === 'win32' ? [join(e.temporary, 'krb5cc'), join(e.variables.USERPROFILE ?? homedir(), `krb5cc_${e.username}`)] : [`/tmp/krb5cc_${e.uid}`]
-  return (await Promise.all(files.map(f => readCacheFile(f, undefined, e.uid)))).filter(c => c !== undefined)
+  return [copied, ...await Promise.all(files.map(f => readCacheFile(f, undefined, e.uid)))].filter(c => c !== undefined)
 }
 
 /** Default cache selected in the ticket manager of MIT Kerberos for Windows. */

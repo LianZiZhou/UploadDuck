@@ -12,21 +12,13 @@ import { JsonFile } from './files.ts'
 import type { Facts, Unit } from './model.ts'
 import { factsOf, sibling } from './model.ts'
 import { PARTIAL, temporaryName } from './names.ts'
+import type { Origin } from './origins.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
 import { RESUMABLE, attempt, sourceKey, uploadRecordPath } from './run.ts'
 import { Samples } from './samples.ts'
 import { defaultAttributes } from './settings.ts'
 import { meter } from './streams.ts'
-
-/** Where the data comes from, and the session that stores it. */
-export interface Origin {
-  use<T>(signal: AbortSignal, fn: (session: Session, source: UploadSource) => Promise<T>): Promise<T>
-  /** The data as a local file. */
-  local?: string
-  /** The present state of the file that is read when it is another version than `unit.source`. */
-  changed?(): Promise<Facts | undefined>
-}
 
 /** Persisted state of an unfinished upload. */
 export interface UploadState extends Partial<ResumeRecord> {
@@ -79,8 +71,8 @@ export async function store(run: Run, unit: Unit, file: FileProgress, origin: Or
     const job = await prepare(run, unit, file, origin)
     try { return await storeVersion(job, last) } catch (e) {
       if (run.signal.aborted) throw e
-      file.reset()
       if (job.refused) {
+        file.reset()
         unit.direct = true
         // The others need not try when this is a matter of permissions.
         if (['access-denied', 'unsupported'].includes(toBackendError(e).code)) run.direct = true
@@ -90,6 +82,7 @@ export async function store(run: Run, unit: Unit, file: FileProgress, origin: Or
       if (!now) throw e
       if (last || now.folder) throw changedError(unit, e)
       last = true
+      file.reset()
       unit.source = now
       // What the first round has stored belongs to the old version.
       if (unit.decision === 'append') unit.decision = 'replace'
@@ -152,6 +145,7 @@ async function dropTemporary({ run, written }: Job): Promise<void> {
   await run.target.use(signal, async s => s.features.delete?.run([written!], { signal }))
     .catch(e => { run.deps.log.info('Cannot delete a temporary file', { path: written!.path, error: String(e) }) })
 }
+
 /** Upload states can contain signed addresses, so they do not stay longer than needed. */
 async function forget({ run, record }: Job): Promise<void> {
   await record.remove()
@@ -199,6 +193,7 @@ function destination(job: Job, session: Session, append: boolean): PathRef {
   const temporary = sibling(target, begun ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, stableId(run, unit))), 'file')
   return job.written = temporary.path !== target.path && move?.supported(temporary, target) ? temporary : target
 }
+
 /** Keeps the previous version of a file that is about to be replaced. */
 async function archive(job: Job, session: Session): Promise<void> {
   const { run, target, unit } = job
@@ -270,6 +265,7 @@ async function storedBytes(job: Job, session: Session, source: UploadSource, wri
   job.samples ??= new Samples(written, source, run.signal)
   return job.samples.beginning(session, now.size)
 }
+
 // ---- one stream
 
 /** Undefined when the file has to be uploaded in parts. */
@@ -474,6 +470,7 @@ async function publish(job: Job, session: Session, from: PathRef, n: number): Pr
     throw e
   }
 }
+
 async function matches(job: Job, reported: Checksum): Promise<boolean> {
   const { hash, unit, origin } = job
   for (const known of [hash, unit.way === 'copy' ? unit.source.checksum : undefined]) if (known?.algorithm === reported.algorithm) return sameHash(known, reported)

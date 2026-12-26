@@ -147,6 +147,7 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
     })
     it('switches logging of the account', async () => {
       const logging = s.features.logging!
+      expect(logging.account).toBe(true)
       await logging.set(volume('data'), { enabled: true })
       expect(await logging.get(volume('data'))).toEqual({ enabled: true, target: '$logs' })
       await logging.set(volume('data'), { enabled: false })

@@ -1,4 +1,5 @@
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { watch } from 'node:fs'
 import { uptime } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -136,6 +137,36 @@ describe('uploading', () => {
     await writeFile(e.localPath, 'two')
     await until(() => expect(e.errors.map(x => x.code)).toEqual(['quota-exceeded']))
     expect(server.text('/d/a.txt')).toBe('one')
+  })
+
+  it('never keeps the editor from saving while it reads the file', async () => {
+    server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt'), next = join(dirname(e.localPath), 'next.tmp')
+    const large = (n: number) => Buffer.alloc(40_000_000, n)
+    const saves = { 'in place': (text: string) => writeFile(e.localPath, text), 'by renaming': async (text: string) => { await writeFile(next, text); await rename(next, e.localPath) } }
+    for (const [how, save] of Object.entries(saves)) {
+      for (let i = 1; i <= 3; i++) {
+        await writeFile(e.localPath, large(i))
+        // The copy for the upload has begun.
+        for (let n = 0; n < 5000 && !(await readdir(temp)).some(f => f.endsWith('.snapshot')); n++) await new Promise(r => setImmediate(r))
+        await expect(save(`${how} ${i}`), `${how} ${i}`).resolves.toBeUndefined()
+      }
+      await until(() => expect(server.text('/d/a.txt')).toBe(`${how} 3`))
+    }
+    expect(e.errors).toEqual([])
+  }, 30_000)
+
+  it('is quiet when nothing changes', async () => {
+    server.put('/d/a.txt', 'one')
+    const e = await open('/d/a.txt')
+    await writeFile(e.localPath, 'two')
+    await until(() => expect(e.uploaded).toHaveLength(1))
+    await settle()
+    const seen = new Set<string>(), watcher = watch(temp, (_, name) => { if (name) seen.add(name) })
+    await new Promise(r => setTimeout(r, 1500))
+    watcher.close()
+    // Reading the file must not look like a change of it, which would be read again, and so on.
+    expect([...seen].filter(n => n.includes('.'))).toEqual([])
   })
 
   it('uploads saves that follow each other quickly, and the last one wins', async () => {

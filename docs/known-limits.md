@@ -74,7 +74,8 @@ If the data policy of a bucket keeps only one version of a file, the gateway ref
 
 - **GMX, WEB.DE and mail.com:** files only. Shares, trash and versions of these services are not available.
 - **CTERA Portal:** the permissions of files are not shown.
-- **CloudFront:** access logs cannot be set up in China and in the AWS European Sovereign Cloud, because UploadDuck uses the wrong name for the bucket there.
+- **CloudFront:** access logs cannot be switched on in China and in the AWS European Sovereign Cloud, because the documentation of AWS does not say how the bucket for the logs has to be named there. Creating a new distribution in China will probably fail, because it uses a cache policy, which is not available there. This was not tried.
+- **Logins through a token service without encryption:** the addresses in the options `s3.sts.endpoint`, `s3.kms.endpoint` and the other `s3.….endpoint` options must begin with `https://`, except for servers on your own computer. Logins with a role or with OpenID Connect therefore do not work with a server, for example MinIO, that only offers `http://`. Access keys do work there. Set up a certificate on the server.
 - **SharePoint:** the folder *Groups* appears only after you have switched on the option `sharepoint.groups.enable`.
 - **Connection profiles:** there is no online list, only the included profiles and files that you install. You can enter the address of a list in the option `profiles.registry.url`. Icons in profiles are ignored.
 - **Vaults:** a vault that you rename or move stays encrypted. Cyberduck stores its files decrypted.

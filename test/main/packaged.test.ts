@@ -148,6 +148,12 @@ describe.runIf(executable)('packaged application', () => {
     await promisify(execFile)(file, ['--quiet', '--assumeyes', '--upload', `${pathToFileURL(target).href}/`, source], { cwd: home, env, timeout: 60_000 })
     expect(await readFile(join(target, 'a & b %PATH% ^c.txt'), 'utf8')).toBe('content')
   }, 90_000)
+  test('a crash of native code leaves a report beside the logs', async () => {
+    const folder = join(support, 'Logs', 'Crashes'), reports = () => readdirSync(folder, { recursive: true }).filter(f => String(f).endsWith('.dmp'))
+    expect(reports()).toEqual([])
+    for (const p of pages()) if (await kindOf(p) === 'activity') (await p.context().newCDPSession(p)).send('Page.crash').catch(() => {})
+    await vi.waitFor(() => expect(reports()).toHaveLength(1), 15_000)
+  }, 20_000)
   test('it stops completely', async () => {
     const ended = new Promise(done => { app.once('exit', done) })
     await page.evaluate(() => window.duck.shell.call('app.quit')).catch(() => {})

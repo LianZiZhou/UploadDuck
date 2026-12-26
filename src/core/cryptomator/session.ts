@@ -210,6 +210,7 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
     // Recipients of a link could not read the files, and files they send would arrive unencrypted.
     share: f.share && ({
       password: f.share.password,
+      maxDays: f.share.maxDays,
       recipientSearch: f.share.recipientSearch,
       download: f.share.download && {
         supported: ref => !inside(ref) && f.share!.download!.supported(ref),

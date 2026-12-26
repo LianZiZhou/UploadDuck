@@ -4,7 +4,7 @@ import { Field, Tabs, TextBox } from '../../../kit/index.ts'
 import { PermissionGrid } from '../../shared/PermissionGrid.tsx'
 import { formatOctal, parseOctal } from '../../shared/permissions.ts'
 import { existsActions, syncActions, transferModes } from '../choices.ts'
-import { Amount, Check, Choice, Folder, Group, Hint, Problem, Radio, Text, useDraft, useFlag } from '../controls.tsx'
+import { Amount, Check, Choice, Folder, Group, Hint, Problem, Radio, Text, platform, useDraft, useFlag } from '../controls.tsx'
 import { usePrefs } from '../store.ts'
 
 function GeneralTab() {
@@ -28,7 +28,7 @@ function GeneralTab() {
         <Check k="queue.download.segments" label={t('&Segmented downloads with multiple connections per file')} />
         <Check k="queue.download.listing.parallel" label={t('&Transfer files while listing folders')} />
         <Check k="queue.download.complete.open" label={t('Open &downloaded files')} />
-        <Check k="queue.download.quarantine" label={t('&Mark files as downloaded from the internet')} />
+        {platform() !== 'linux' && <Check k="queue.download.quarantine" label={t('&Mark files as downloaded from the internet')} />}
       </Group>
       <Group label={t('Uploads')}>
         <Choice k="queue.upload.action" label={t('Existing files:')} items={existsActions()} width={160} />
@@ -76,8 +76,9 @@ function PermissionGroup({ direction, label, same }: { direction: 'download' | '
 function PermissionsTab() {
   return (
     <>
-      <PermissionGroup direction="download" label={t('Downloads')} same={t('Same as on the server')} />
-      <PermissionGroup direction="upload" label={t('Uploads')} same={t('Same as the local file or folder')} />
+      {platform() !== 'win32' && <PermissionGroup direction="download" label={t('Downloads')} same={t('Same as on the server')} />}
+      {/* Files on Windows have no such permissions. There the option keeps those of replaced files, and of files copied between servers. */}
+      <PermissionGroup direction="upload" label={t('Uploads')} same={platform() === 'win32' ? t('Same as on the server') : t('Same as the local file or folder')} />
       <Hint>{t('Permissions apply to servers with UNIX permissions. They never make files on S3, Google Cloud Storage or Azure public: that is decided by the default ACL of the protocol or by sharing a file. Changing permissions slows down uploads of many files with FTP.')}</Hint>
     </>
   )
@@ -88,7 +89,7 @@ function TimestampsTab() {
     <>
       <Group label={t('Downloads')}><Check k="queue.download.timestamp.change" label={t('&Preserve modification date')} /></Group>
       <Group label={t('Uploads')}><Check k="queue.upload.timestamp.change" label={t('Preserve &modification date')} /></Group>
-      <Hint>{t('Both options must be enabled for synchronization to work. Changing the modification date slows down uploads of many files with FTP.')}</Hint>
+      <Hint>{t('Changing the modification date slows down uploads of many files with FTP.')}</Hint>
     </>
   )
 }

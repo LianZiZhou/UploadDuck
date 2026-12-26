@@ -10,15 +10,16 @@ import '../shared/dialogs.css'
 /** Modal `Open Connection` dialog. `credentials` are only passed on when a password was entered; they never become part of `host`. */
 export function ConnectionDialog({ host: initial, onClose, onConnect }: { host?: Host; onClose: () => void; onConnect: (host: Host, credentials?: Credentials) => void }) {
   const draft = useHostDraft(initial, { create: true })
-  const [save, setSave] = useState(false)
-  useEffect(() => { window.duck.engine.call('prefs.all').then(p => setSave(p['connection.login.keychain'] !== 'false'), () => {}) }, [])
+  /** Undefined while passwords cannot be saved: the credential store is switched off, or this is not known yet. */
+  const [save, setSave] = useState<boolean>()
+  useEffect(() => { window.duck.engine.call('prefs.all').then(p => { if (p['connection.login.keychain'] !== 'false') setSave(true) }, () => {}) }, [])
   const { host, descriptor, password } = draft
 
   async function connect() {
     const settled = await draft.settle()
     if (!settled || !descriptor || problemOf(settled, descriptor)) return
     const credentials = password && !settled.anonymous
-      ? { ...(settled.username && { username: settled.username }), password, ...(settled.identityFile && { identityFile: settled.identityFile }), ...(settled.clientCertificate && { clientCertificate: settled.clientCertificate }), save }
+      ? { ...(settled.username && { username: settled.username }), password, ...(settled.identityFile && { identityFile: settled.identityFile }), ...(settled.clientCertificate && { clientCertificate: settled.clientCertificate }), save: save === true }
       : undefined
     onConnect(settled, credentials)
   }
@@ -29,7 +30,7 @@ export function ConnectionDialog({ host: initial, onClose, onConnect }: { host?:
     // The form appears with the protocol list; the new key lets the dialog choose the focus again.
     <Dialog key={descriptor ? 'form' : 'loading'} caption={t('Open Connection')} icon="connect" width={460} onClose={onClose} onSubmit={() => void connect()} footer={
       <div className="ud-footer">
-        <div className="ud-footer-left">{descriptor?.passwordConfigurable && <CheckBox label={t('&Save Password')} checked={save && !host?.anonymous} disabled={Boolean(host?.anonymous)} onChange={setSave} />}</div>
+        <div className="ud-footer-left">{save !== undefined && descriptor?.passwordConfigurable && <CheckBox label={t('&Save Password')} checked={save && !host?.anonymous} disabled={Boolean(host?.anonymous)} onChange={setSave} />}</div>
         <Button label={t('Connect')} default disabled={!ready} onClick={() => void connect()} />
         <Button label={t('Cancel')} onClick={onClose} />
       </div>

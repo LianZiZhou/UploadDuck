@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, shot, test } from './support/app.ts'
-import { bookmark, button, closeWith, connected, connectSftp, dialog, field, menu, names, openConnection, press, row, select, SFTP, state, status, tab, transfer } from './support/ui.ts'
+import { bookmark, button, closeWith, connected, connectSftp, dialog, field, menu, names, openConnection, press, row, select, SFTP, shortcut, state, status, tab, transfer } from './support/ui.ts'
 
 const MB = 1024 * 1024
 
@@ -78,6 +78,24 @@ test('quit with a running transfer: stay, then exit and continue after the resta
   expect((await server.traffic()).read - before).toBeLessThan(22 * MB)
 })
 
+test('quit right after a transfer has started, and right after it has finished', async ({ duck, servers }) => {
+  const server = await servers.sftp({ password: 'secret', rate: 3 * MB })
+  writeFileSync(join(server.root, 'big.bin'), randomBytes(9 * MB))
+  const page = await duck.start()
+  await connectSftp(page, server, 'secret')
+  await row(page, 'big.bin').click()
+  await menu(page, 'Window', 'window.transfers')
+  const item = transfer(await duck.window(/^Transfers$/), 'big.bin')
+  await press(page, 'Alt+Shift+ArrowDown')
+  await expect(item).toHaveAttribute('data-state', /preparing|running/, { timeout: 10_000 })
+  await shortcut(page, 'Control+q')
+  await duck.message(/Transfers are still running/)
+  await duck.answer('Cancel')
+  await item.and(item.page().locator('[data-state=complete]')).waitFor()
+  // Fails when the application asks although nothing is running anymore.
+  await duck.quit()
+})
+
 test('quit while text is being typed: settings and bookmark are kept', async ({ duck }) => {
   let page = await duck.start()
   await press(page, 'Control+Shift+b')
@@ -96,7 +114,7 @@ test('quit while text is being typed: settings and bookmark are kept', async ({ 
   await expect(page.locator('.ub-bookmarks .k-row')).toHaveCount(1)
   await expect(bookmark(page, 'Typed at last')).toBeVisible()
   await bookmark(page, 'Typed at last').click()
-  await page.keyboard.press('Control+e')
+  await shortcut(page, 'Control+e')
   editor = await duck.window(/^Bookmark - Typed at last$/)
   await expect(field(editor, 'Server')).toHaveValue('127.0.0.1')
   await press(page, 'Control+,')
@@ -104,6 +122,29 @@ test('quit while text is being typed: settings and bookmark are kept', async ({ 
   await preferences.locator('.pref-pages .k-row', { hasText: /^FTP$/ }).click()
   await expect(field(preferences, 'Anonymous password')).toHaveValue('duck@pond.example')
 })
+
+for (const how of ['the application quits', 'the window is closed']) {
+  test(`user name and password of a bookmark are kept when ${how}`, async ({ duck }) => {
+    duck.secrets.push('typed at last')
+    const folder = join(duck.profile.support, 'Bookmarks')
+    const stored = () => existsSync(folder) ? readdirSync(folder).filter(f => f.endsWith('.duck')).map(f => readFileSync(join(folder, f), 'utf8')) : []
+    await press(await duck.start(), 'Control+Shift+b')
+    const editor = await duck.window(/^Bookmark/)
+    await select(editor.getByRole('combobox').first(), SFTP)
+    await field(editor, 'Server').fill('127.0.0.1')
+    await field(editor, 'Username').fill('old')
+    await expect.poll(() => stored().join()).toContain('<string>old</string>')
+    // The password box still has the focus, and neither of the two is saved yet.
+    await field(editor, 'Username').fill('new')
+    await field(editor, 'Password').fill('typed at last')
+    if (how === 'the window is closed') await duck.app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows().find(w => w.getTitle().startsWith('Bookmark'))!.close() })
+    await duck.quit()
+    expect(stored()).toHaveLength(1)
+    expect(stored()[0]).toContain('<string>new</string>')
+    // The password belongs to the new name.
+    expect(Object.entries(duck.profile.secrets()).filter(([, secret]) => secret === 'typed at last').map(([entry]) => entry.split('\n').at(-1))).toEqual(['new'])
+  })
+}
 
 test('the engine process crashes: message, new process, connect again', async ({ duck, servers }) => {
   const server = await servers.sftp({ password: 'secret', rate: 3 * MB })
@@ -129,7 +170,7 @@ test('the engine process crashes: message, new process, connect again', async ({
 
   // The new process serves the open windows.
   await state(transfer(transfers, 'big.bin'), 'stopped')
-  await page.keyboard.press('Control+o')
+  await shortcut(page, 'Control+o')
   const box = page.getByRole('dialog', { name: 'Open Connection' })
   await expect(box.getByRole('combobox').first()).toBeVisible()
   await page.keyboard.press('Escape')

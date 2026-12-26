@@ -61,6 +61,19 @@ describe('opening a folder that is a vault', () => {
     expect(w.of('browser.reload').at(-1)!.directories).toEqual(['/', '/v'])
   })
 
+  it('offers to save the passphrase, selected as the preferences say, unless nothing is saved', async () => {
+    const offers: unknown[] = []
+    const decline = (p: PromptRequest) => { offers.push(p.kind === 'text' && [p.save, p.saveDefault]); return null }
+    for (const [keychain, vaults] of [['true', 'false'], ['true', 'true'], ['false', 'true']] as const) {
+      await w.call('prefs.set', 'connection.login.keychain', keychain)
+      await w.call('prefs.set', 'cryptomator.vault.keychain', vaults)
+      const window = await h.connect()
+      window.answer(decline)
+      await names(window, '/v')
+    }
+    expect(offers).toEqual([[true, false], [true, true], [undefined, undefined]])
+  })
+
   it('uses a saved passphrase, and asks when it is wrong', async () => {
     w.answer(passphrase('correct', true))
     await names(w, '/v')

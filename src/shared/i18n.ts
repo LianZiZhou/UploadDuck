@@ -27,12 +27,8 @@ function isPattern(key: string): boolean {
   return /\{\d\}/.test(key) && !/\|\w+$/.test(key) && ((fixed(key).match(/\p{L}{2,}/gu)?.length ?? 0) > 1 || /^\w+ing \{0\}$/.test(key))
 }
 
-/**
- * In Hebrew, invisible isolates keep the direction of a value to itself. Text with values is therefore for reading only: build
- * file names and commands from the text without values.
- */
 function fill(template: string, args: (string | number)[]): string {
-  return template.replace(/\{(\d+)\}/g, (m, i: string) => { const v = args[Number(i)]; return v === undefined ? m : current === 'he' ? `\u2068${v}\u2069` : String(v) })
+  return template.replace(/\{(\d+)\}/g, (m, i: string) => { const v = args[Number(i)]; return v === undefined ? m : String(v) })
 }
 
 export function t(text: string, ...args: (string | number)[]): string {

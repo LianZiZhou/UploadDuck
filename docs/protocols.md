@@ -17,7 +17,7 @@ What each protocol can do, and how far that has been tested. The tables follow t
 
 Every protocol also runs a common test of the basics: listing, reading, writing, renaming and deleting files and folders, with unusual names, empty files, missing files and cancellation.
 
-The tests in `test/interop` connect to real server programs. They are started separately. So far only their results for SMB are included here.
+The servers are listed with their versions [at the end](#programs-used-in-the-tests). Most of them were tested on one computer without a real network. The common test also ran there while the server was restarted in the middle of a transfer, if the server allows it.
 
 ## Overview
 
@@ -35,10 +35,10 @@ The tests in `test/interop` connect to real server programs. They are started se
 | [GMX, WEB.DE, mail.com](#hosted-webdav-services) | `eue` | `eue:/` | application password | server |
 | [freenet Cloud](#hosted-webdav-services) | `freenet` | `freenet:/` | password | server |
 | [Amazon S3 and compatible](#amazon-s3-and-compatible-services) | `s3` | `s3:/` | access key, AWS logins, browser, anonymous | server |
-| [Google Cloud Storage](#google-cloud-storage) | `googlestorage` | `gs:/` | browser, service account | stand-in, API description |
+| [Google Cloud Storage](#google-cloud-storage) | `googlestorage` | `gs:/` | browser, service account | server (files), stand-in, API description |
 | [Azure Blob Storage](#azure-blob-storage) | `azure` | `azure:/` | access key, SAS, browser, anonymous | server |
 | [Backblaze B2](#backblaze-b2) | `b2` | `b2:/` | application key | stand-in |
-| [OpenStack Swift, Rackspace](#openstack-swift) | `swift` | `swift://` | password, application credential, API key | stand-in |
+| [OpenStack Swift, Rackspace](#openstack-swift) | `swift` | `swift://` | password, application credential, API key | server (Swift), stand-in (Rackspace) |
 | [Spectra BlackPearl](#spectra-blackpearl) | `spectra` | `spectra://` | access key | stand-in |
 | [Google Drive](#google-drive) | `googledrive` | `googledrive:/` | browser | stand-in, API description |
 | [Microsoft OneDrive](#microsoft-onedrive-and-sharepoint) | `onedrive` | `onedrive:/` | browser | stand-in |
@@ -65,7 +65,11 @@ SFTP, WebDAV and HTTP proxies accept a Kerberos ticket instead of a password. Up
 
 **The ticket of the Windows login and the tickets in the memory of macOS cannot be used**, because only libraries of the system can read them; the same goes for `KEYRING:` and `KCM:` on Linux. Select a file and log in again, for example with `KRB5CCNAME=/tmp/krb5cc_1000` in the environment of `kinit` and UploadDuck. A default file must belong to you and must not be readable by others.
 
-The options `ssh.authentication.gssapi.enable` and `webdav.negotiate.enable` switch Kerberos off. The profile *SFTP (Kerberos Authentication)* adds a field for the realm of the server to the bookmark.
+The options `ssh.authentication.gssapi.enable` and `webdav.negotiate.enable` switch Kerberos off. For SFTP, `ssh.authentication.gssapi.ticketcache` names the ticket file and `ssh.authentication.gssapi.realm` the realm of the server. The ticket file is only read from the preferences, never from a bookmark or profile, because whoever made such a file could pass off a false server as genuine.
+
+MIT Kerberos for Windows keeps its tickets in memory. When it is installed, SFTP logins copy the login ticket with its programs `klist.exe` and `kcpytkt.exe` to a private file, which is deleted right after it has been read. `ssh.authentication.gssapi.mit` switches this off, `ssh.authentication.gssapi.mit.directory` names the folder with the programs, and `ssh.authentication.gssapi.mit.directory.find` tells whether to look for it in Program Files. All three are only read from the preferences. **This was tested with stand-ins written after the source code of MIT Kerberos, never with the real MIT Kerberos for Windows.** WebDAV and proxies do not use these tickets.
+
+The profile *SFTP (Kerberos Authentication)* adds a field for the realm of the server to the bookmark.
 
 Not tested: MIT Kerberos and Active Directory as KDC, OpenSSH, IIS and Apache as servers, and the use on macOS and Linux. A test with MIT Kerberos, OpenSSH and Apache on Linux is prepared in `.github/interop`, but has never run.
 
@@ -73,10 +77,10 @@ Not tested: MIT Kerberos and Active Directory as KDC, OpenSSH, IIS and Apache as
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Connection | Active and passive mode, IPv6, proxy; TLS with `AUTH TLS`, resumed TLS sessions on the data channel, client certificates | Server: pyftpdlib with pyOpenSSL |
+| Connection | Active and passive mode, IPv6, proxy; TLS with `AUTH TLS` or from the start (option `ftp.tls.implicit`), resumed TLS sessions on the data channel, client certificates | Servers: pyftpdlib with pyOpenSSL, SFTPGo, Apache FtpServer; without TLS also rclone |
 | Listings | MLSD, STAT, LIST; formats of UNIX, IIS, OS/2, NetWare, VMS, z/OS, AS/400 and EPLF | Samples of listings; stand-in for z/OS and VMS |
-| Transfers | Resuming downloads and uploads, large files | Server: pyftpdlib |
-| Attributes | Permissions, owner, group, dates and checksums, if the server has a command for them | Stand-in |
+| Transfers | Resuming downloads and uploads, large files | Servers: pyftpdlib, SFTPGo, Apache FtpServer, rclone |
+| Attributes | Permissions, owner, group, dates and checksums, if the server has a command for them | Stand-in; checksums also with SFTPGo |
 | Other | Any FTP command, character sets, time zones | Server: pyftpdlib |
 
 Not tested: vsftpd, ProFTPD, Pure-FTPd, IIS and other widespread servers.
@@ -85,9 +89,9 @@ Not tested: vsftpd, ProFTPD, Pure-FTPd, IIS and other widespread servers.
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent; [Kerberos](#kerberos) (`gssapi-with-mic`) | Server: asyncssh; keys made by OpenSSH and PuTTY; Apache MINA SSHD for Kerberos |
+| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent; [Kerberos](#kerberos) (`gssapi-with-mic`) | Servers: asyncssh, SFTPGo (password, encrypted keys, key and password together); keys made by OpenSSH and PuTTY; Apache MINA SSHD for Kerberos |
 | Connection | `~/.ssh/config` with aliases, jump hosts and `ProxyCommand`; `known_hosts` | Server: asyncssh |
-| Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Server: SFTP server of OpenSSH, asyncssh |
+| Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Servers: SFTP server of OpenSSH, asyncssh, SFTPGo, rclone |
 | With a shell on the server | Commands, checksums, creating and unpacking archives (tar, zip) | Shell of Git for Windows; `zip` replaced by a test program |
 
 Not tested: a complete OpenSSH server with its own login. FIDO2 keys without an agent are not supported.
@@ -96,12 +100,12 @@ Not tested: a complete OpenSSH server with its own login. FIDO2 keys without an 
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Basic, Digest (MD5, SHA-256, SHA-512/256), NTLM, [Kerberos](#kerberos) (`Negotiate`), client certificates | Server: wsgidav, Apache Tomcat for Kerberos; examples of RFC 2617 and RFC 7616; the NTLM implementation of Windows |
-| Files | Moving and copying on the server, quota, locks, resuming where the server allows it | Server: wsgidav |
-| Attributes | Dates, custom properties | Server: wsgidav |
+| Login | Basic, Digest (MD5, SHA-256, SHA-512/256), NTLM, [Kerberos](#kerberos) (`Negotiate`), client certificates | Servers: wsgidav, Apache httpd (Basic, Digest, client certificates), nginx as proxy (client certificates), Apache Tomcat for Kerberos; examples of RFC 2617 and RFC 7616; the NTLM implementation of Windows |
+| Files | Moving and copying on the server, quota, locks, resuming where the server allows it | Servers: wsgidav, Apache httpd (also behind nginx), Apache Tomcat, Apache Jackrabbit, SFTPGo, rclone |
+| Attributes | Dates, custom properties | Servers: wsgidav, Apache httpd |
 | Peculiarities | nginx, IIS, SharePoint, SabreDAV | Stand-in that imitates them |
 
-Not tested: Apache, nginx, IIS and SharePoint themselves. The included profiles for WebDAV providers contain addresses from their documentation; none was tried out.
+The DAV module of nginx cannot list folders, so nginx only works as a proxy or with an extension; UploadDuck says so when it connects. Not tested: nginx with this extension, IIS and SharePoint. The included profiles for WebDAV providers contain addresses from their documentation; none was tried out.
 
 ## SMB
 
@@ -151,21 +155,21 @@ Not tested: the services themselves.
 | Area | Supported | Verified with |
 | --- | --- | --- |
 | Signatures | Version 4, also for chunks and pre-signed links; version 2 for old servers | Vectors of the AWS test suite and the developer guide; moto, which checks every request |
-| Files | Uploads in parallel parts, resuming them, checksums, copying on the server, search | Server: moto |
-| Attributes | ACL, metadata, storage class, encryption (also KMS), lifecycle, versioning, logging, transfer acceleration, restoring from Glacier | Server: moto |
-| Links | Public and pre-signed links | Server: moto |
-| AWS logins | AssumeRole, MFA, OpenID Connect, profiles of the AWS command line, instance and container roles | STS: moto; others: stand-in checked against the service models of botocore |
+| Files | Uploads in parallel parts, resuming them, checksums, copying on the server, search | Servers: moto, RustFS, SeaweedFS, VersityGW, rclone |
+| Attributes | ACL, metadata, storage class, encryption (also KMS), lifecycle, versioning, logging, transfer acceleration, restoring from Glacier | Server: moto. Metadata also with RustFS, SeaweedFS, VersityGW and rclone; versions with the first three; encryption with RustFS |
+| Links | Public and pre-signed links | Server: moto. Pre-signed links also with RustFS, SeaweedFS, VersityGW and rclone |
+| AWS logins | AssumeRole, MFA, OpenID Connect, profiles of the AWS command line, instance and container roles | STS: moto, AssumeRole also with RustFS; others: stand-in checked against the service models of botocore |
 | | IAM Identity Center, AWS console login | Stand-in checked against the service models of botocore |
 | Distribution | CloudFront, KeyCDN, static websites | CloudFront and websites: moto; KeyCDN: stand-in |
 
-Not tested: Amazon S3 itself and compatible servers other than moto. The included profiles for S3 providers contain addresses from their documentation; none was tried out.
+Not tested: Amazon S3 itself and all commercial providers. The included profiles for S3 providers contain addresses from their documentation; none was tried out.
 
 ## Google Cloud Storage
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
 | Login | Browser, service account | Stand-in |
-| Files | Continued and parallel uploads, checksums, copying on the server, search | Stand-in, API description; parallel uploads also with moto |
+| Files | Continued and parallel uploads, checksums, copying on the server, search | Stand-in, API description; server: fake-gcs-server; parallel uploads also with moto |
 | Attributes | ACL, metadata, storage class, versioning, lifecycle, logging, dates, website | Stand-in, API description |
 | Links | Public and signed links | Google's vectors for signed links |
 
@@ -199,12 +203,15 @@ Not tested: the real service.
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Keystone 3 with password or application credential, Keystone 2, version 1, Rackspace API key; several regions | Stand-in |
-| Files | Large files as static or dynamic objects, resuming, checksums, copying on the server | Stand-in |
-| Attributes | Access lists, metadata, storage policies, versions, quota | Stand-in |
-| Links | Temporary links; Rackspace Cloud Files CDN | Published examples; stand-in |
+| Login | Keystone 3 with password or application credential, version 1; several regions | Servers: OpenStack Keystone, OpenStack Swift |
+| | Keystone 2, Rackspace API key | Stand-in |
+| Files | Large files as static or dynamic objects, resuming, checksums, copying on the server | Server: OpenStack Swift |
+| Attributes | Access lists, metadata, versions, quota | Server: OpenStack Swift |
+| | Storage policies | Stand-in |
+| Links | Temporary links | Server: OpenStack Swift; published examples |
+| | Rackspace Cloud Files CDN | Stand-in |
 
-Not tested: a real Swift cluster and the Rackspace service.
+Swift ran in one process with the data in memory. Not tested: a cluster of several machines and the Rackspace service.
 
 ## Spectra BlackPearl
 
@@ -326,3 +333,30 @@ Vaults work on top of every protocol.
 | Formats | 6, 7 and 8 (SIV_CTRMAC, SIV_GCM); Unified Vault Format | Vaults written by Cryptomator's own library (cryptofs) |
 | New vaults | Formats 7 and 8 | Read back by UploadDuck. **Not verified** with Cryptomator |
 | Primitives | AES-SIV, AES-GCM, scrypt, key wrapping | Published vectors |
+
+## Programs used in the tests
+
+All of them ran on Windows. The SFTP server of OpenSSH came from Git for Windows.
+
+| Program | Version | Protocols |
+| --- | --- | --- |
+| Apache httpd | 2.4.72 | WebDAV |
+| nginx | 1.30.9 | Proxy for WebDAV |
+| Apache Tomcat | 11.0.30 | WebDAV |
+| Apache Jackrabbit | 2.22.5 | WebDAV |
+| wsgidav | 4.4.1 | WebDAV |
+| SFTPGo | 2.8.0 | FTP, SFTP, WebDAV |
+| rclone | 1.76.1 | FTP, SFTP, WebDAV, S3 |
+| Apache FtpServer | 1.2.1 | FTP |
+| pyftpdlib | 2.2.0 | FTP |
+| asyncssh | 2.25.0 | SFTP |
+| SMBLibrary | 1.5.8 | SMB |
+| impacket | 0.13.1 | SMB |
+| moto | 5.2.7 | S3, STS, CloudFront, Google Cloud Storage |
+| RustFS | 1.1.0 | S3 |
+| SeaweedFS | 4.59 | S3 |
+| VersityGW | 1.12.0 | S3 |
+| Azurite | 3.38.0 | Azure Blob Storage |
+| fake-gcs-server | 1.56.1 | Google Cloud Storage |
+| OpenStack Swift | 2.38.3 | Swift |
+| OpenStack Keystone | 30.0.0 | Login for Swift |

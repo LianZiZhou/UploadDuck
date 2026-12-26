@@ -77,6 +77,7 @@ export async function quota(tree: DriveTree, options: OpOptions = {}): Promise<Q
 export function share(tree: DriveTree): ShareFeature {
   return {
     password: false,
+    maxDays: { download: 0 },
     download: {
       supported: item => !isFixed(item.path) && !isSharedDrive(item.path) && !inTrash(item.path) && item.versionId === undefined,
       create: (item, options = {}) => on(tree, item, options, async (_id, signal) => {

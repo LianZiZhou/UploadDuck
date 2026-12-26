@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, shot, test } from './support/app.ts'
 import { S3_KEY, S3_SECRET } from './support/servers.ts'
-import { button, check, connected, connectSftp, dialog, field, list, menu, openConnection, path, press, row, status, tab } from './support/ui.ts'
+import { button, check, connected, connectSftp, dialog, field, list, menu, openConnection, path, press, row, shortcut, status, tab } from './support/ui.ts'
 
 test('SFTP: permissions, date, name and URLs', async ({ duck, servers }) => {
   const server = await servers.sftp({ password: 'secret' })
@@ -30,7 +30,7 @@ test('SFTP: permissions, date, name and URLs', async ({ duck, servers }) => {
   // ---- the window follows the selection; several files
   await row(page, 'b.txt').click()
   await expect(info.locator('.k-caption-text')).toHaveText('Info - b.txt')
-  await row(page, 'a.txt').click({ modifiers: ['Control'] })
+  await row(page, 'a.txt').click({ modifiers: ['ControlOrMeta'] })
   await expect(info.locator('.k-caption-text')).toHaveText('Info - 2 items')
   await expect(info.locator('.k-client')).toContainText('(Multiple values)')
   await field(info, 'Octal').fill('600')
@@ -82,7 +82,7 @@ test('S3: metadata, ACL, storage and signed URLs', async ({ duck, servers }) => 
   await openConnection(page, { protocol: 'S3 (HTTP)', port: server.port, username: S3_KEY, password: S3_SECRET })
   await connected(page, '/')
   await list(page).focus()
-  await page.keyboard.press('Control+Shift+n')
+  await shortcut(page, 'Control+Shift+n')
   await field(dialog(page, 'New Volume'), 'Name').fill('e2e-info')
   await button(dialog(page, 'New Volume'), 'Create').click()
   await row(page, 'e2e-info').click()
@@ -94,7 +94,7 @@ test('S3: metadata, ACL, storage and signed URLs', async ({ duck, servers }) => 
   await shot(duck, info, 'info-s3-bucket')
   await row(page, 'e2e-info').dblclick()
   await expect(path(page)).toHaveValue('/e2e-info')
-  await page.keyboard.press('Control+Shift+f')
+  await shortcut(page, 'Control+Shift+f')
   await dialog(page, 'New File').getByRole('textbox').fill('page.html')
   await button(dialog(page, 'New File'), 'Create').click()
   await row(page, 'page.html').click()

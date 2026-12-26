@@ -58,6 +58,8 @@ function begunAt(run: Run, unit: Unit): string | undefined {
 /** Whether this transfer has stored what exists at the target of a unit. */
 export function isOwn(run: Run, unit: Unit): boolean { return unit.partial === true || begunAt(run, unit) !== undefined }
 
+export function renames({ action }: Run): boolean { return action === 'rename' || action === 'rename-existing' }
+
 /** Asks about a file that has appeared at the target after there was nothing to ask about. The answer is for this file only. */
 async function actionFor(run: Run, unit: Unit, existing: Facts): Promise<ExistsAction> {
   if (run.action !== 'ask') return run.action
@@ -83,8 +85,7 @@ export async function resolveConflict(run: Run, unit: Unit): Promise<boolean> {
   }
   // What an interrupted run has left is replaced, whatever was chosen for the files of others. Downloads leave nothing incomplete,
   // but renaming a file for the second time would leave two.
-  const renames = run.action === 'rename' || run.action === 'rename-existing'
-  if (isOwn(run, unit) && (unit.way !== 'down' || (renames && existing.size === unit.source.size))) return true
+  if (isOwn(run, unit) && (unit.way !== 'down' || (renames(run) && existing.size === unit.source.size))) return true
   if (unit.way !== 'down' && run.action !== 'overwrite' && run.action !== 'resume' && await isUnfinished(run, unit, originOf(run, unit))) return true
   const hash = unit.way === 'copy' ? undefined : (algorithm: ChecksumAlgorithm) => hashFile(unit.local!, algorithm, run.signal)
   const source: Side = { facts: unit.source, ...(unit.way === 'up' ? hash && { hash } : { stored: storedChecksum(run, run.source, unit.remote) }) }

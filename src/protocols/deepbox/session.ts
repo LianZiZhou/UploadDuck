@@ -246,6 +246,7 @@ export class DeepBoxSession extends BaseSession {
 
   readonly #share: ShareFeature = {
     password: false,
+    maxDays: { download: 0 },
     download: {
       supported: item => item.type === 'file' && depthOf(item.path) > 3,
       create: async (item, options) => {

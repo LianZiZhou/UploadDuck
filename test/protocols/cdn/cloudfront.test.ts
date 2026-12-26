@@ -235,6 +235,29 @@ cf.update_distribution(Id=sys.argv[2], IfMatch=r['ETag'], DistributionConfig=c);
     expect(config(id).Logging).toEqual(logging('elsewhere.s3.amazonaws.com', ''))
   })
 
+  test.each([['amazonaws.com.cn', 'cn-north-1'], ['amazonaws.eu', 'eusc-de-east-1']])('does not guess the name of a log bucket in the partition %s', async (dnsSuffix, region) => {
+    const logs = `logs.s3.${region}.${dnsSuffix}`
+    // See the test of the partitions above for the custom origin and the region of the connection.
+    const create = (name: string, logging = '{}') => distribution(name, `dict({'Origins': {'Quantity': 1, 'Items': [{'Id': 'main', 'DomainName': '${name}.s3.${region}.${dnsSuffix}', 'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'https-only'}}]}}, **${logging})`)
+    const plain = create('plain')
+    const logged = create('logged', `{'Logging': {'Enabled': True, 'IncludeCookies': True, 'Bucket': '${logs}', 'Prefix': 'a/'}}`)
+    const context = contextFor()
+    const cdn = createCloudFrontCdn({ host: testHost(S3), context, s3: { ...s3Access(context), dnsSuffix, bucketRegion: async () => region } })
+    const before = config(plain)
+    const d = await cdn.read(bucket('plain'), 'download')
+    const refused = (path: string) => ({ code: 'unsupported', title: 'Access logs', message: 'The service is not available', path })
+    await expect(cdn.write(bucket('plain'), { ...d, indexDocument: 'x.html', logging: { enabled: true } })).rejects.toMatchObject(refused('/plain'))
+    expect(config(plain)).toEqual(before)
+    // What was set up elsewhere can be changed and switched off, but not moved.
+    const l = await cdn.read(bucket('logged'), 'download')
+    expect(l.logging).toEqual({ enabled: true, target: 'logs', prefix: 'a/' })
+    await expect(cdn.write(bucket('logged'), { ...l, logging: { ...l.logging!, target: 'other' } })).rejects.toMatchObject(refused('/other'))
+    const next = await cdn.write(bucket('logged'), { ...l, logging: { ...l.logging!, prefix: 'b/' } })
+    expect(config(logged).Logging).toEqual({ Enabled: true, IncludeCookies: true, Bucket: logs, Prefix: 'b/' })
+    await cdn.write(bucket('logged'), { ...next, logging: { enabled: false } })
+    expect(config(logged).Logging).toMatchObject({ Enabled: false, Bucket: '', Prefix: '' })
+  })
+
   test('finds the distribution whose creation was not confirmed', async () => {
     let creations = 0
     const proxy = await relay((method, url) => {

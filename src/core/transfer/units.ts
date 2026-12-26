@@ -4,7 +4,7 @@ import type { PathRef, SessionFeatures } from '../contracts/index.ts'
 import { BackendError, toBackendError } from '../errors.ts'
 import { basename, dirname, joinPath, normalizePath, refOf } from '../util/paths.ts'
 import { compareTime, sameVersion } from './compare.ts'
-import { lookUp, resolveConflict } from './conflicts.ts'
+import { lookUp, renames, resolveConflict } from './conflicts.ts'
 import { download, isUndisturbed, obtain, partialPath, readsWhole } from './download.ts'
 import { isMissing, localError } from './errors.ts'
 import { lstatLocal, renameLocal } from './files.ts'
@@ -52,7 +52,10 @@ export async function transferUnit(run: Run, unit: Unit): Promise<void> {
       if (!wanted) return
       if (unit.link !== undefined && await createLink(run, unit)) return
       run.pending.set(unit.id, targetPath(unit))
-      await run.journal.begin(begunKey(unit, targetPath(unit)))
+      // Downloads leave nothing incomplete at the target, and waiting for the disk would halve the speed of small files. Only new
+      // names must not get lost, otherwise the next run would choose others.
+      const begun = begunKey(unit, targetPath(unit))
+      if (unit.way === 'down' && !renames(run)) run.journal.add(begun); else await run.journal.begin(begun)
       if (unit.way === 'down') wanted = await download(run, unit, file)
       else if (unit.way === 'up') await store(run, unit, file, originOf(run, unit))
       else await copy(run, unit, file)

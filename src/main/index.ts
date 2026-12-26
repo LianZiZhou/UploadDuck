@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron'
+import { app, crashReporter, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron'
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { SerializedError } from '../core/errors.ts'
@@ -9,6 +9,7 @@ import { layeredOptions } from '../core/util/options.ts'
 import type { ShellReply } from '../preload/client.ts'
 import { DEFAULTS } from '../shared/defaults.ts'
 import { setCatalogue, t } from '../shared/i18n.ts'
+import { pruneDumps } from './dumps.ts'
 import { createEnding } from './ending.ts'
 import { startEngine } from './engine.ts'
 import type { EngineProcess } from './engine.ts'
@@ -33,6 +34,8 @@ const hidden = process.env.UPLOADDUCK_HIDDEN === '1'
 const dist = __dirname
 const paths = createAppPaths()
 const log = createFileLogger({ directory: paths.logs, name: 'main' })
+/** Reports about crashes of native code. They hold parts of the memory, which may include passwords, and never leave the computer. */
+const dumps = join(paths.logs, 'Crashes')
 const oauthSchemes = new Set<string>()
 /** Arguments given by the user. Unpackaged, they follow the application folder, which tools may precede with switches of their own. */
 const userArguments = process.argv.slice(1 + (app.isPackaged ? 0 : process.argv.findIndex((a, i) => i > 0 && resolve(a) === app.getAppPath())))
@@ -60,11 +63,24 @@ app.on('open-url', (e, url) => { e.preventDefault(); openTargets([urlTarget(url,
 if (app.requestSingleInstanceLock({ args: userArguments })) {
   // The start folder can be one with downloads. Windows would look there for programs and libraries first, and nobody could delete it.
   process.chdir(process.platform === 'win32' ? process.env.SystemRoot ?? 'C:\\Windows' : '/')
+  recordCrashes()
   app.whenReady().then(run).catch((e: Error) => fatal(e.message))
 } else {
   // Without access to its folder the lock is refused as well, and the application would end without a word.
   const problem = problemWith(paths.support)
   if (problem === undefined) app.quit(); else void app.whenReady().then(() => fatal(problem))
+}
+
+/** Before any other process of the application starts, as only those that follow are watched. */
+function recordCrashes(): void {
+  // Under its own name, electron.exe would add a helper for crashes to the registry of whoever develops or tests this.
+  if (!app.isPackaged) return
+  try {
+    mkdirSync(dumps, { recursive: true, mode: 0o700 })
+    app.setPath('crashDumps', dumps)
+    crashReporter.start({ uploadToServer: false })
+    void pruneDumps(dumps)
+  } catch (e) { log.warn('Crashes are not recorded', { message: (e as Error).message }) }
 }
 
 function problemWith(folder: string): string | undefined {
@@ -126,6 +142,7 @@ function run(): void {
     module: join(dist, 'engine.cjs'), paths, version: app.getVersion(), locale, platform, log,
     onLost(error) {
       busy.clear()
+      void pruneDumps(dumps)
       void platform.setProgress(undefined, 0)
       tell('lost', error)
       // One message is enough while it is open.
@@ -198,7 +215,7 @@ function run(): void {
     else if (!targets.length) windows.reveal(recent)
   })
 
-  installMenus({ engine: engine.client, windows, supportLog: join(paths.logs, 'uploadduck.log') })
+  installMenus({ engine: engine.client, windows, supportLog: join(paths.logs, 'uploadduck.log'), hidden })
 
   // ---- life cycle
   const restart = (args: string[]) => {

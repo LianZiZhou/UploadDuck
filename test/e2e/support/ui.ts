@@ -4,6 +4,9 @@ import type { Locator, Page } from '@playwright/test'
 const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // ---- controls of all windows
+const MAC: Record<string, string> = { 'Alt+Enter': 'Meta+i', Delete: 'Meta+Backspace' }
+/** Presses a shortcut, which is written as on Windows. */
+export const shortcut = (page: Page, keys: string): Promise<void> => page.keyboard.press(process.platform === 'darwin' ? MAC[keys] ?? keys.replace('Control+', 'Meta+') : keys)
 export const dialog = (page: Page, caption: string | RegExp): Locator => page.getByRole('dialog', { name: caption, exact: true })
 export const button = (scope: Page | Locator, label: string): Locator => scope.getByRole('button', { name: label, exact: true })
 /** Text box, combo box or spin box behind a label. */
@@ -39,17 +42,17 @@ export const status = (page: Page): Locator => page.getByRole('status')
 export const path = (page: Page): Locator => page.locator('.ub-path input')
 /** Gives the file list the focus, as shortcuts are different in text boxes. */
 export const list = (page: Page): Locator => page.locator('.ub-list .k-list-scroll, .ub-list.k-list-scroll').first()
-export async function press(page: Page, keys: string): Promise<void> { await list(page).focus(); await page.keyboard.press(keys) }
+export async function press(page: Page, keys: string): Promise<void> { await list(page).focus(); await shortcut(page, keys) }
 /** Presses keys that close the window, which is gone before they are released. */
 export async function closeWith(page: Page, keys: string): Promise<void> {
-  await Promise.all([page.waitForEvent('close'), page.keyboard.press(keys).catch(() => undefined)])
+  await Promise.all([page.waitForEvent('close'), shortcut(page, keys).catch(() => undefined)])
 }
 export const bookmark = (page: Page, name: string): Locator => page.locator('.ub-bookmarks .k-row').filter({ has: page.locator('b', { hasText: new RegExp(`^${literal(name)}( \\(connected\\))?$`) }) })
 
 export interface Login { protocol: string; port?: number; username?: string; password?: string; save?: boolean; path?: string }
 /** Fills in the dialog Open Connection. */
 export async function openConnection(page: Page, { protocol, port, username, password, save = false, path: folder }: Login): Promise<void> {
-  await page.keyboard.press('Control+o')
+  await shortcut(page, 'Control+o')
   const box = dialog(page, 'Open Connection')
   const protocols = box.getByRole('combobox').first()
   await select(protocols, protocol)
@@ -61,7 +64,10 @@ export async function openConnection(page: Page, { protocol, port, username, pas
     if (await button(box, 'More Options >>').isVisible()) await button(box, 'More Options >>').click()
     await field(box, 'Path:').fill(folder)
   }
-  await check(box, 'Save Password', save)
+  // The box appears once the setting is known, and not at all while the credential store is switched off.
+  const keychain = await page.evaluate(async () => (await window.duck.engine.call('prefs.all'))['connection.login.keychain'])
+  if (keychain !== 'false') await check(box, 'Save Password', save)
+  else if (save) throw new Error('Passwords cannot be saved while connection.login.keychain is false')
   await button(box, 'Connect').click()
 }
 /** Answers the question about an unknown SSH host key. */

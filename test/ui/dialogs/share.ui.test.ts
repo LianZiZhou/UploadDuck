@@ -29,6 +29,24 @@ describe.concurrent('share dialog', () => {
     expect(Math.round((result.options.expires - result.now) / 86_400_000)).toBe(7)
     expect(result.text).toContain('The link expires on')
   })
+  it('offers an expiry only as far as the provider supports it', async () => {
+    const never = await onPage('share', 'share-never', async () => { await ui.press('Create Link'); await ui.wait(100); return { text: ui.text(), options: ui.called('files.share')[0]![2] } }, { params: { tab: 'days-0' } })
+    expect(never.text).not.toContain('Expires after')
+    expect(never.options).toEqual({ direction: 'download' })
+    const week = (name: string, tab: string) => onPage('share', name, async () => {
+      await ui.check('Expires after:')
+      const box = document.querySelector<HTMLInputElement>('[role=spinbutton]')!
+      const proposed = box.value
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(box, '3650')
+      box.dispatchEvent(new Event('input', { bubbles: true }))
+      await ui.leave(box)
+      await ui.press('Create Link')
+      await ui.wait(100)
+      return { proposed, days: Math.round(((ui.called('files.share')[0]![2] as { expires: number }).expires - Date.now()) / 86_400_000) }
+    }, { params: { tab } })
+    expect(await week('share-week', 'days-7')).toEqual({ proposed: '7', days: 7 })
+    expect(await week('share-short', 'days-3')).toEqual({ proposed: '3', days: 3 })
+  }, 60_000)
   it('translates the fixed choices of a provider', async () => {
     const text = await onPage('share', 'share-translated', async () => {
       ui.translate({ 'Team members with the link': 'Teammitglieder mit dem Link' })

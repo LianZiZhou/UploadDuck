@@ -317,6 +317,8 @@ export interface LoggingFeature {
   set(volume: PathRef, config: LoggingConfig, options?: OpOptions): Promise<void>
   /** Candidate target volumes. */
   targets?(volume: PathRef, options?: OpOptions): Promise<string[]>
+  /** The setting covers all volumes of the account, and there is no prefix (Azure). */
+  readonly account?: boolean
 }
 
 export interface Quota { used: number; available?: number }
@@ -339,6 +341,8 @@ export interface ShareFeature {
   upload?: { supported(item: PathRef): boolean; create(item: PathRef, options?: ShareOptions): Promise<UrlEntry> }
   /** Password can be set on links. */
   readonly password: boolean
+  /** Longest life of a link in days, 0 when it cannot be chosen; without a value there is no limit. */
+  readonly maxDays?: { download?: number; upload?: number }
   /** People, groups or audiences to share with. `query` narrows them down where the server can search. */
   recipients?(item: PathRef, options?: OpOptions & { query?: string }): Promise<Choice[]>
   /** The server lists recipients only for a search term; without one `recipients` returns nothing. */
