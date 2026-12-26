@@ -91,12 +91,12 @@ MIT Kerberos for Windows 把票据保存在内存中。如果已安装它，SFTP
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
+| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh、SFTPGo（密码、加密的密钥、同时使用密钥和密码、一次性验证码）；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
 | 连接 | `~/.ssh/config` 中的别名、跳板主机和 `ProxyCommand`；`known_hosts` | 服务器：asyncssh |
-| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh。**继续已停止的上传可能损坏文件**，见下文 |
+| 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh、SFTPGo、rclone |
 | 服务器提供 shell 时 | 命令、校验和、创建和解开归档（tar、zip） | Git for Windows 的 shell；`zip` 由测试程序代替 |
 
-用其他服务器进行的更长测试发现了一个[缺陷](known-limits.md#中断的传输)：停止后再继续的上传，中间可能有一段缺失的数据。该缺陷后来已修正。在修正得到确认并重新测试之前，这里不列出其结果。
+在修正一个[缺陷](known-limits.md#中断的传输)之后，对继续中断的上传进行了充分测试：用 SFTPGo 中断了 228 次，方式包括用户停止、连接断开，以及程序或服务器终止。之后所有文件都完整且正确。用 rclone 和 OpenSSH 的 SFTP 服务器进行的较少次数的测试，结果相同。
 
 OpenSSH 的 SFTP 服务器在 asyncssh 之后运行，登录由 asyncssh 完成。未测试：带有自身登录功能的完整 OpenSSH 服务器。不支持脱离代理程序使用 FIDO2 密钥。
 
@@ -340,34 +340,35 @@ Storegate 没有发布可供替代服务器对照的 API 描述。未测试：�
 
 ## 测试中使用的程序
 
-最后一列是 2026 年 12 月 26 日的结果，包括更长的测试和针对各服务器特性的测试：586 项测试通过，最终没有失败。由于一个[缺陷](known-limits.md#中断的传输)，SFTP 的结果暂不公布。其中 25 项是本地磁盘的测试，没有列在表中。如果服务器或协议没有某项功能，相应的测试会跳过。
+*Node.js* 和 *Electron* 两列是 2026 年 12 月 26 日的结果，包括更长的测试和针对各服务器特性的测试。使用 Node.js 时，655 项测试通过，最终没有失败；其中 25 项是本地磁盘的测试，没有列在表中。如果服务器或协议没有某项功能，相应的测试会跳过。
 
-- 在完整运行中，有两项测试失败，还有一组无法启动，因为另一个程序占用了同一网络端口。重新运行后都已通过。
-- 此后源代码又有更改，包括传输，以及上传到 Amazon S3 和 Google Cloud Storage 的部分。并非所有测试都重新运行过。
-- 测试在 Windows 11 上用 Node.js 运行。用 Electron 自带的 Node.js 只运行过 SMB 和 WebDAV 的测试，而且是在较早的代码上。
+- 有少数测试起初失败，原因是另一个程序占用了同一网络端口，或者本机上的连接超时。重新运行后都已通过。
+- SFTP 和 SMB 的测试全部使用传输功能的最后版本运行。其他协议只用该版本重新运行了中断传输的测试。
+- 应用程序包含 Electron，其 Node.js 使用另一个加密库。只有一部分测试用它运行过，主要是使用加密连接的测试；其中 FTP、WebDAV 和 S3 的测试是在传输功能最后一次更改之前运行的。
+- 所有测试都在 Windows 11 上运行。
 
-表格下半部分的程序用于各个协议自己的测试。
+没有结果的程序用于各个协议自己的测试。
 
-| 程序 | 版本 | 协议 | 更长的测试 |
-| --- | --- | --- | --- |
-| Apache httpd | 2.4.72 | WebDAV | 64 项通过，11 项跳过 |
-| nginx | 1.30.9 | WebDAV 的代理 | 24 项通过，3 项跳过 |
-| Apache Tomcat | 11.0.30 | WebDAV | 20 项通过，4 项跳过 |
-| Apache Jackrabbit | 2.22.5 | WebDAV | 20 项通过，4 项跳过 |
-| SFTPGo | 2.8.0 | FTP、WebDAV | 83 项通过，16 项跳过 |
-| rclone | 1.76.1 | FTP、WebDAV、S3 | 86 项通过，18 项跳过 |
-| Apache FtpServer | 1.2.1 | FTP | 59 项通过，13 项跳过 |
-| OpenSSH sftp-server (Git for Windows) | 2.52.0 | SFTP | 暂不公布 |
-| SMBLibrary | 1.5.8 | SMB | 61 项通过，12 项跳过 |
-| RustFS | 1.1.0 | S3 | 51 项通过，5 项跳过 |
-| SeaweedFS | 4.59 | S3 | 27 项通过，4 项跳过 |
-| VersityGW | 1.12.0 | S3 | 27 项通过，4 项跳过 |
-| Azurite | 3.38.0 | Azure Blob Storage | 21 项通过，3 项跳过 |
-| fake-gcs-server | 1.56.1 | Google Cloud Storage | 18 项通过，6 项跳过 |
-| wsgidav | 4.4.1 | WebDAV | 未进行 |
-| pyftpdlib | 2.2.0 | FTP | 未进行 |
-| asyncssh | 2.25.0 | SFTP | 未进行 |
-| impacket | 0.13.1 | SMB | 未进行 |
-| moto | 5.2.7 | S3、STS、CloudFront、Google Cloud Storage | 未进行 |
-| OpenStack Swift | 2.38.3 | Swift | 未进行 |
-| OpenStack Keystone | 30.0.0 | Swift 的登录 | 未进行 |
+| 程序 | 版本 | 协议 | Node.js | Electron |
+| --- | --- | --- | --- | --- |
+| Apache httpd | 2.4.72 | WebDAV | 64 项通过，11 项跳过 | 24 项通过 |
+| nginx | 1.30.9 | WebDAV 的代理 | 24 项通过，3 项跳过 | 24 项通过 |
+| Apache Tomcat | 11.0.30 | WebDAV | 20 项通过，4 项跳过 | – |
+| Apache Jackrabbit | 2.22.5 | WebDAV | 20 项通过，4 项跳过 | – |
+| SFTPGo | 2.8.0 | FTP、SFTP、WebDAV | 111 项通过，21 项跳过 | 72 项通过 |
+| rclone | 1.76.1 | FTP、SFTP、WebDAV、S3 | 107 项通过，23 项跳过 | 43 项通过 |
+| Apache FtpServer | 1.2.1 | FTP | 59 项通过，13 项跳过 | 40 项通过 |
+| OpenSSH sftp-server (Git for Windows) | 2.52.0 | SFTP | 18 项通过，6 项跳过 | 18 项通过 |
+| SMBLibrary | 1.5.8 | SMB | 63 项通过，12 项跳过 | – |
+| RustFS | 1.1.0 | S3 | 51 项通过，5 项跳过 | 22 项通过 |
+| SeaweedFS | 4.59 | S3 | 27 项通过，4 项跳过 | – |
+| VersityGW | 1.12.0 | S3 | 27 项通过，4 项跳过 | – |
+| Azurite | 3.38.0 | Azure Blob Storage | 21 项通过，3 项跳过 | – |
+| fake-gcs-server | 1.56.1 | Google Cloud Storage | 18 项通过，6 项跳过 | – |
+| wsgidav | 4.4.1 | WebDAV | – | – |
+| pyftpdlib | 2.2.0 | FTP | – | – |
+| asyncssh | 2.25.0 | SFTP | – | – |
+| impacket | 0.13.1 | SMB | – | – |
+| moto | 5.2.7 | S3、STS、CloudFront、Google Cloud Storage | – | – |
+| OpenStack Swift | 2.38.3 | Swift | – | – |
+| OpenStack Keystone | 30.0.0 | Swift 的登录 | – | – |

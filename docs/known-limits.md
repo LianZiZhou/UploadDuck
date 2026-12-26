@@ -10,7 +10,7 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 
 ### Interrupted transfers
 
-> **Defect in uploads with SFTP. The correction is in the source code since 26 December 2026, 10:40, but has only been confirmed in part: single uploads are correct now, the test with complete transfers is still missing.** If you stopped an SFTP upload and continued it later, the finished file could have a gap in the middle that contains wrong data, **and UploadDuck reports the upload as complete**. In a test with the server SFTPGo this happened in 1 of 30 stopped uploads. Until the correction is confirmed, do not continue stopped SFTP uploads: upload the file again and choose *Overwrite*. If you have continued one before, the simplest way is to upload the file again. **You cannot recognise a damaged file by its size or date**, both look right. Only the contents show it: compare checksums, for example with `sha256sum` on the server, or download the file and compare it with the original. Uploads that ran without being stopped are not affected.
+> **Did you use a build from before 26 December 2026, 11:00?** Up to then, an SFTP upload that was interrupted and then continued could end as a damaged file, with wrong data in the middle, although UploadDuck reported it as complete. This is corrected. If you continued SFTP uploads with such a build, upload these files again. **You cannot recognise a damaged file by its size or date**, both look right. Only the contents show it: compare checksums, for example with `sha256sum` on the server, or download the file and compare it with the original. Uploads that ran through in one go are not affected.
 
 **On servers such as FTP, SFTP, SMB and WebDAV, an upload can replace the old file from the first byte.** It is normally written under its final name. If it is interrupted, an incomplete file lies there and the old one is gone.
 
@@ -26,7 +26,7 @@ Keep a copy of files that you cannot replace. UploadDuck is new, and most servic
 
 What to do:
 
-- Continue the transfer in the window **Transfers**, or upload the file again. With SFTP, only upload it again.
+- Continue the transfer in the window **Transfers**, or upload the file again.
 - Turn on **Edit > Preferences > Transfers > Upload with temporary filename** if other people or programs read the files while you upload them, or if the old file must not be lost.
 - Do not write to the same file with the application and with `uduck` at the same time. Only the transfers of one program wait for each other.
 - When you remove a transfer from the list, UploadDuck deletes its temporary files and parts from the server. It tries this for up to a minute and does not ask for a password. If it does not succeed, they stay.
@@ -36,6 +36,10 @@ What to do:
 **A continued file can be wrong in rare cases.** Before it continues a file, UploadDuck compares the first and the last 64 KB of the existing part with the source. If they differ or cannot be read, it starts from the beginning. Servers for SFTP and SMB may store data in any order, so UploadDuck does not trust the last 4 MB (SFTP) or 8 MB (SMB) before the interruption and sends them again. It does not notice a difference that lies only in the middle of the older part, for example if the source was changed there, or if another program had begun the file. With the action *Resume*, files of the same size are skipped, unless a checksum shows that they differ. If in doubt, choose *Overwrite*.
 
 **What a synchronization and an upload with a temporary name do not keep.** The new file takes the place of the old one by renaming. UploadDuck sets permissions, owner and group again if the server allows it. Some properties of the old file are lost: custom properties on WebDAV, an access control list of its own on SMB and on a local Windows disk (the file gets the list of its folder), and extended attributes and access control lists on SFTP. If they matter, upload these files with *Overwrite* and without a temporary name instead. This writes into the existing file, but an interruption then leaves it incomplete.
+
+**Previous versions in `.duckversions`.** This concerns you only if you have switched on *Keep previous versions of edited files* in the preferences, which is off by default. If the connection breaks and the server carries out the renaming late, the new file can end up in the folder `.duckversions` instead of its place. It is not lost: choose **View > Show Hidden Files** and move it back from there.
+
+**Power failure of an SMB server.** The server confirms data before they are on its disk, and UploadDuck does not ask it to write them there during an upload, except for files that UploadDuck has locked. After a power failure or crash of the server, data of a finished upload can therefore be missing. Upload the files again that you uploaded shortly before.
 
 ### Links on Samba servers
 

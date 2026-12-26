@@ -44,7 +44,7 @@ A provider that is not in the list may have a connection profile. **Edit > Prefe
 - **Synchronize:** select a folder and choose **File > Synchronize**. A preview shows what will be transferred before anything happens.
 - **Edit:** **File > Edit** opens a file in an editor and uploads it after every save.
 
-**Window > Transfers** shows running and finished transfers and continues interrupted ones. Do not continue stopped uploads with SFTP for now, see [Known limits](known-limits.md#interrupted-transfers). If a file exists already, UploadDuck asks what to do; you can set a rule under **Edit > Preferences > Transfers**.
+**Window > Transfers** shows running and finished transfers and continues interrupted ones. [Known limits](known-limits.md#interrupted-transfers) says what an interruption leaves on the server. If a file exists already, UploadDuck asks what to do; you can set a rule under **Edit > Preferences > Transfers**.
 
 ![The page Transfers of the preferences, with settings for connections, downloads and uploads, among them what happens to existing files](images/preferences.png)
 

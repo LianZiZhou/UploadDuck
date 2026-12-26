@@ -50,7 +50,8 @@ describe('SFTP servers that work in parallel', () => {
     }
     const schedule = () => { if (!scheduled) { scheduled = true; setImmediate(work) } }
     const later = (run: () => void) => { waiting.push(run); schedule() }
-    const answer = (run: () => void) => { if (!ended) run() }
+    /** The channel ends before the connection does; ssh2 rejects answers from then on. */
+    const answer = (run: () => void) => { if (!ended) try { run() } catch (e) { if ((e as Error).message !== 'Not connected') throw e } }
     client.on('close', () => {
       ended = true
       // What has arrived is carried out in part.

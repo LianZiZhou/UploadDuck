@@ -91,12 +91,12 @@ Not tested: vsftpd, ProFTPD, Pure-FTPd, IIS and other widespread servers.
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent; [Kerberos](#kerberos) (`gssapi-with-mic`) | Server: asyncssh; keys made by OpenSSH and PuTTY; Apache MINA SSHD for Kerberos |
+| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent; [Kerberos](#kerberos) (`gssapi-with-mic`) | Servers: asyncssh, SFTPGo (password, encrypted keys, key and password together, one-time code); keys made by OpenSSH and PuTTY; Apache MINA SSHD for Kerberos |
 | Connection | `~/.ssh/config` with aliases, jump hosts and `ProxyCommand`; `known_hosts` | Server: asyncssh |
-| Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Servers: SFTP server of OpenSSH, asyncssh. **Continuing a stopped upload can damage the file**, see below |
+| Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Servers: SFTP server of OpenSSH, asyncssh, SFTPGo, rclone |
 | With a shell on the server | Commands, checksums, creating and unpacking archives (tar, zip) | Shell of Git for Windows; `zip` replaced by a test program |
 
-Longer tests with other servers have shown a [defect](known-limits.md#interrupted-transfers): an upload that was stopped and then continued can have a gap in the middle. It has been corrected since. Until the correction is confirmed and the tests are repeated, their results are not listed here.
+Continuing interrupted uploads was tested thoroughly after a [defect](known-limits.md#interrupted-transfers) had been corrected: 228 interruptions with SFTPGo, by the user, a broken connection, or the end of the program or the server. Every file was complete and correct afterwards. Fewer rounds with rclone and the SFTP server of OpenSSH had the same result.
 
 The SFTP server of OpenSSH ran behind asyncssh, which did the login. Not tested: a complete OpenSSH server with its own login. FIDO2 keys without an agent are not supported.
 
@@ -340,34 +340,35 @@ Vaults work on top of every protocol.
 
 ## Programs used in the tests
 
-The last column shows the result of the longer test, together with tests of the peculiarities of each server, on 26 December 2026: 586 tests passed and none failed in the end. The results for SFTP are held back because of a [defect](known-limits.md#interrupted-transfers). That includes 25 tests of the local disk, which is not in the table. Tests are skipped when a server or protocol does not have a feature.
+The columns *Node.js* and *Electron* show the results of the longer test, together with tests of the peculiarities of each server, on 26 December 2026. With Node.js, 655 tests passed and none failed in the end; this includes 25 tests of the local disk, which is not in the table. Tests are skipped when a server or protocol does not have a feature.
 
-- In the complete run two tests failed and one group could not start, because another program used the same network port. They passed when they were repeated.
-- The source code has changed since then, among other places in transfers and in uploads to Amazon S3 and Google Cloud Storage. Not all tests were repeated.
-- The tests ran with Node.js on Windows 11. With Electron's own Node.js only SMB and WebDAV ran, on an older state.
+- A few tests failed at first, because another program used the same network port or a connection on the same computer timed out. They passed when they were repeated.
+- The tests of SFTP and SMB ran completely with the last version of the transfers. For the other protocols only the tests of interrupted transfers were repeated with it.
+- The application contains Electron, whose Node.js uses another library for encryption. Only a part of the tests ran with it, mostly those with encrypted connections, and those for FTP, WebDAV and S3 ran before the last changes of the transfers.
+- All tests ran on Windows 11.
 
-The programs in the lower part of the table are used by the tests of the single protocols.
+Programs without results are used by the tests of the single protocols.
 
-| Program | Version | Protocols | Longer test |
-| --- | --- | --- | --- |
-| Apache httpd | 2.4.72 | WebDAV | 64 passed, 11 skipped |
-| nginx | 1.30.9 | Proxy for WebDAV | 24 passed, 3 skipped |
-| Apache Tomcat | 11.0.30 | WebDAV | 20 passed, 4 skipped |
-| Apache Jackrabbit | 2.22.5 | WebDAV | 20 passed, 4 skipped |
-| SFTPGo | 2.8.0 | FTP, WebDAV | 83 passed, 16 skipped |
-| rclone | 1.76.1 | FTP, WebDAV, S3 | 86 passed, 18 skipped |
-| Apache FtpServer | 1.2.1 | FTP | 59 passed, 13 skipped |
-| OpenSSH sftp-server (Git for Windows) | 2.52.0 | SFTP | held back |
-| SMBLibrary | 1.5.8 | SMB | 61 passed, 12 skipped |
-| RustFS | 1.1.0 | S3 | 51 passed, 5 skipped |
-| SeaweedFS | 4.59 | S3 | 27 passed, 4 skipped |
-| VersityGW | 1.12.0 | S3 | 27 passed, 4 skipped |
-| Azurite | 3.38.0 | Azure Blob Storage | 21 passed, 3 skipped |
-| fake-gcs-server | 1.56.1 | Google Cloud Storage | 18 passed, 6 skipped |
-| wsgidav | 4.4.1 | WebDAV | not run |
-| pyftpdlib | 2.2.0 | FTP | not run |
-| asyncssh | 2.25.0 | SFTP | not run |
-| impacket | 0.13.1 | SMB | not run |
-| moto | 5.2.7 | S3, STS, CloudFront, Google Cloud Storage | not run |
-| OpenStack Swift | 2.38.3 | Swift | not run |
-| OpenStack Keystone | 30.0.0 | Login for Swift | not run |
+| Program | Version | Protocols | Node.js | Electron |
+| --- | --- | --- | --- | --- |
+| Apache httpd | 2.4.72 | WebDAV | 64 passed, 11 skipped | 24 passed |
+| nginx | 1.30.9 | Proxy for WebDAV | 24 passed, 3 skipped | 24 passed |
+| Apache Tomcat | 11.0.30 | WebDAV | 20 passed, 4 skipped | – |
+| Apache Jackrabbit | 2.22.5 | WebDAV | 20 passed, 4 skipped | – |
+| SFTPGo | 2.8.0 | FTP, SFTP, WebDAV | 111 passed, 21 skipped | 72 passed |
+| rclone | 1.76.1 | FTP, SFTP, WebDAV, S3 | 107 passed, 23 skipped | 43 passed |
+| Apache FtpServer | 1.2.1 | FTP | 59 passed, 13 skipped | 40 passed |
+| OpenSSH sftp-server (Git for Windows) | 2.52.0 | SFTP | 18 passed, 6 skipped | 18 passed |
+| SMBLibrary | 1.5.8 | SMB | 63 passed, 12 skipped | – |
+| RustFS | 1.1.0 | S3 | 51 passed, 5 skipped | 22 passed |
+| SeaweedFS | 4.59 | S3 | 27 passed, 4 skipped | – |
+| VersityGW | 1.12.0 | S3 | 27 passed, 4 skipped | – |
+| Azurite | 3.38.0 | Azure Blob Storage | 21 passed, 3 skipped | – |
+| fake-gcs-server | 1.56.1 | Google Cloud Storage | 18 passed, 6 skipped | – |
+| wsgidav | 4.4.1 | WebDAV | – | – |
+| pyftpdlib | 2.2.0 | FTP | – | – |
+| asyncssh | 2.25.0 | SFTP | – | – |
+| impacket | 0.13.1 | SMB | – | – |
+| moto | 5.2.7 | S3, STS, CloudFront, Google Cloud Storage | – | – |
+| OpenStack Swift | 2.38.3 | Swift | – | – |
+| OpenStack Keystone | 30.0.0 | Login for Swift | – | – |

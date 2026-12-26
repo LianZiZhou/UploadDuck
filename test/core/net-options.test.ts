@@ -31,7 +31,8 @@ describe('TLS connections', () => {
     expect(names).toEqual(['files.test'])
   })
   it('need TLS 1.2 or later', async () => {
-    const old = await serve({ minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'DEFAULT@SECLEVEL=0' })
+    // OpenSSL has to be told to serve old versions; the BoringSSL of Electron does not know levels.
+    const old = await serve({ minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ...(!process.versions.electron && { ciphers: 'DEFAULT@SECLEVEL=0' }) })
     await expect(createConnector({ trust }).connect({ host: '127.0.0.1', port: old, tls: {} })).rejects.toMatchObject({ code: 'ssl-failure' })
     const current = await serve({ maxVersion: 'TLSv1.2' })
     const socket = await createConnector({ trust }).connect({ host: '127.0.0.1', port: current, tls: {} }) as tls.TLSSocket

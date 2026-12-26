@@ -44,7 +44,7 @@ Google Drive、OneDrive、SharePoint、Dropbox、Box、DRACOON 等服务会打�
 - **同步：** 选中一个文件夹，然后选择**文件 > 同步**（File > Synchronize）。开始之前会先显示将要传输的内容。
 - **编辑：** **文件 > 编辑**（File > Edit）在编辑器中打开文件，每次保存后自动上传。
 
-**窗口 > 传输**（Window > Transfers）显示正在进行和已经完成的传输，也可以继续中断的传输。目前请不要继续已停止的 SFTP 上传，参见[已知限制](known-limits.md#中断的传输)。如果文件已经存在，UploadDuck 会询问如何处理；您可以在**编辑 > 首选项 > 传输**（Edit > Preferences > Transfers）中设定规则。
+**窗口 > 传输**（Window > Transfers）显示正在进行和已经完成的传输，也可以继续中断的传输。中断后服务器上会留下什么，参见[已知限制](known-limits.md#中断的传输)。如果文件已经存在，UploadDuck 会询问如何处理；您可以在**编辑 > 首选项 > 传输**（Edit > Preferences > Transfers）中设定规则。
 
 ![首选项的“传输”页面，包含连接、下载和上传的设置，其中包括如何处理已有文件](../images/preferences.png)
 
