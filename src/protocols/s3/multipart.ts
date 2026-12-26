@@ -1,6 +1,6 @@
 import type { Readable } from 'node:stream'
 import { createHash } from 'node:crypto'
-import type { MultipartFeature, MultipartUpload, OpOptions, PartOptions, PathRef, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
+import type { Checksum, MultipartFeature, MultipartUpload, OpOptions, PartOptions, PathRef, UploadedPart, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import { childrenOf, escapeXml, textOf } from '../../core/net/xml.ts'
@@ -115,10 +115,12 @@ export async function completeUpload(s: S3Session, upload: MultipartUpload, part
   }
   let response: HttpResponse
   let etag: string | undefined
+  let checksum: Checksum | undefined
   try {
     const answer = await s.document(request)
     response = answer.response
     etag = unquote(textOf(answer.root, 'ETag'))
+    checksum = checksumFrom(a => textOf(answer.root, 'Checksum' + a.toUpperCase()), textOf(answer.root, 'ChecksumType'))
   } catch (e) {
     // The first attempt may have succeeded although its answer got lost.
     const found = hasCode(e, 'NoSuchUpload') ? await findCompleted(s, upload, sorted, size, options) : undefined
@@ -126,7 +128,7 @@ export async function completeUpload(s: S3Session, upload: MultipartUpload, part
     response = found
     etag = unquote(found.header('etag'))
   }
-  return written(upload.file, size, {}, response, undefined, etag)
+  return written(upload.file, size, {}, response, checksum, etag)
 }
 
 export async function abortUpload(s: S3Session, upload: MultipartUpload, options: OpOptions = {}): Promise<void> {

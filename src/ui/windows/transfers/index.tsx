@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import type { TransferSnapshot } from '../../../core/contracts/index.ts'
 import type { WindowParams } from '../../../shared/api.ts'
 import { refOf } from '../../../core/util/paths.ts'
-import { t } from '../../../shared/i18n.ts'
+import { t, tn } from '../../../shared/i18n.ts'
 import { ComboBox, DialogHost, ListView, MenuBar, SpinBox, Splitter, StatusBar, TextBox, Toolbar, WindowFrame, showContextMenu, showMessageBox } from '../../kit/index.ts'
 import type { Column, MenuItem, ToolbarItem } from '../../kit/index.ts'
 import { useLoadedPrefs } from '../preferences/store.ts'
@@ -123,8 +123,8 @@ export function TransfersWindow(_: { id: string; params: WindowParams }) {
   const bandwidths = bandwidthItems(parseBandwidths(prefs?.get('queue.bandwidth.options') ?? ''), limit)
   const setBandwidth = (value: string) => attempt(() => Promise.all(selected.map(x => engine.call('transfers.setBandwidth', x.id, Number(value)))))
   const bandwidthMenu: MenuItem = { label: t('&Bandwidth'), disabled: !selected.length, submenu: bandwidths.map(b => ({ label: b.label, radio: true, checked: b.value === String(limit), onClick: () => setBandwidth(b.value) })) }
-  // The queue follows the preference.
-  const setMaximum = (n: number) => prefs!.set('queue.maxtransfers', String(n))
+  // One number for both, as documented. The preferences have a field for each.
+  const setMaximum = (n: number) => { for (const key of ['queue.maxtransfers', 'queue.connections.limit']) prefs!.set(key, String(n)) }
 
   /** Double click and Enter. */
   const primary = resumable.length ? 'resume' : 'open'
@@ -182,11 +182,11 @@ export function TransfersWindow(_: { id: string; params: WindowParams }) {
       <div className="transfers-controls">
         <span>{t('Bandwidth:')}</span>
         <ComboBox value={limit === undefined ? '' : String(limit)} items={bandwidths} disabled={!selected.length} onChange={setBandwidth} width={160} title={t('Maximum bandwidth of the selected transfers')} />
-        <span>{t('Parallel transfers:')}</span>
-        <SpinBox value={Number(prefs?.get('queue.maxtransfers') ?? 1)} min={1} max={100} disabled={!prefs} onChange={setMaximum} width={52} title={t('Number of transfers that run at the same time')} />
+        <span>{t('Connections:')}</span>
+        <SpinBox value={Number(prefs?.get('queue.maxtransfers') ?? 1)} min={1} max={100} disabled={!prefs} onChange={setMaximum} width={52} title={t('Number of transfers that run at the same time, and of connections that each of them uses')} />
       </div>
       <StatusBar grip panels={[
-        { id: 'count', content: transfers.length === 1 ? t('1 transfer') : visible.length === transfers.length ? t('{0} transfers', formatNumber(transfers.length)) : t('{0} of {1} transfers', formatNumber(visible.length), formatNumber(transfers.length)) },
+        { id: 'count', content: visible.length === transfers.length ? tn(transfers.length, '1 transfer', '{0} transfers') : t('{0} of {1} transfers', formatNumber(visible.length), formatNumber(transfers.length)) },
         { id: 'active', width: 120, content: t('{0} active', formatNumber(running)) },
         { id: 'speed', width: 120, content: running ? formatSpeed(speed) : '' },
       ]} />

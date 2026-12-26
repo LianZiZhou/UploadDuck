@@ -1,4 +1,6 @@
 import type { Credentials, Host, ProtocolDescriptor, SessionContext } from '../../../core/contracts/index.ts'
+import { confirmServers, CONSOLE, CONTAINER, forgetConsent, IDENTITY_CENTER, INSTANCE, isAmazon, profileSource } from './consent.ts'
+import type { Source } from './consent.ts'
 import { containerCredentials, instanceCredentials } from './metadata.ts'
 import { awsDirectory, loadAwsConfig, profileSettings } from './profiles.ts'
 import type { AwsConfig } from './profiles.ts'
@@ -11,7 +13,7 @@ import { clearPortalTokens } from './sso.ts'
 import type { AuthEnv, AuthMode, AwsCredentials, AwsCredentialsProvider, AwsLogin } from './types.ts'
 
 /** Forgets everything this process has obtained. */
-export function clearSharedProviders(): void { clearProviders(); clearPortalTokens() }
+export function clearSharedProviders(): void { clearProviders(); clearPortalTokens(); forgetConsent() }
 
 /** How a connection obtains credentials: named by our own descriptors, derived from the keys of other connection profiles. */
 export function authMode(d: ProtocolDescriptor): AuthMode {
@@ -38,13 +40,15 @@ export function awsLogin(host: Host, descriptor: ProtocolDescriptor, context: Se
   const automatic = (load: Load): AwsLogin => ({
     interactive: false, prompt: { title: descriptor.description, fields: {} }, complete: () => true, provider: () => share(load),
   })
+  const own = (source: Source, load: Load): AwsLogin => automatic(async (signal, state) => { await confirmServers(env, source, false, signal); return load(signal, state) })
   const metadataUrl = /^https?:/.test(descriptor.context ?? '') ? descriptor.context : undefined
   switch (mode) {
+    // Issued for this server by the token service that the connection profile names.
     case 'aws-web-identity': return automatic(signal => webIdentityCredentials(env, signal))
-    case 'aws-sso': return automatic(signal => identityCenterCredentials(env, signal))
-    case 'aws-console': return automatic(async (signal, state) => ({ credentials: await consoleCredentials(env, signal, state) }))
-    case 'aws-instance': return automatic(signal => instanceCredentials(env, metadataUrl, signal))
-    case 'aws-container': return automatic(signal => containerCredentials(env, metadataUrl, signal))
+    case 'aws-sso': return own(IDENTITY_CENTER, signal => identityCenterCredentials(env, signal))
+    case 'aws-console': return own(CONSOLE, async (signal, state) => ({ credentials: await consoleCredentials(env, signal, state) }))
+    case 'aws-instance': return own(INSTANCE, signal => instanceCredentials(env, metadataUrl, signal))
+    case 'aws-container': return own(CONTAINER, signal => containerCredentials(env, metadataUrl, signal))
     case 'aws-profile': return profileLogin(env, share)
     default: return keyLogin(env, mode, share)
   }
@@ -55,6 +59,16 @@ function readConfig(env: AuthEnv): AwsConfig {
     env.context.log.warn('Cannot read the AWS configuration files', { error: (e as Error).message })
     return { profiles: new Map(), sessions: new Map() }
   }
+}
+
+/** Credentials of a profile of the AWS CLI. */
+function profileProvider(env: AuthEnv, name: string, share: Share): AwsCredentialsProvider {
+  const settings = profileSettings(readConfig(env), name)
+  return share(async (signal, state) => {
+    // Nothing can be sent for a profile that does not exist.
+    if (settings[0]?.[1]) await confirmServers(env, profileSource(name), settings.some(([, profile]) => profile?.role_arn), signal)
+    return profileCredentials(env, name, signal, state)
+  }, settings)
 }
 
 function profileLogin(env: AuthEnv, share: Share): AwsLogin {
@@ -69,21 +83,19 @@ function profileLogin(env: AuthEnv, share: Share): AwsLogin {
       } },
     },
     complete: c => !!c.username,
-    provider: c => { const name = c.username || 'default'; return share((signal, state) => profileCredentials(env, name, signal, state), profileSettings(readConfig(env), name)) },
+    provider: c => profileProvider(env, c.username || 'default', share),
   }
-}
-
-/** Only there the keys of the AWS CLI are used without being asked for. The dedicated protocol variant takes them to any server. */
-function isAmazon({ host, descriptor }: AuthEnv): boolean {
-  return /(^|\.)amazonaws\.(com|com\.cn|eu)$/i.test(host.hostname || descriptor.defaultHostname || '')
 }
 
 function keyLogin(env: AuthEnv, mode: AuthMode, share: Share): AwsLogin {
   const { descriptor } = env
-  const config = isAmazon(env) ? readConfig(env) : { profiles: new Map<string, Record<string, string>>(), sessions: new Map<string, Record<string, string>>() }
-  const { profiles } = config
+  // Other servers get keys of the AWS CLI only through the protocol variant made for that.
+  const { profiles } = isAmazon(env) ? readConfig(env) : { profiles: new Map<string, Record<string, string>>() }
   /** The secret of an access key id may be known to the AWS CLI. */
-  const known = (id: string): AwsCredentials | undefined => [...profiles.values()].map(staticKeys).find(k => k?.accessKeyId === id)
+  const known = (id: string): { name: string; keys: AwsCredentials } | undefined => {
+    for (const [name, profile] of profiles) { const keys = staticKeys(profile); if (keys?.accessKeyId === id) return { name, keys } }
+    return undefined
+  }
   const plain = mode === 'aws-keys'
   const suggestion = profiles.get('default')?.aws_access_key_id
   return {
@@ -100,11 +112,13 @@ function keyLogin(env: AuthEnv, mode: AuthMode, share: Share): AwsLogin {
     provider: c => {
       if (c.anonymous || !c.username) return undefined
       const name = c.username
-      if (plain && !c.password && profiles.has(name)) return share((signal, state) => profileCredentials(env, name, signal, state), profileSettings(config, name))
-      const keys = c.password ? keysOf(c) : known(name) ?? keysOf(c)
+      if (plain && !c.password && profiles.has(name)) return profileProvider(env, name, share)
+      const found = c.password ? undefined : known(name)
+      const keys = found?.keys ?? keysOf(c)
       const secret = [keys.accessKeyId, keys.secretAccessKey, keys.sessionToken]
-      if (mode === 'aws-mfa') return share(signal => mfaSessionCredentials(env, keys, signal), secret)
-      if (mode === 'aws-role' || roleOf(env)) return share(signal => roleCredentials(env, keys, signal), secret)
+      const exchange = (load: Load) => share(async (signal, state) => { if (found) await confirmServers(env, profileSource(found.name), true, signal); return load(signal, state) }, secret)
+      if (mode === 'aws-mfa') return exchange(signal => mfaSessionCredentials(env, keys, signal))
+      if (mode === 'aws-role' || roleOf(env)) return exchange(signal => roleCredentials(env, keys, signal))
       if (needsToken(keys)) return share(async () => ({ credentials: await withSessionToken(env, keys, c) }), secret)
       return staticProvider(keys)
     },

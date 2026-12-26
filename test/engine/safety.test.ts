@@ -107,6 +107,28 @@ describe('copies that come out short', () => {
     await expect(w.call('files.move', w.id, [folder('/a')], folder('/c'))).rejects.toMatchObject({ code: 'interoperability' })
     expect(s.text('/a/x.txt')).toBe('complete content')
   })
+  it('are removed when they break off, unless there was a file before', async () => {
+    const { Readable } = await import('node:stream')
+    s.put('/x.txt', 'complete content'); s.put('/c/old/x.txt', 'old')
+    s.adapt = ({ move: _, copy: _c, ...f }) => ({
+      ...f, read: async () => Readable.from((async function* () { yield Buffer.from('comp'); throw new BackendError('access-denied') })(), { objectMode: false }),
+      // Stores what has arrived, like FTP does.
+      write: async (t, source, o) => { s.put(t.path, ''); for await (const c of source) s.nodes.get(t.path)!.data = Buffer.concat([s.nodes.get(t.path)!.data, c as Buffer]); void o; return { ref: t, attributes: {} } },
+    })
+    w = await h.connect()
+    await expect(w.call('files.copy', w.id, [file('/x.txt')], folder('/c'))).rejects.toMatchObject({ code: 'access-denied' })
+    expect(s.nodes.has('/c/x.txt')).toBe(false)
+    w.answer(yes)
+    await expect(w.call('files.copy', w.id, [file('/x.txt')], folder('/c/old'))).rejects.toMatchObject({ code: 'access-denied' })
+    expect(s.nodes.has('/c/old/x.txt')).toBe(true)
+  })
+  it('are not confirmed by a server that does not tell their size', async () => {
+    s.put('/a/x.txt', 'content'); s.dir('/c')
+    s.adapt = ({ move: _, copy: _c, ...f }) => ({ ...f, stat: async (r, o) => { const i = await f.stat(r, o); const { size: _s, ...attributes } = i.attributes; return { ...i, attributes } } })
+    w = await h.connect()
+    await expect(w.call('files.move', w.id, [folder('/a')], folder('/c'))).rejects.toMatchObject({ code: 'interoperability', message: expect.stringContaining('original') })
+    expect([s.text('/a/x.txt'), s.text('/c/a/x.txt')]).toEqual(['content', 'content'])
+  })
   it('are noticed when the source ends early', async () => {
     s.put('/x.txt', 'complete content'); s.dir('/c')
     s.concurrent = false
@@ -138,6 +160,19 @@ describe('an answer that is lost', () => {
     await w.call('files.copy', w.id, [file('/d/a.txt')], folder('/c'))
     expect([s.text('/c/a.txt'), s.text('/d/a.txt')]).toEqual(['a', 'a'])
   })
+  it('to a deletion does not hide that another file of the same name is still there', async () => {
+    const left = new Set(['1', '2'])
+    let lost = false
+    s.adapt = f => ({ ...f, delete: { recursive: true, run: async (items, o) => {
+      for (const i of items) {
+        if (!left.delete(i.fileId!)) throw new BackendError('not-found')
+        o?.onDeleted?.(i)
+        if (!lost) { lost = true; throw new BackendError('connection-lost') }
+      }
+    } } })
+    await w.call('files.delete', w.id, [file('/d/a.txt', { fileId: '1' }), file('/d/a.txt', { fileId: '2' })])
+    expect([...left]).toEqual([])
+  })
   it('to a deletion is not reported as a missing file, and the rest is deleted', async () => {
     once(['delete'])
     await w.call('files.delete', w.id, [file('/d/a.txt'), file('/d/b.txt')])
@@ -150,6 +185,16 @@ describe('an answer that is lost', () => {
     expect(await w.call('files.touch', w.id, folder('/d'), 'new.txt')).toMatchObject({ path: '/d/new.txt' })
     once(['symlink'])
     expect(await w.call('files.symlink', w.id, file('/d/a.txt'), 'link')).toMatchObject({ path: '/d/link', type: 'symlink' })
+  })
+  it('to the restoration of a version is not reported as a missing version', async () => {
+    await h.preferences.set('versioning.enable', 'true')
+    s.put('/d/.duckversions/a-20230906102017.762.txt', 'old')
+    // The second move puts the version in its place.
+    let moves = 0
+    s.adapt = f => ({ ...f, move: { ...f.move!, run: async (...a) => { const r = await f.move!.run(...a); if (++moves === 2) throw new BackendError('connection-lost'); return r } } })
+    await w.call('files.revert', w.id, file('/d/.duckversions/a-20230906102017.762.txt'))
+    expect(s.text('/d/a.txt')).toBe('old')
+    expect(s.paths('/d/.duckversions/').map(p => s.text(p))).toEqual(['a'])
   })
   it('does not hide that a file never existed', async () => {
     await expect(w.call('files.delete', w.id, [file('/d/missing')])).rejects.toMatchObject({ code: 'not-found' })
@@ -216,6 +261,16 @@ describe('several files with the same name', () => {
     await w.call('files.move', w.id, [folder('/a')], folder('/c'))
     expect(s.paths('/c/a/').map(p => s.text(p)).filter(t => t !== 'replaced').sort()).toEqual(['first', 'second'])
     expect(s.nodes.has('/a')).toBe(false)
+  })
+  it('tell in which of them something is created', async () => {
+    const seen: PathRef[] = []
+    let id = 0
+    s.put('/a/sub/x.txt', 'x'); s.dir('/c')
+    s.adapt = f => { const g = streaming(f); return { ...g, mkdir: async (d, o) => { seen.push(d); return { ...await f.mkdir!(d, o), fileId: `new${++id}` } }, write: async (t, c, o) => { seen.push(t); return f.write!(t, c, o) } } }
+    w = await h.connect()
+    await w.call('files.copy', w.id, [folder('/a')], { ...folder('/c'), fileId: 'c1' })
+    await w.call('files.rename', w.id, file('/a/sub/x.txt', { parentId: 'sub1' }), 'y.txt')
+    expect(seen.map(r => [r.path, r.parentId])).toEqual([['/c/a', 'c1'], ['/c/a/sub', 'new1'], ['/c/a/sub/x.txt', 'new2'], ['/a/sub/y.txt', 'sub1']])
   })
   it('are listed by their id when they are folders', async () => {
     s.put('/one/a.txt'); s.put('/two/b.txt')
@@ -304,6 +359,20 @@ describe('files of a vault in an editor', () => {
     await writeFile(h.opened[0]!.file, 'clear text')
     await until(() => expect(w.of('browser.error').map(e => e.error.code)).toEqual(['vault-failure']))
     expect(clear()).toBe(false)
+  })
+  it('are uploaded to the decrypted folder after the user has decided for one', async () => {
+    const { writeFile } = await import('node:fs/promises')
+    await w.call('files.mkdir', w.id, folder('/v'), 'sub')
+    s.dir('/out'); s.put('/p/x.txt', 'x')
+    await w.call('files.mkvault', w.id, folder('/p'), 'inner', { passphrase: 'correct' })
+    await w.call('files.touch', w.id, folder('/p/inner'), 'b.txt')
+    await w.call('editor.open', w.id, await w.call('browser.resolve', w.id, '/p/inner/b.txt'))
+    s.adapt = stepwise
+    w.answer(() => ({ ok: false, other: true }))
+    await w.call('files.move', w.id, [folder('/p')], folder('/out'))
+    await writeFile(h.opened.at(-1)!.file, 'saved')
+    await until(() => expect(s.text('/out/p/inner/b.txt')).toBe('saved'))
+    expect(w.of('browser.error')).toEqual([])
   })
   it('leave no preview behind when the vault is locked', async () => {
     const { stat } = await import('node:fs/promises')

@@ -19,7 +19,7 @@ interface Node {
   deleted?: { at: number; path: string }
 }
 interface Upload { id: string; token: string; request: any; direct: boolean; content: Buffer; parts: Map<number, { size: number; etag?: string; content?: Buffer }>; state?: 'finishing' | 'done' | 'error'; polls: number; node?: Node; error?: any; complete?: any }
-interface Reply { status: number; body?: unknown; raw?: Buffer; headers?: Record<string, string> }
+interface Reply { status: number; body?: unknown; raw?: Buffer; headers?: Record<string, string>; /** Closes the connection after `raw`. */ cut?: boolean }
 export interface Seen { method: string; path: string; query: Record<string, string>; body: any; headers: http.IncomingHttpHeaders }
 
 class ApiFailure extends Error {
@@ -55,6 +55,8 @@ export class DracoonServer {
   violations: string[] = []
   /** Answers instead of the server when it returns something. */
   intercept: ((request: Seen) => Reply | undefined) | undefined
+  /** Runs before a request is executed. */
+  before: ((request: Seen) => Promise<void>) | undefined
   /** Requests that are executed, but whose answer gets lost. */
   drop: ((request: Seen) => boolean) | undefined
   /** The total of missing file keys only tells whether there are more. */
@@ -190,11 +192,14 @@ export class DracoonServer {
       }
       this.seen.push(request)
       if (this.stall?.(request)) return
+      await this.before?.(request)
       let reply: Reply
       try { reply = this.intercept?.(request) ?? handle({ request, data }) } catch (e) { if (!(e instanceof ApiFailure)) throw e; reply = e.reply }
       if (this.drop?.(request)) return void s.destroy()
       const body = reply.raw ?? (reply.body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(reply.body)))
-      s.writeHead(reply.status, { ...(body.length && !reply.raw && { 'content-type': 'application/json' }), 'content-length': body.length, ...reply.headers }).end(body)
+      s.writeHead(reply.status, { ...(body.length && !reply.raw && { 'content-type': 'application/json' }), 'content-length': body.length, ...reply.headers })
+      if (reply.cut) s.write(body, () => s.destroy())
+      else s.end(body)
     } catch (e) { if (!q.destroyed || q.complete) this.violations.push(String((e as Error).stack)); s.destroy() }
   }
 

@@ -108,6 +108,13 @@ describe('FireFTP', () => {
 })
 
 describe('ExpanDrive', () => {
+  it('recognises Amazon S3 by its host name in every partition, but not other servers of Amazon', async () => {
+    const machine = await fakeMachine()
+    const s3 = ['s3.amazonaws.com', 's3-eu-west-1.amazonaws.com', 'bucket.s3.eu-west-1.amazonaws.com', 's3.cn-north-1.amazonaws.com.cn', 's3.eusc-de-east-1.amazonaws.eu', 's3.dualstack.us-east-1.amazonaws.com']
+    const others = ['ec2-192-0-2-1.compute-1.amazonaws.com', 'ec2-192-0-2-1.cn-north-1.compute.amazonaws.com.cn', 's3.amazonaws.com.example.net', 's3.amazonaws.example']
+    const path = await machine.file('favorites.js', JSON.stringify([...s3, ...others].map(server => ({ server }))))
+    expect((await machine.importer('expandrive').read(path)).map(s => [s.host.hostname, s.host.protocol])).toEqual([...s3.map(h => [h, 's3']), ...others.map(h => [h, 'ftp'])])
+  })
   it('reads the newest list', async () => {
     const machine = await fakeMachine()
     await machine.file(`${SUPPORT}/ExpanDrive/favorites.js`, '[{"server":"old.example.com","type":"sftp"}]')

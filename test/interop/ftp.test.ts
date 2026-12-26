@@ -60,7 +60,10 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
 
 describe.skipIf(!installed('rclone'))('rclone', () => {
   interop('rclone FTP', () => startRclone('ftp'), WINDOWS)
-  interop('rclone FTPS', () => startRclone('ftps'), WINDOWS)
+  it('refuses rclone FTPS, which does not encrypt data connections', async () => {
+    const target = await startRclone('ftps')
+    try { await expect(open(target)).rejects.toMatchObject({ code: 'ssl-failure' }) } finally { await target.close() }
+  }, 60_000)
 })
 
 describe.skipIf(!installed('ftpserver') || !java)('Apache FtpServer', () => {

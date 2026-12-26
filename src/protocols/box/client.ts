@@ -3,7 +3,9 @@ import type { Host, OAuthTokens, ProtocolDescriptor } from '../../core/contracts
 import { BackendError, httpStatusToCode } from '../../core/errors.ts'
 import type { BackendErrorCode } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
-import type { HttpResponse } from '../../core/net/http.ts'
+import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { runOnce } from '../../core/util/async.ts'
 import { ITEM_FIELDS } from './types.ts'
 import type { BoxErrorBody, BoxItem, BoxPage } from './types.ts'
 
@@ -23,8 +25,10 @@ const CODES: Record<string, BackendErrorCode> = {
 }
 
 export function boxError(status: number, body: BoxErrorBody | undefined): BackendError {
-  return new BackendError(CODES[body?.code ?? ''] ?? httpStatusToCode(status), body?.message || undefined, { status })
+  return new BackendError(CODES[body?.code ?? ''] ?? httpStatusToCode(status), body?.message || undefined, { status, ...(body?.code && { cause: { code: body.code } }) })
 }
+/** Box asks for separate requests when a large folder is to be moved and changed otherwise. */
+export const isTooMuchAtOnce = (e: unknown): boolean => e instanceof BackendError && (e.cause as { code?: string } | undefined)?.code === 'operation_limit_exceeded'
 
 function parseError(body: Buffer): BoxErrorBody | undefined {
   try { return JSON.parse(body.toString('utf8')) as BoxErrorBody } catch { return undefined }
@@ -35,7 +39,8 @@ export function isBoxUrl(url: URL): boolean { return url.protocol === 'https:' &
 
 /** Authenticated access to the API. */
 export class BoxClient {
-  readonly http: HttpClient
+  readonly #http: HttpClient
+  readonly #closing = new AbortController()
   readonly #host: Host
   readonly #descriptor: ProtocolDescriptor
   readonly #context: SessionContext
@@ -46,7 +51,7 @@ export class BoxClient {
     this.#host = host
     this.#descriptor = descriptor
     this.#context = context
-    this.http = new HttpClient({
+    this.#http = new HttpClient({
       context, baseUrl: `https://${host.hostname}/2.0`,
       authorize: request => { if (this.#tokens && isBoxUrl(request.url)) request.headers.authorization = `Bearer ${this.#tokens.accessToken}` },
       onUnauthorized: async () => { await this.#refresh(); return true },
@@ -61,15 +66,25 @@ export class BoxClient {
 
   /** Parallel requests rejected with the same token share one refresh, because Box refresh tokens work only once. */
   #refresh(): Promise<void> {
-    this.#refreshing ??= this.#context.oauth.refresh(this.#host, this.#descriptor, this.#descriptor.oauth!, this.#tokens!)
+    this.#refreshing ??= this.#context.oauth.refresh(this.#host, this.#descriptor, this.#descriptor.oauth!, this.#tokens!, this.#closing.signal)
       .then(tokens => { this.#tokens = tokens })
       .finally(() => { this.#refreshing = undefined })
     return this.#refreshing
   }
 
+  /** Does not wait for a login in the browser that has become necessary once the signal aborts. */
+  request(request: HttpRequest): Promise<HttpResponse> { return untilAborted(this.#http.request(request), request.signal) }
+  async json<T>(request: HttpRequest): Promise<T> { return (await this.request(request)).json<T>() }
+  /** For requests whose response body does not matter. */
+  async send(request: HttpRequest): Promise<HttpResponse> { const response = await this.request(request); await response.discard(); return response }
+  /** For requests that must not be executed twice: when the answer gets lost, `check` finds out what `run` has done. */
+  once<T>(run: () => Promise<T>, check: () => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
+    return runOnce(run, check, { retries: this.#context.options.getNumber('connection.retry', 1), ...(signal && { signal }) })
+  }
+
   /** One page of a folder, or of the trash with the id `trash`. */
   page(folderId: string, marker?: string, signal?: AbortSignal): Promise<BoxPage<BoxItem>> {
-    return this.http.json({ url: `/folders/${folderId}/items`, query: { fields: ITEM_FIELDS, usemarker: true, limit: PAGE_SIZE, marker }, ...(signal && { signal }) })
+    return this.json({ url: `/folders/${folderId}/items`, query: { fields: ITEM_FIELDS, usemarker: true, limit: PAGE_SIZE, marker }, ...(signal && { signal }) })
   }
 
   async *pages(folderId: string, first?: BoxPage<BoxItem>, signal?: AbortSignal): AsyncGenerator<BoxItem[]> {
@@ -84,7 +99,7 @@ export class BoxClient {
   /** All pages of a collection that is addressed by offset. */
   async *offsets<T>(url: string, query: Record<string, string | number | undefined>, limit: number, signal?: AbortSignal): AsyncGenerator<T[]> {
     for (let offset = 0; ;) {
-      const page = await this.http.json<BoxPage<T>>({ url, query: { ...query, limit, offset }, ...(signal && { signal }) })
+      const page = await this.json<BoxPage<T>>({ url, query: { ...query, limit, offset }, ...(signal && { signal }) })
       yield page.entries
       offset += page.entries.length
       // Larger offsets are rejected.
@@ -92,7 +107,10 @@ export class BoxClient {
     }
   }
 
-  close(): void { this.http.close() }
+  close(): void {
+    this.#closing.abort()
+    this.#http.close()
+  }
 }
 
 export async function errorBody(response: HttpResponse): Promise<BoxErrorBody | undefined> { return parseError(await response.buffer()) }

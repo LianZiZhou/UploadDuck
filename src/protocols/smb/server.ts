@@ -4,7 +4,7 @@ import { BackendError, toBackendError } from '../../core/errors.ts'
 import { sleep } from '../../core/util/async.ts'
 import { Connection } from './connection.ts'
 import type { ExchangeOptions, Operation, Reply } from './connection.ts'
-import { Command, COMMAND_NAMES, empty, Fsctl, HEADER, HeaderFlag, ioctl, NO_FILE, parseError, parseIoctl, sessionSetup, treeConnect } from './messages.ts'
+import { close, Command, COMMAND_NAMES, empty, Fsctl, HEADER, HeaderFlag, ioctl, NO_FILE, parseCreate, parseError, parseIoctl, sessionSetup, treeConnect } from './messages.ts'
 import { NtlmClient } from './ntlm.ts'
 import type { Identity } from './ntlm.ts'
 import { Cipher, Dialect, preauthHash, SessionKeys, Signing } from './security.ts'
@@ -21,6 +21,8 @@ const SHARE_ENCRYPT = 0x8000
 const SHARE_CAP_DFS = 0x8
 const Context = { PREAUTH: 1, ENCRYPTION: 2, NETNAME: 5, SIGNING: 8 } as const
 const SHA512 = 1
+/** Every server has to accept this much per request ([MS-SMB2] 3.2.5.2). */
+const MIN_PAYLOAD = 65536
 /** Larger transfers gain nothing but memory use. */
 const MAX_PAYLOAD = 1024 * 1024
 
@@ -70,6 +72,9 @@ export function expectStatus(reply: Reply, path: string, ...accepted: number[]):
   throw new SmbError(reply.status, { path, data: parseError(reply.packet) })
 }
 
+/** File names can contain line breaks, which would look like other entries of the log. */
+const printable = (text: string): string => text.replace(/[\u0000-\u001f\u007f]/g, c => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`)
+
 /** A server with an authenticated session and its connected shares. */
 export class Server {
   /** Name or address as given by the user or a DFS referral. */
@@ -98,6 +103,8 @@ export class Server {
   get connection(): Connection { return this.#connection }
   get encrypted(): boolean { return this.#connection.keys?.encrypts([]) ?? false }
   get supportsDfs(): boolean { return (this.#negotiated.capabilities & Capability.DFS) !== 0 }
+  /** Tells servers apart. */
+  get address(): string { return `${this.host}:${this.#port}` }
   /** Bytes per request. */
   get readSize(): number { return this.#connection.payloadLimit(Math.min(this.#negotiated.maxRead, MAX_PAYLOAD)) }
   get writeSize(): number { return this.#connection.payloadLimit(Math.min(this.#negotiated.maxWrite, MAX_PAYLOAD)) }
@@ -133,6 +140,7 @@ export class Server {
       maxTransact: packet.readUInt32LE(HEADER + 28), maxRead: packet.readUInt32LE(HEADER + 32), maxWrite: packet.readUInt32LE(HEADER + 36),
       hash: Buffer.alloc(64),
     }
+    if (Math.min(n.maxTransact, n.maxRead, n.maxWrite) < MIN_PAYLOAD) throw new BackendError('interoperability', 'The server limits requests to an impossible size')
     if (dialect === Dialect.V311) {
       this.#readContexts(packet, n)
       n.hash = preauthHash(preauthHash(n.hash, request!), packet)
@@ -232,6 +240,17 @@ export class Server {
     }
   }
 
+  /** Logs in again on the same session, which ends when that fails: further attempts could lock the account. */
+  async #renew(): Promise<void> {
+    try {
+      await this.#authenticate(true)
+    } catch (e) {
+      const error = new BackendError('connection-lost', `The session has expired and could not be renewed: ${toBackendError(e).message}`, { cause: e })
+      this.#connection.destroy(error)
+      throw error
+    }
+  }
+
   /** Turns on signing and encryption after a successful login. */
   #secure(packet: Buffer, ntlm: NtlmClient, hash: Buffer, mechListMic: Buffer | undefined): void {
     const { dialect, cipher, signing, securityMode } = this.#negotiated
@@ -262,16 +281,28 @@ export class Server {
   /** Sends a compounded chain. The caller checks the status of the replies. */
   async chain(operations: Operation[], options: CallOptions = {}): Promise<Reply[]> {
     const { note, ...exchange } = options
-    if (note !== undefined) this.#context.transcript('request', `${operations.map(o => COMMAND_NAMES[o.command]).join('+')} ${note}`)
+    if (note !== undefined) this.#context.transcript('request', `${operations.map(o => COMMAND_NAMES[o.command]).join('+')} ${printable(note)}`)
     let replies = await this.#connection.exchange(operations, exchange)
-    if (replies.some(r => r.status === Status.NETWORK_SESSION_EXPIRED)) {
-      this.#renewal ??= this.#authenticate(true).finally(() => { this.#renewal = undefined })
+    const expired = replies.findIndex(r => r.status === Status.NETWORK_SESSION_EXPIRED)
+    if (expired >= 0) {
+      this.#renewal ??= this.#renew().finally(() => { this.#renewal = undefined })
       await interruptible(this.#renewal, exchange.signal)
-      replies = await this.#connection.exchange(operations, exchange)
+      // Everything before a refused CLOSE has been done and must not be repeated.
+      if (operations[expired]!.command !== Command.CLOSE) {
+        this.#release(operations, replies)
+        replies = await this.#connection.exchange(operations, exchange)
+      }
     }
     if (note !== undefined) this.#context.transcript('response', statusName(replies.find(r => r.status !== Status.SUCCESS)?.status ?? Status.SUCCESS))
     if (replies.some(r => r.status === Status.USER_SESSION_DELETED)) this.#connection.destroy(new BackendError('connection-lost', 'The server ended the session'))
     return replies
+  }
+
+  /** Closes the file of an incomplete chain that is about to be repeated. */
+  #release([create]: Operation[], replies: Reply[]): void {
+    if (create!.command !== Command.CREATE || replies[0]!.status !== Status.SUCCESS || replies.at(-1)!.command === Command.CLOSE && replies.at(-1)!.status === Status.SUCCESS) return
+    const { treeId, encrypt } = create!
+    this.#connection.exchange([{ ...close(parseCreate(replies[0]!.packet).id), treeId: treeId!, encrypt: encrypt! }]).catch(() => undefined)
   }
 
   tree(share: string, signal?: AbortSignal): Promise<Tree> {
@@ -319,7 +350,7 @@ export class Server {
     if (status === Status.SUCCESS) {
       const output = parseIoctl(packet)
       valid &&= output.length >= 24 && output.readUInt32LE(0) === n.capabilities && output.subarray(4, 20).equals(n.serverGuid) && output.readUInt16LE(20) === n.securityMode && output.readUInt16LE(22) === n.dialect
-    } else valid &&= n.dialect < Dialect.V300 // A signed error proves that the server really is old.
+    } else valid &&= status !== Status.ACCESS_DENIED // Another signed error comes from a server that does not know the request ([MS-SMB2] 3.2.5.14.12).
     if (!valid) {
       const error = new BackendError('interoperability', 'The protocol negotiation was modified on the way to the server')
       this.#connection.destroy(error)

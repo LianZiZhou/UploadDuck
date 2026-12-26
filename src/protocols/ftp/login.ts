@@ -52,7 +52,7 @@ async function startTls(c: FtpConnection): Promise<void> {
   let reply = await c.command('AUTH TLS')
   if (reply.code >= 400) reply = await c.command('AUTH SSL')
   if (reply.code >= 400) throw new BackendError('ssl-failure', `The server does not support secure connections: ${reply.text}`, { status: reply.code })
-  await c.control.secure(c.context.connector, c.host.hostname, c.tls)
+  await c.control.secure(c.context.connector, c.host.hostname, { ...c.tls, port: c.host.port })
   c.encrypted = true
 }
 

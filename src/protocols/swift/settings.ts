@@ -5,6 +5,7 @@ import { isRoot, keyOf } from '../../core/util/paths.ts'
 import { aclHeaders, containerAcl, GRANTEES, ROLES } from './acl.ts'
 import { metadataHeaders, metadataName, readMetadata } from './headers.ts'
 import type { MetadataOwner } from './headers.ts'
+import type { HttpResponse } from '../../core/net/http.ts'
 import { readersOf, segmentsContainer } from './segments.ts'
 import type { ObjectPlace, Place, SwiftStore } from './store.ts'
 
@@ -12,9 +13,9 @@ const only = (signal: AbortSignal | undefined) => signal ? { signal } : {}
 
 export function createMetadata(store: SwiftStore): MetadataFeature {
   /** Files, folders with a placeholder, containers, and the account for the root. */
-  const resolve = async (item: PathRef, signal?: AbortSignal): Promise<{ owner: MetadataOwner; place: Place }> => {
+  const resolve = async (item: PathRef, signal?: AbortSignal, change = false): Promise<{ owner: MetadataOwner; place: Place }> => {
     if (!isRoot(item)) {
-      const { region, container, key, version } = await store.locate(item, signal)
+      const { region, container, key, version } = await store.locate(item, signal, change)
       return key ? { owner: 'Object', place: { region, container, key, ...(version !== undefined && { version }) } } : { owner: 'Container', place: { region, container } }
     }
     throwIfAborted(signal)
@@ -32,21 +33,27 @@ export function createMetadata(store: SwiftStore): MetadataFeature {
       return readMetadata(owner, await head(place, item, signal))
     },
     async set(item, metadata, { signal } = {}) {
-      const { owner, place } = await resolve(item, signal)
+      const { owner, place } = await resolve(item, signal, true)
       if (item.versionId !== undefined) throw new BackendError('unsupported', 'Previous versions cannot be changed', { path: item.path })
       const current = await head(place, item, signal)
-      const headers = metadataHeaders(owner, metadata)
       if (owner === 'Object') {
+        const headers = metadataHeaders(owner, metadata)
         // The request replaces everything, including the header that makes the object a manifest.
         const manifest = current.header('x-object-manifest')
-        // Whether missing system headers are kept depends on the server, so removed ones are sent empty.
-        const removed = Object.keys(readMetadata(owner, current)).filter(k => /^(content-(?!type)|cache-|expires$|x-robots-)/i.test(k) && !(k in headers)).map(k => [k, ''])
-        await store.send(place, { method: 'POST', headers: { ...headers, ...Object.fromEntries(removed), ...(manifest && { 'x-object-manifest': manifest }) }, ...only(signal) })
+        const post = (extra: Record<string, string> = {}) => store.send(place, { method: 'POST', headers: { ...headers, ...extra, ...(manifest && { 'x-object-manifest': manifest }) }, ...only(signal) })
+        const removed = (response: HttpResponse) => Object.keys(readMetadata(owner, response)).filter(k => /^(content-(?!type)|cache-|expires$|x-robots-)/i.test(k) && !(k in headers))
+        await post()
+        // Swift drops missing system headers, Ceph keeps them until they are sent empty.
+        const kept = removed(current).length ? removed(await head(place, item, signal)) : []
+        if (kept.length) await post(Object.fromEntries(kept.map(k => [k, ''])))
         return
       }
-      const kept = new Set(Object.keys(metadata).map(k => metadataName(owner, k).toLowerCase()))
-      const removed = Object.keys(readMetadata(owner, current)).filter(k => !kept.has(k.toLowerCase())).map(k => [`X-Remove-${owner}-Meta-${k}`, 'x'])
-      await store.send(place, { method: 'POST', headers: { ...headers, ...Object.fromEntries(removed) }, ...only(signal) })
+      const before = new Map(Object.entries(readMetadata(owner, current)).map(([k, v]) => [k.toLowerCase(), v]))
+      const wanted = new Map(Object.entries(metadata).map(([k, v]) => [metadataName(owner, k).toLowerCase(), v]))
+      const removed = [...before.keys()].filter(k => !wanted.has(k)).map(k => [`X-Remove-${owner}-Meta-${k}`, 'x'])
+      // Only what is new: a quota, for example, can be seen by everybody, but only be set by the provider.
+      const changed = Object.fromEntries([...wanted].filter(([k, v]) => before.get(k) !== v))
+      await store.send(place, { method: 'POST', headers: { ...metadataHeaders(owner, changed), ...Object.fromEntries(removed) }, ...only(signal) })
       store.touch(place)
     },
   }
@@ -67,7 +74,7 @@ export function createAcl(store: SwiftStore): AclFeature {
     async set(item, acl, { signal } = {}) {
       if (!isContainer(item)) throw new BackendError('unsupported', 'Access is controlled by the container', { path: item.path })
       const headers = aclHeaders(acl)
-      const { region, container } = await store.locate(item, signal)
+      const { region, container } = await store.locate(item, signal, true)
       await store.send({ region, container }, { method: 'POST', headers, ...only(signal) })
       const readers = readersOf(headers['X-Container-Read'])
       await store.send({ region, container: segmentsContainer(container) }, { method: 'POST', allow: [404], headers: 'x-container-read' in readers ? readers : { 'x-remove-container-read': 'x' }, ...only(signal) })
@@ -98,9 +105,11 @@ export function createStorageClass(store: SwiftStore): StorageClassFeature | und
   }
 }
 
-export function createLocation(store: SwiftStore): LocationFeature | undefined {
-  const regions = store.regions.flatMap(r => r.region ?? [])
-  if (!regions.length) return undefined
+export function createLocation(store: SwiftStore, selection: string[] = []): LocationFeature | undefined {
+  const known = store.regions.flatMap(r => r.region ?? [])
+  if (!known.length) return undefined
+  // A connection profile can offer a selection.
+  const listed = known.filter(r => selection.some(s => s.toLowerCase() === r.toLowerCase())), regions = listed.length ? listed : known
   return {
     options: () => regions.map(id => ({ id, label: id })), defaultRegion: regions[0]!,
     get: async (volume, { signal } = {}) => isRoot(volume) ? undefined : (await store.locate(volume, signal)).region.region,

@@ -161,8 +161,20 @@ describe.runIf(hasPython)('Infinite Scale', () => {
       await put(s, '/Spaces/Marketing/flyer.txt', 'x')
       expect((await s.features.share!.download!.create(file('/Spaces/Marketing/flyer.txt'))).url).toMatch(/\/s\/tok\d+$/)
       expect(s.features.share!.upload!.supported(folder('/Spaces'))).toBe(false)
-      // The server only answers searches with a term.
-      expect(s.features.share!.recipients).toBeUndefined()
+    })
+    it('shares with people found by a search', async () => {
+      // The server rejects a search without a term.
+      const item = file('/Spaces/Marketing/flyer.txt'), share = s.features.share!
+      await put(s, item.path, 'x')
+      expect(share.recipientSearch).toBe(true)
+      cloud.take()
+      for (const query of [undefined, '', '  ', 'bo']) expect(await share.recipients!(item, query === undefined ? {} : { query })).toEqual([])
+      expect(cloud.log).toEqual([])
+      const found = await share.recipients!(item, { query: 'bob@example.net' })
+      expect(found).toEqual([{ id: '0:bob', label: 'Bob Brown (bob@example.net)' }])
+      await share.download!.create(item, { recipient: found[0]!.id })
+      expect([...cloud.shares.values()].at(-1)).toMatchObject({ share_type: 0, share_with: 'bob', permissions: 1 })
+      await expect(share.recipients!(item, { query: 'bob', signal: AbortSignal.abort() })).rejects.toMatchObject({ code: 'canceled' })
     })
   })
 

@@ -11,11 +11,11 @@ export const Command = {
 export const COMMAND_NAMES = Object.keys(Command)
 
 export const Access = {
-  READ_DATA: 0x1, WRITE_DATA: 0x2, READ_ATTRIBUTES: 0x80, WRITE_ATTRIBUTES: 0x100, DELETE: 0x10000, SYNCHRONIZE: 0x100000,
+  READ_DATA: 0x1, WRITE_DATA: 0x2, READ_ATTRIBUTES: 0x80, WRITE_ATTRIBUTES: 0x100, DELETE: 0x10000, READ_CONTROL: 0x20000, WRITE_DAC: 0x40000, SYNCHRONIZE: 0x100000,
   /** Read, write and query a named pipe. */
   PIPE: 0x12019f,
 } as const
-export const Share = { READ: 1, ALL: 7 } as const
+export const Share = { NONE: 0, READ: 1, ALL: 7 } as const
 export const Disposition = { OPEN: 1, CREATE: 2, OPEN_IF: 3, OVERWRITE_IF: 5 } as const
 export const Options = { DIRECTORY: 0x1, SEQUENTIAL_ONLY: 0x4, NON_DIRECTORY: 0x40, OPEN_REPARSE_POINT: 0x200000 } as const
 export const Attribute = { READONLY: 0x1, HIDDEN: 0x2, SYSTEM: 0x4, DIRECTORY: 0x10, ARCHIVE: 0x20, NORMAL: 0x80, REPARSE_POINT: 0x400 } as const
@@ -23,6 +23,9 @@ const FileInfo = { BASIC: 4, RENAME: 10, DISPOSITION: 13, END_OF_FILE: 20, ID_FU
 const FS_FULL_SIZE = 7
 const INFO_FILE = 1
 const INFO_FILESYSTEM = 2
+const INFO_SECURITY = 3
+/** Selects the access control list of a security descriptor. */
+const DACL = 4
 export const Fsctl = {
   DFS_GET_REFERRALS: 0x00060194, GET_REPARSE_POINT: 0x000900a8, PIPE_TRANSCEIVE: 0x0011c017, ENUMERATE_SNAPSHOTS: 0x00144064,
   REQUEST_RESUME_KEY: 0x00140078, COPYCHUNK: 0x001440f2, VALIDATE_NEGOTIATE_INFO: 0x00140204,
@@ -203,10 +206,12 @@ export function parseDirectory(packet: Buffer): DirectoryEntry[] {
   const out: DirectoryEntry[] = []
   for (let i = 0; i < data.length;) {
     const status = parseStatus(data, i + 8, i + 40, i + 56)
-    const name = slice(data, i + 80, data.readUInt32LE(i + 60)).toString('utf16le')
+    const nameLength = data.readUInt32LE(i + 60)
+    const name = slice(data, i + 80, nameLength).toString('utf16le')
     if (name !== '.' && name !== '..') out.push({ ...status, name, reparseTag: status.attributes & Attribute.REPARSE_POINT ? data.readUInt32LE(i + 64) : 0 })
     const next = data.readUInt32LE(i)
     if (!next) break
+    if (next < 80 + nameLength) throw new RangeError('Entries of a folder overlap')
     i += next
   }
   return out
@@ -229,6 +234,23 @@ export function parseFileSystemSize(packet: Buffer): { total: number; available:
   const unit = data.readUInt32LE(24) * data.readUInt32LE(28)
   const bytes = (at: number) => Number(data.readBigUInt64LE(at)) * unit
   return { total: bytes(0), available: bytes(8), free: bytes(16) }
+}
+
+/** Self-relative security descriptor with the access control list. */
+export function querySecurity(id: Buffer): Operation {
+  const b = body(41)
+  b[2] = INFO_SECURITY
+  b.writeUInt32LE(65536, 4)
+  b.writeUInt32LE(DACL, 16)
+  id.copy(b, 24)
+  return { command: Command.QUERY_INFO, body: withBuffer(b), payload: 65536 }
+}
+export const parseSecurity = parseBuffer
+export function setSecurity(id: Buffer, descriptor: Buffer): Operation {
+  const o = setInfo(id, 0, descriptor)
+  o.body[2] = INFO_SECURITY
+  o.body.writeUInt32LE(DACL, 12)
+  return o
 }
 
 function setInfo(id: Buffer, kind: number, data: Buffer): Operation {

@@ -72,6 +72,16 @@ describe('folders', () => {
     for (const key of ['b', 'b.txt', 'b/1', 'b/2', 'b/3', 'c', 'd/1', 'd/2', 'e']) mock.addObject('c', key, key === 'b' ? '' : key, key === 'b' ? { type: 'application/directory' } : {})
     expect((await names('/c')).sort()).toEqual(['b', 'b.txt', 'c', 'd', 'e'])
   })
+  it('lists and deletes more entries than fit into one answer', async () => {
+    for (let i = 0; i < 20_500; i++) mock.addObject('c', `many/${String(i).padStart(5, '0')} ü`, '')
+    for (let i = 0; i < 10_200; i++) mock.addContainer(`k${i}`)
+    mock.region().info.swift.account_listing_limit = 1000
+    await s.close(); s = (await open(mock)).session
+    expect(new Set(await names('/c/many')).size).toBe(20_500)
+    expect(new Set(await names('/')).size).toBe(10_201)
+    await s.features.delete!.run([folder('/c/many')])
+    expect(mock.keys('c')).toEqual([])
+  }, 60_000)
   it('never overwrites a file with a placeholder', async () => {
     mock.addObject('c', 'name', 'precious')
     await expect(s.features.mkdir!(folder('/c/name'))).rejects.toMatchObject({ code: 'conflict' })
@@ -128,6 +138,8 @@ describe('files', () => {
     expect(await read(10)).toBe('')
     expect(await read(3, 0)).toBe('')
     await expect(read(11)).rejects.toMatchObject({ code: 'invalid-argument' })
+    mock.shiftRange = 1
+    await expect(read(3)).rejects.toMatchObject({ code: 'interoperability' })
   })
   it('are canceled in the middle of a transfer', async () => {
     const abort = new AbortController()
@@ -186,6 +198,15 @@ describe('metadata', () => {
     await s.features.write!(file('/c/f'), bufferStream('x'), { size: 1, contentType: 'image/png', metadata: { Artist: 'me', 'x-delete-at': expires, 'Cache-Control': 'no-cache' } })
     expect(mock.container('c').objects.get('f')).toMatchObject({ type: 'image/png', meta: { artist: 'me' }, system: { 'x-delete-at': expires, 'cache-control': 'no-cache' } })
     expect((await s.features.stat(file('/c/f'))).attributes).toMatchObject({ contentType: 'image/png', metadata: { Artist: 'me', 'X-Delete-At': expires } })
+  })
+  it('of uploads has the defaults of openstack.metadata.default', async () => {
+    await s.close()
+    s = (await open(mock, { options: { 'openstack.metadata.default': 'Cache-Control=public,max-age=86400 Creator=Cyberduck' } })).session
+    await s.features.write!(file('/c/f'), bufferStream('x'), { size: 1, metadata: { creator: 'me' } })
+    expect(mock.container('c').objects.get('f')).toMatchObject({ meta: { creator: 'me' }, system: { 'cache-control': 'public,max-age=86400' } })
+    const mp = s.features.multipart!, upload = await mp.create(file('/c/g'), { size: 1 })
+    await mp.complete(upload, [await mp.uploadPart(upload, 1, bufferStream('x'), { offset: 0, size: 1 })])
+    expect(mock.container('c').objects.get('g')).toMatchObject({ meta: { creator: 'Cyberduck' }, system: { 'cache-control': 'public,max-age=86400' } })
   })
   it('changes single items of containers and of the account', async () => {
     mock.container('c').meta = { 'web-index': 'index.html', stale: '1' }

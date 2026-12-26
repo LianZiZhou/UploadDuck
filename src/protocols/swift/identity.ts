@@ -30,13 +30,19 @@ export function identityFor(context: string, rackspace = false): Identity {
   return { kind: 'v1', path }
 }
 
+/** Whether an answer describes one version of Keystone. */
+function isVersion(text: string): boolean {
+  try { return /^v\d/.test((JSON.parse(text) as { version?: { id?: string } } | null)?.version?.id ?? '') } catch { return false }
+}
+
 /** Finds the identity service without sending credentials. */
-export async function discoverIdentity(http: HttpClient, signal?: AbortSignal): Promise<Identity> {
+export async function discoverIdentity(http: HttpClient, rackspace: boolean, signal?: AbortSignal): Promise<Identity> {
   const probe = (url: string) => http.request({ url, allow: true, headers: { accept: 'application/json' }, ...(signal && { signal }) })
-  for (const path of ['/v3', '/identity/v3', '/v2.0', '/identity/v2.0']) {
+  // Rackspace has its own dialect of version 2.0, and nothing newer.
+  for (const path of rackspace ? ['/v2.0'] : ['/v3', '/identity/v3', '/v2.0', '/identity/v2.0']) {
     const response = await probe(path)
     const text = await response.text()
-    if (response.ok && /"version"\s*:\s*\{[^}]*"id"\s*:\s*"v\d/.test(text)) return identityFor(path)
+    if (response.ok && isVersion(text)) return identityFor(path, rackspace)
   }
   for (const path of ['/auth/v1.0', '/v1.0']) {
     const response = await probe(path)
@@ -74,13 +80,17 @@ interface AccessV2 {
   access: {
     token: { id: string; expires?: string }
     serviceCatalog?: { type: string; endpoints: { region?: string; publicURL?: string }[] }[]
+    user?: { 'RAX-AUTH:defaultRegion'?: string }
   }
 }
 
 async function tokenV2(http: HttpClient, identity: Identity, auth: Record<string, unknown>, signal?: AbortSignal): Promise<Access> {
   const { access } = await http.json<AccessV2>({ method: 'POST', url: identity.path + '/tokens', json: { auth }, headers: { accept: 'application/json' }, ...(signal && { signal }) })
   const services = (access.serviceCatalog ?? []).map(s => ({ type: s.type, endpoints: s.endpoints.map(e => ({ region: e.region, url: e.publicURL })) }))
-  return { token: access.token.id, endpoints: endpointsOf(services), ...expiry(access.token.expires) }
+  // The first region gets new containers.
+  const preferred = access.user?.['RAX-AUTH:defaultRegion']
+  const endpoints = endpointsOf(services).sort((a, b) => Number(b.region === preferred) - Number(a.region === preferred))
+  return { token: access.token.id, endpoints, ...expiry(access.token.expires) }
 }
 
 function loginRackspace(http: HttpClient, identity: Identity, username: string, apiKey: string, signal?: AbortSignal): Promise<Access> {

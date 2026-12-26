@@ -12,7 +12,7 @@ import { globToRegExp } from '../../core/util/glob.ts'
 import { encodePath, isFolder, isRoot, makeItem, ROOT } from '../../core/util/paths.ts'
 import { abortable, emptyStream, SliceStream } from '../../core/util/streams.ts'
 import { FilesClient, LONG_TIMEOUT } from './client.ts'
-import { checkName, checksumOf, isSupported, metadataOf, toItem } from './items.ts'
+import { checkName, checksumOf, isSupported, metadataOf, sameContent, toItem } from './items.ts'
 import type { FilesEntry } from './items.ts'
 import { FilesUploads } from './upload.ts'
 
@@ -57,7 +57,7 @@ export class FilesSession extends BaseSession {
 
   protected async shutdown(): Promise<void> { await this.#client.close() }
 
-  async ping(signal?: AbortSignal): Promise<void> { await this.#client.send({ url: '/folders/', query: { per_page: 1 }, allow: [403, 404], ...(signal && { signal }) }) }
+  ping(signal?: AbortSignal): Promise<void> { return this.#client.ping(signal) }
 
   #createFeatures(): SessionFeatures {
     const uploads = new FilesUploads(this.#client)
@@ -106,9 +106,14 @@ export class FilesSession extends BaseSession {
     }
   }
 
-  #entry({ path }: PathRef, signal?: AbortSignal): Promise<FilesEntry> {
+  async #entry({ path }: PathRef, signal?: AbortSignal): Promise<FilesEntry> {
     throwIfAborted(signal)
     return this.#client.json<FilesEntry>({ url: `/file_actions/metadata${encodePath(path)}`, ...(signal && { signal }) })
+  }
+
+  /** Undefined when nothing exists there. */
+  #find(ref: PathRef, signal?: AbortSignal): Promise<FilesEntry | undefined> {
+    return this.#entry(ref, signal).catch(e => { if (e instanceof BackendError && e.code === 'not-found') return undefined; throw e })
   }
 
   async #stat(ref: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
@@ -135,22 +140,32 @@ export class FilesSession extends BaseSession {
     return abortable(slice, signal)
   }
 
-  async #mkdir({ path }: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
+  async #mkdir(directory: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
+    const { path } = directory
     checkName(path, true)
-    return toItem(await this.#client.json<FilesEntry>({ method: 'POST', url: `/folders${encodePath(path)}`, json: { mkdir_parents: false }, ...(signal && { signal }) }))
+    return toItem(await this.#client.once(() => this.#client.json<FilesEntry>({ method: 'POST', url: `/folders${encodePath(path)}`, json: { mkdir_parents: false }, retries: 0, ...(signal && { signal }) }), async () => {
+      // An empty folder is as good as a new one.
+      const inside = await this.#client.json<FilesEntry[]>({ url: `/folders${encodePath(path)}`, query: { per_page: 1 }, ...(signal && { signal }) })
+      return inside.length ? undefined : this.#entry(directory, signal)
+    }, signal))
   }
 
   async #transfer(kind: 'move' | 'copy', source: PathRef, target: PathRef, { overwrite = false, signal }: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
     checkName(target.path, isFolder(source))
-    const action = await this.#client.json<Action>({
-      method: 'POST', url: `/file_actions/${kind}${encodePath(source.path)}`, json: { destination: target.path.slice(1), overwrite }, timeout: LONG_TIMEOUT, ...(signal && { signal }),
-    })
-    if (!isDone(action.status)) await this.#finished(action, source.path, signal)
+    await this.#act(kind, source.path, { destination: target.path.slice(1), overwrite }, async () => {
+      const [from, to] = [await this.#find(source, signal), await this.#find(target, signal)]
+      if (!to) return false
+      return kind === 'move' ? !from : from !== undefined && sameContent(from, to)
+    }, signal)
     return this.#stat({ path: target.path, type: source.type }, signal)
   }
 
-  /** Follows an operation that the server carries out in the background. */
-  async #finished({ status, file_migration_id: id }: Action, path: string, signal?: AbortSignal): Promise<void> {
+  /** Starts an operation that the server may carry out in the background, and waits for its end. `done` finds out whether it was executed when the answer got lost. */
+  async #act(kind: 'move' | 'copy' | 'delete', path: string, json: Record<string, unknown>, done: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
+    const { status, file_migration_id: id } = await this.#client.once(() => this.#client.json<Action>({
+      method: 'POST', url: `/file_actions/${kind}${encodePath(path)}`, json, timeout: LONG_TIMEOUT, retries: 0, ...(signal && { signal }),
+    }), async () => await done() ? { status: 'completed' } : undefined, signal)
+    if (isDone(status)) return
     if (id === undefined) throw new BackendError('interoperability', `Unexpected status ${String(status)}`, { path })
     for (let wait = 250; ; wait = Math.min(wait * 2, 5000)) {
       const migration = await this.#client.json<Migration>({ url: `/file_migrations/${id}`, ...(signal && { signal }) })
@@ -164,7 +179,8 @@ export class FilesSession extends BaseSession {
     await mapLimit(items, PARALLEL, async item => {
       throwIfAborted(signal)
       if (isRoot(item)) throw new BackendError('access-denied', 'The root folder cannot be deleted', { path: item.path })
-      await this.#client.send({ method: 'DELETE', url: `/files${encodePath(item.path)}`, query: { recursive: isFolder(item) ? true : undefined }, timeout: LONG_TIMEOUT, ...(signal && { signal }) })
+      // Unlike `DELETE /files` this request tells whether the deletion goes on in the background, where it can still fail.
+      await this.#act('delete', item.path, isFolder(item) ? { recursive: true } : {}, async () => !await this.#find(item, signal), signal)
       onDeleted?.(item)
     })
   }
@@ -194,7 +210,8 @@ export class FilesSession extends BaseSession {
 
   async #share({ path }: PathRef, permissions: 'read' | 'write', { password, expires, signal }: ShareOptions = {}): Promise<UrlEntry> {
     const bundle = await this.#client.json<Bundle>({
-      method: 'POST', url: '/bundles', ...(signal && { signal }),
+      // Repeating the request after a lost answer would publish the item twice.
+      method: 'POST', url: '/bundles', retries: 0, ...(signal && { signal }),
       json: { paths: [path.slice(1)], permissions, ...(password && { password }), ...(expires !== undefined && { expires_at: new Date(expires).toISOString() }) },
     })
     const expiry = bundle.effective_expires_at ?? bundle.expires_at

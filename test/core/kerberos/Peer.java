@@ -1,17 +1,33 @@
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.security.auth.Subject;
 import javax.security.auth.login.AppConfigurationEntry;
 import javax.security.auth.login.Configuration;
 import javax.security.auth.login.LoginContext;
 import org.apache.kerby.kerberos.kerb.server.KdcConfigKey;
 import org.apache.kerby.kerberos.kerb.server.SimpleKdcServer;
+import org.apache.sshd.server.SshServer;
+import org.apache.sshd.server.auth.UserAuthFactory;
+import org.apache.sshd.server.auth.gss.GSSAuthenticator;
+import org.apache.sshd.server.auth.gss.UserAuthGSSFactory;
+import org.apache.sshd.server.auth.password.UserAuthPasswordFactory;
+import org.apache.sshd.server.command.AbstractCommandSupport;
+import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider;
+import org.apache.sshd.server.session.ServerSession;
 import org.ietf.jgss.GSSContext;
 import org.ietf.jgss.GSSCredential;
 import org.ietf.jgss.GSSException;
@@ -21,8 +37,8 @@ import org.ietf.jgss.MessageProp;
 import org.ietf.jgss.Oid;
 
 /**
- * Independent peers for the Kerberos tests: Apache Kerby as KDC and the GSS-API of the JDK as service. Controlled by lines on
- * the standard input; every line gets one line as answer. Binary data is Base64, `-` stands for none.
+ * Independent peers for the Kerberos tests: Apache Kerby as KDC, the GSS-API of the JDK as service and Apache MINA SSHD.
+ * Controlled by lines on the standard input; every line gets one line as answer. Binary data is Base64, `-` stands for none.
  */
 public final class Peer {
   private static final Map<String, SimpleKdcServer> KDCS = new HashMap<>();
@@ -107,7 +123,80 @@ public final class Peer {
         var context = manager.createContext(manager.createName(a[2], GSSName.NT_HOSTBASED_SERVICE), kerberos(), credential, GSSContext.DEFAULT_LIFETIME);
         return credential.getName() + " " + encode(context.initSecContext(new byte[0], 0, 0));
       }
+      // ssh <port> <service> <keytab> <folder> <methods>: user `duck`, password `invented-quack`; commands print the user name
+      case "ssh" -> {
+        var server = SshServer.setUpDefaultServer();
+        server.setHost("127.0.0.1");
+        server.setPort(Integer.parseInt(a[1]));
+        server.setKeyPairProvider(new SimpleGeneratorHostKeyProvider(Path.of(a[4], "host-key-" + a[1])));
+        // The default lets every user of the realm log in as anybody.
+        var gss = new GSSAuthenticator() {
+          private final Map<ServerSession, String> users = new ConcurrentHashMap<>();
+          @Override public boolean validateInitialUser(ServerSession session, String user) { users.put(session, user); return true; }
+          @Override public boolean validateIdentity(ServerSession session, String identity) { return identity.equals(users.get(session) + "@QUACK.TEST"); }
+        };
+        gss.setServicePrincipalName(a[2]);
+        gss.setKeytabFile(a[3]);
+        server.setGSSAuthenticator(gss);
+        server.setPasswordAuthenticator((user, password, session) -> user.equals("duck") && password.equals("invented-quack"));
+        var factories = new ArrayList<UserAuthFactory>();
+        if (a[5].contains("gssapi")) factories.add(UserAuthGSSFactory.INSTANCE);
+        if (a[5].contains("password")) factories.add(UserAuthPasswordFactory.INSTANCE);
+        server.setUserAuthFactories(factories);
+        server.setCommandFactory((channel, command) -> new AbstractCommandSupport(command, null) {
+          @Override public void run() {
+            try {
+              getOutputStream().write((getServerSession().getUsername() + "\n").getBytes(StandardCharsets.UTF_8));
+              getOutputStream().flush();
+              onExit(0);
+            } catch (IOException e) { onExit(1); }
+          }
+        });
+        server.start();
+        return "-";
+      }
+      // proxy <port> <keytab> <schemes>: HTTP proxy that answers CONNECT requests with a ticket; `basic` is offered but never accepted
+      case "proxy" -> {
+        var server = new ServerSocket(Integer.parseInt(a[1]), 50, InetAddress.getByName("127.0.0.1"));
+        Thread.startVirtualThread(() -> {
+          try {
+            for (;;) {
+              var socket = server.accept();
+              Thread.startVirtualThread(() -> { try (socket) { tunnel(socket, SERVICES.get(a[2]), a[3].split(",")); } catch (Exception e) { /* the client sees a closed connection */ } });
+            }
+          } catch (IOException e) { /* closed */ }
+        });
+        return "-";
+      }
       default -> throw new IllegalArgumentException(a[0]);
+    }
+  }
+
+  private static void tunnel(Socket client, Subject service, String[] schemes) throws Exception {
+    var in = client.getInputStream();
+    var out = client.getOutputStream();
+    for (;;) {
+      var head = new StringBuilder();
+      while (head.indexOf("\r\n\r\n") < 0) { int c = in.read(); if (c < 0) return; head.append((char) c); }
+      var token = head.toString().lines().filter(l -> l.startsWith("Proxy-Authorization: Negotiate ")).map(l -> l.substring(31)).findFirst();
+      var context = as(service, Peer::acceptor);
+      byte[] reply = null;
+      if (token.isPresent()) try { reply = as(service, () -> { var t = decode(token.get()); return context.acceptSecContext(t, 0, t.length); }); } catch (CompletionException e) { /* refused below */ }
+      if (!context.isEstablished()) {
+        var answer = new StringBuilder("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n");
+        for (var scheme : schemes) answer.append("Proxy-Authenticate: ").append(scheme).append(scheme.equals("Basic") ? " realm=\"proxy\"" : "").append("\r\n");
+        out.write(answer.append("\r\n").toString().getBytes(StandardCharsets.ISO_8859_1));
+        continue;
+      }
+      var target = head.substring(8, head.indexOf(" HTTP/")).split(":");
+      try (var remote = new Socket("127.0.0.1", Integer.parseInt(target[1]))) {
+        out.write(("HTTP/1.1 200 Connected\r\nX-User: " + context.getSrcName() + "\r\n" + (reply == null ? "" : "Proxy-Authenticate: Negotiate " + encode(reply) + "\r\n") + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        var back = Thread.startVirtualThread(() -> { try { remote.getInputStream().transferTo(out); client.shutdownOutput(); } catch (IOException e) { /* closed */ } });
+        in.transferTo(remote.getOutputStream());
+        remote.shutdownOutput();
+        back.join();
+      }
+      return;
     }
   }
 

@@ -66,6 +66,43 @@ describe.concurrent('prompts', () => {
     expect(result.mismatch).toEqual([false, true])
     expect(result.answers).toEqual([['c1', { ok: true, suppress: true }], ['c2', { ok: false }], ['t1', { value: 'abc', save: true }], ['t2', { value: '' }], ['t3', null]])
   })
+  it('closes the questions of an engine process that has ended', async () => {
+    const result = await onPage('prompts', 'engine-restarted', async () => {
+      const question = (id: string, title: string) => ({ id, kind: 'confirm', title, message: 'Text', ok: 'OK', cancel: 'Cancel' })
+      await ui.prompt(question('p1', 'Old question'))
+      // The new process counts from the beginning.
+      ui.handlers['prompt.pending'] = async () => [question('p1', 'New question')] as never
+      ui.emit('engine.restarted', null)
+      await ui.wait(150)
+      const text = ui.text()
+      const before = ui.called('prompt.respond')
+      await ui.wait(500)
+      await ui.press('OK')
+      return { text, before, after: ui.called('prompt.respond') }
+    })
+    expect(result.text).toContain('New question')
+    expect(result.text).not.toContain('Old question')
+    expect(result).toMatchObject({ before: [], after: [['p1', { ok: true }]] })
+  })
+  it('warns when another certificate was accepted before', async () => {
+    const result = await onPage('prompts', 'certificate-changed', async () => {
+      const certificate = { subject: 'CN=a', issuer: 'CN=b', validFrom: 0, validTo: Date.now() + 1e9, serialNumber: '01', sha1: 'aa', sha256: 'bb', altNames: [], pem: '' }
+      await ui.prompt({ id: 'c', kind: 'certificate', hostname: 'www.example.net', reason: 'self-signed certificate', chain: [certificate], changed: true })
+      const text = ui.text(), fallback = document.querySelector('button[data-default]')!.textContent
+      await ui.wait(500)
+      await ui.key('Enter')
+      return { text, fallback, answers: ui.called('prompt.respond') }
+    })
+    expect(result.text).toContain('A different certificate was accepted for this server before.')
+    expect(result).toMatchObject({ fallback: 'Disconnect', answers: [['c', { accept: false, always: false }]] })
+  })
+  it('labels the login fields alike', async () => {
+    const labels = await onPage('prompts', 'login-labels', async () => {
+      await ui.prompt({ id: 'l', kind: 'login', host: { uuid: 'u', protocol: 'sftp', hostname: 'h', port: 22 }, descriptor: { id: 'sftp', name: 'SFTP', category: 'server' }, prompt: { title: 'Login', reason: '', fields: { username: { label: 'Username' }, password: { label: 'Code?', secret: true }, identity: true } } })
+      return ui.labels()
+    })
+    expect(labels).toEqual(['Username:', 'Code?', 'SSH Private Key:'])
+  })
   it('offers a third answer and a cautious default', async () => {
     const result = await onPage('prompts', 'confirm-three', async () => {
       const fallback = () => document.querySelector('button[data-default]')!.textContent

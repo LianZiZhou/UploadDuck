@@ -1,5 +1,5 @@
 import type { CdnDistribution, CdnMethod, Host, OpOptions, PathRef, ProtocolDescriptor, SessionContext, UrlEntry } from '../../core/contracts/index.ts'
-import { BackendError, toBackendError } from '../../core/errors.ts'
+import { BackendError } from '../../core/errors.ts'
 import { basename, encodePath, isDescendant, isFolder, keyOf, volumeOf } from '../../core/util/paths.ts'
 import type { S3Access } from '../s3/types.ts'
 import { CloudFront, invalidationPath } from './cloudfront.ts'
@@ -74,7 +74,7 @@ export function createCloudFrontCdn({ host, context, s3 }: { host: Host; context
     }
     if (method !== 'download') throw new BackendError('unsupported', method === 'streaming' ? STREAMING : 'Not available for buckets.')
     // Older distributions name the bucket as `<bucket>.s3.amazonaws.com` or `<bucket>.s3-<region>.amazonaws.com`.
-    const matches = (d: string) => d.startsWith(`${name}.s3`) && /^\.s3(?:[.-](?!website-)(?:dualstack\.)?[a-z]+-[a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$/.test(d.slice(name.length))
+    const matches = (d: string) => d.startsWith(`${name}.s3`) && /^\.s3(?:[.-](?!website-)(?:dualstack\.)?[a-z]+-[a-z0-9-]+)?\.amazonaws\.(?:com(?:\.cn)?|eu)$/.test(d.slice(name.length))
     return { method, domain: `${bucket}.s3.${region}.${s3.dnsSuffix}`, matches, logBucket: bucket }
   }
   return {
@@ -154,15 +154,17 @@ export function createCustomOriginCdn({ host, context }: { host: Host; descripto
   const relative = (path: string): string => path === root ? '/' : root !== '/' && isDescendant(path, root) ? path.slice(root.length) : path
 
   type Account = { kind: 'cloudfront'; cdn: CloudFront } | { kind: 'keycdn'; cdn: KeyCdn }
-  let account: Promise<Account> | undefined
+  let account: { login: Promise<Account>; signal: AbortSignal } | undefined
   const connect = async (signal: AbortSignal): Promise<Account> => {
-    account ??= (keyCdn
-      ? keyCdnAccount(host, context, cdn => cdn.read(web.origin, 'custom', signal)).then(cdn => ({ kind: 'keycdn' as const, cdn }))
-      : cloudFrontAccount(host, context, cdn => cdn.read(origin, signal)).then(cdn => ({ kind: 'cloudfront' as const, cdn }))
-    ).catch((e: unknown) => { account = undefined; throw e })
-    try { return await account } catch (e) {
-      // Another caller that shares this login may have been canceled.
-      if (signal.aborted || toBackendError(e).code !== 'canceled') throw e
+    const current = account ??= {
+      signal, login: (keyCdn
+        ? keyCdnAccount(host, context, cdn => cdn.read(web.origin, 'custom', signal)).then(cdn => ({ kind: 'keycdn' as const, cdn }))
+        : cloudFrontAccount(host, context, cdn => cdn.read(origin, signal)).then(cdn => ({ kind: 'cloudfront' as const, cdn }))
+      ).catch((e: unknown) => { account = undefined; throw e }),
+    }
+    try { return await current.login } catch (e) {
+      // The caller that began this login was canceled, not this one.
+      if (signal.aborted || !current.signal.aborted) throw e
       return connect(signal)
     }
   }
@@ -198,7 +200,7 @@ export function createCustomOriginCdn({ host, context }: { host: Host; descripto
     },
     close() {
       close()
-      void account?.then(a => { if (a.kind === 'keycdn') a.cdn.close() }, () => undefined)
+      void account?.login.then(a => { if (a.kind === 'keycdn') a.cdn.close() }, () => undefined)
     },
   }
 }

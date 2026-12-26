@@ -48,7 +48,7 @@ export class FilesMock {
   otp: string | undefined
   methods = ['totp']
   pageSize = 10_000
-  /** Copies and moves run in the background and end like this. */
+  /** Copies, moves and deletions run in the background and end like this. */
   background: 'completed' | 'failed' | undefined
   /** The files live on another server: parts have fixed sizes and arrive one by one, and the last step takes a while. */
   remote = false
@@ -264,11 +264,20 @@ export class FilesMock {
         if (!copy) for (const e of all) this.entries.delete(same(e.path))
         for (const e of all) this.#set({ ...e, path: destination + e.path.slice(source.path.length), metadata: { ...e.metadata }, ...(copy && { version: randomUUID() }) })
       }
-      if (!this.background) { apply(); return { status: 201, json: { status: 'completed' } } }
-      const id = this.#next++
-      this.#migrations.set(id, { polls: 0, apply })
-      return { status: 201, json: { status: 'pending', file_migration_id: id } }
+      return this.#carryOut(apply)
     }
+  }
+  #carryOut(apply: () => void): Reply {
+    if (!this.background) { apply(); return { status: 201, json: { status: 'completed' } } }
+    const id = this.#next++
+    this.#migrations.set(id, { polls: 0, apply })
+    return { status: 201, json: { status: 'pending', file_migration_id: id } }
+  }
+  #delete(call: Call, recursive: boolean): () => void {
+    const entry = this.#get(call.path)
+    const inside = this.#below(call.path)
+    if (entry.type === 'directory' && inside.length && !recursive) throw new ApiError(422, 'processing-failure/folder-not-empty', `The folder ${call.path} is not empty.`)
+    return () => { for (const e of [entry, ...entry.type === 'directory' ? inside : []]) this.entries.delete(same(e.path)) }
   }
 
   readonly #operations: Record<string, (call: Call) => Reply> = {
@@ -315,13 +324,9 @@ export class FilesMock {
       if (provided !== undefined) entry.provided = provided
       return { status: 200, json: this.#show(entry) }
     },
-    'DELETE /files/{path}': ({ path, parameters: { recursive } }) => {
-      const entry = this.#get(path)
-      const inside = this.#below(path)
-      if (entry.type === 'directory' && inside.length && recursive !== 'true') throw new ApiError(422, 'processing-failure/folder-not-empty', `The folder ${path} is not empty.`)
-      for (const e of [entry, ...entry.type === 'directory' ? inside : []]) this.entries.delete(same(e.path))
-      return { status: 204 }
-    },
+    // This one does not tell when it goes on in the background.
+    'DELETE /files/{path}': call => { const apply = this.#delete(call, call.parameters.recursive === 'true'); if (this.background !== 'failed') apply(); return { status: 204 } },
+    'POST /file_actions/delete/{path}': call => this.#carryOut(this.#delete(call, call.parameters.recursive === true)),
     'POST /file_actions/copy/{path}': this.#action(true), 'POST /file_actions/move/{path}': this.#action(false),
     'GET /file_migrations/{id}': ({ path }) => {
       const migration = this.#migrations.get(Number(path))

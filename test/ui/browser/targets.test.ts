@@ -1,6 +1,7 @@
 /** Commands act on what the user saw when choosing them, even if the list has changed in the meantime. */
 import { describe, expect, it, vi } from 'vitest'
-import type { RemoteItem } from '../../../src/core/contracts/index.ts'
+import type { PathRef, RemoteItem } from '../../../src/core/contracts/index.ts'
+import { makeItem } from '../../../src/core/util/paths.ts'
 import { sampleHosts } from '../../../src/ui/dev/mock.ts'
 import type { MenuItem } from '../../../src/ui/kit/types.ts'
 import { bookmarkMenu, fileMenu, menuBar } from '../../../src/ui/windows/browser/menus.ts'
@@ -262,6 +263,70 @@ describe('vaults', () => {
     t.session.store.set({ connection: connection!, listings: new Map([[workdir!.path, { items: [file(`${HOME}/vault.cryptomator`), dir(`${HOME}/d`)], loading: false }]]) })
     await t.controller.run('file.unlockVault')
     expect(unlock.mock.calls).toEqual([['mock', { path: HOME, type: 'directory' }]])
+  })
+})
+
+describe('ids of the provider', () => {
+  const ID = { path: `${HOME}/images`, type: 'directory', fileId: 'folder-2' }
+  /** A folder and a shortcut to a folder; the provider allows equal names, so only the ids tell them apart. */
+  const listing = async (_b: string, d: PathRef) => d.path !== HOME ? [] : [{ ...dir(`${HOME}/images`), fileId: 'folder-2' }, { ...makeItem(`${HOME}/link`, 'symlink'), linkTargetType: 'directory' as const, fileId: 'shortcut-1' }, { ...file(`${HOME}/a.txt`), fileId: 'a', parentId: 'home' }]
+  it('are kept for the folder that receives something', async () => {
+    const t = await connected({ engine: { 'browser.list': listing, 'files.move': async () => [] }, answers: { newFolder: async () => ({ name: 'new' }), text: async () => 'new.txt', confirm: async () => ({ ok: true, checked: false }) } })
+    t.select('images')
+    await t.controller.run('file.newFolder')
+    t.select('images')
+    await t.controller.run('file.newFile')
+    expect([t.called('files.mkdir')[0]![1], t.called('files.touch')[0]![1]]).toEqual([ID, ID])
+    await t.controller.operations.upload(['C:\\b.txt'], ID as PathRef)
+    expect(t.called('transfers.add')[0]![0]).toMatchObject({ roots: [{ remote: { path: `${HOME}/images/b.txt`, parentId: 'folder-2' } }] })
+    t.select('a.txt')
+    await t.controller.run('edit.cut')
+    t.select('images')
+    await t.controller.run('edit.paste')
+    expect(t.called('files.move')[0]!.slice(1)).toEqual([[{ path: `${HOME}/a.txt`, type: 'file', fileId: 'a', parentId: 'home' }], ID])
+  })
+  it('are kept for links to folders and for the folder that is open', async () => {
+    const t = await connected({ engine: { 'browser.list': listing }, answers: { newFolder: async () => ({ name: 'new' }) } })
+    await t.session.navigate(t.session.rows().find(r => r.item.name === 'link')!.item)
+    expect(t.called('browser.list').at(-1)![1]).toEqual({ path: `${HOME}/link`, type: 'directory', fileId: 'shortcut-1' })
+    t.session.select(new Set())
+    await t.controller.run('file.newFolder')
+    expect(t.called('files.mkdir')[0]![1]).toEqual({ path: `${HOME}/link`, type: 'directory', fileId: 'shortcut-1' })
+  })
+})
+
+describe('links from other applications', () => {
+  it('do not abort a login that is in progress', async () => {
+    let finish: (() => void) | undefined
+    const t = await testController({ engine: { 'browser.connect': (b, h) => new Promise((_, reject) => { finish = () => reject(new Error(String(b) + h.uuid)) }) } })
+    void t.controller.connect(sftpHost)
+    await vi.waitFor(() => expect(finish).toBeTruthy())
+    t.duck.shell.emit('open-host', { host: ftpHost })
+    await vi.waitFor(() => expect(t.called('window.open')).toEqual([['browser', { host: ftpHost }]]))
+    expect(t.called('browser.connect')).toHaveLength(1)
+    expect(t.called('browser.disconnect')).toEqual([])
+    expect(t.session.store.get().status).toBe('connecting')
+  })
+  it('use a window that is not connected', async () => {
+    const t = await testController()
+    t.duck.shell.emit('open-host', { host: ftpHost })
+    await vi.waitFor(() => expect(t.called('browser.connect')).toHaveLength(1))
+    expect(t.called('window.open')).toEqual([])
+  })
+})
+
+describe('Quick Look', () => {
+  it('shows one selected file on a Mac', async () => {
+    const quickLook = vi.fn(async () => {})
+    const t = await connected({ engine: { 'files.preview': async () => '/tmp/robots.txt' }, shell: { 'shell.quickLook': quickLook } })
+    t.select('robots.txt')
+    await t.controller.quickLook()
+    expect(quickLook.mock.calls).toEqual([['/tmp/robots.txt']])
+    t.select('robots.txt', 'index.html')
+    await t.controller.quickLook()
+    t.select('images')
+    await t.controller.quickLook()
+    expect(quickLook).toHaveBeenCalledOnce()
   })
 })
 

@@ -1,11 +1,14 @@
-import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readDuckFile } from '../core/bookmarks/index.ts'
-import type { BookmarkImporter, Host, HostCollection, SkippedEntry } from '../core/contracts/index.ts'
+import type { BookmarkImporter, Host, HostCollection, RemoteItem, SkippedEntry } from '../core/contracts/index.ts'
 import { createEditorService } from '../core/editor/index.ts'
-import { BackendError, isCanceled, toBackendError } from '../core/errors.ts'
+import { isRunning } from '../core/editor/leftovers.ts'
+import { privateFolder } from '../core/editor/private-folder.ts'
+import { BackendError, toBackendError } from '../core/errors.ts'
 import { hostToUrl, newHost, parseHostInput } from '../core/host/index.ts'
+import { createProxyConnector } from '../core/proxy/index.ts'
 import { createSessionFactory } from '../core/session/factory.ts'
 import { sleep } from '../core/util/async.ts'
 import { globToRegExp } from '../core/util/glob.ts'
@@ -17,15 +20,18 @@ import type { PortLike } from '../shared/rpc.ts'
 import { Activities } from './activities.ts'
 import { Browsers } from './browsers.ts'
 import { capabilitiesOf } from './capabilities.ts'
-import { confirm, sameServer } from './context.ts'
+import { sameServer } from './context.ts'
 import type { EngineContext, EngineDeps } from './context.ts'
+import { Edits } from './edits.ts'
+import { createFavicons } from './favicon.ts'
 import { fileMethods } from './files.ts'
 import { Hub } from './hub.ts'
 import { infoMethods } from './info.ts'
 import type { ClientKind } from './messages.ts'
 import { PromptBroker } from './prompts.ts'
+import { suggest } from './suggest.ts'
 import { Transfers } from './transfers.ts'
-import { statItem, walk } from './tree.ts'
+import { COPY_PREFIX, statItem, walk } from './tree.ts'
 import { Workspace } from './workspace.ts'
 
 export type { EngineDeps } from './context.ts'
@@ -58,7 +64,7 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
   const versioning = createCustomVersioning(session => preferences.forHost(session.host, session.descriptor))
   const sessions = createSessionFactory({
     registry: profiles, preferences, credentials, prompts: prompts.for(), platform, paths, log,
-    onLogin: (host, username) => { browsers.loggedIn(host, username).catch((e: unknown) => log.warn('Cannot update the bookmark', { reason: toBackendError(e).message })) },
+    onLogin: (host, login) => { browsers.loggedIn(host, login).catch((e: unknown) => log.warn('Cannot update the bookmark', { reason: toBackendError(e).message })) },
   })
   const editor = createEditorService({
     temp: join(paths.temp, 'edit'), preferences, versioning, ...(deps.apps && { apps: deps.apps }),
@@ -71,8 +77,21 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
   const workspace = new Workspace(paths.sessions, () => preferences.getBoolean('browser.serialize', true), log)
   const browsers = new Browsers(context, workspace)
   const transfers = new Transfers(context, browsers)
+  const edits = new Edits(context, browsers)
+  const favicon = createFavicons({
+    directory: join(paths.support, 'Icons'), log,
+    context: {
+      options: preferences, userAgent: 'UploadDuck',
+      // Nobody is asked: neither about certificates nor for the password of a proxy.
+      connector: createProxyConnector({ trust: { verify: async () => false }, options: preferences, platform, credentials, log, prompt: async () => null, timeout: 5000 }),
+    },
+  })
   let previews: Promise<string> | undefined
-  const previewFolder = () => previews ??= mkdir(paths.temp, { recursive: true }).then(() => mkdtemp(join(paths.temp, 'preview-')))
+  const previewFolder = () => {
+    previews ??= privateFolder(paths.temp).then(() => mkdtemp(join(paths.temp, `preview-${process.pid}-`)))
+    previews.catch(() => { previews = undefined })
+    return previews
+  }
   const exportFolder = async () => mkdtemp(join(await previewFolder(), 'bookmarks-'))
 
   const collection = (source: BookmarkSource): HostCollection => {
@@ -145,11 +164,13 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
   async function search(id: string, directory: Parameters<EngineMethods['browser.search']>[1], query: string): ReturnType<EngineMethods['browser.search']> {
     const browser = browsers.get(id)
     if (!query.trim()) return []
-    const pattern = globToRegExp(query.trim())
+    const text = query.trim(), pattern = globToRegExp(text)
+    // Versions are found by their id.
+    const isMatch = (i: RemoteItem) => pattern.test(i.name) || i.versionId === text || i.attributes.revision === text
     return browser.task(`Searching for ${query}`, async remote => {
       let found: Awaited<ReturnType<EngineMethods['browser.search']>> = []
       const add = (items: typeof found) => {
-        const matches = items.filter(i => pattern.test(i.name))
+        const matches = items.filter(isMatch)
         if (!matches.length) return
         for (const item of matches) found.push(item)
         hub.emitTo(id, 'search.chunk', { browser: id, query, items: matches })
@@ -158,45 +179,22 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       const indexed = !browser.connection.vaults.service.find(directory.path) && await remote.use(async s => {
         if (!s.features.search) return false
         found = []
-        for await (const chunk of s.features.search(directory, query.trim(), { signal: remote.signal })) add(chunk)
+        for await (const chunk of s.features.search(directory, text, { signal: remote.signal })) add(chunk)
         return true
       })
-      if (!indexed) await walk(remote, [refOf(directory)], (items, folder) => { remote.status(`Searching in ${basename(folder.path)}`); add(items) })
+      if (!indexed) {
+        await walk(remote, [refOf(directory)], (items, folder) => { remote.status(`Searching in ${basename(folder.path)}`); add(items) }, {
+          // One folder without access must not hide what is in the others.
+          skip: (folder, e) => {
+            if (folder.path === directory.path || !['access-denied', 'not-found'].includes(e.code)) return false
+            log.info('A folder was not searched', { path: folder.path, reason: e.message })
+            return true
+          },
+          onUnreadable: entry => log.info('An entry was not searched', entry),
+        })
+      }
       return found
     })
-  }
-
-  async function edit(id: string, item: Parameters<EngineMethods['editor.open']>[1], application?: string): Promise<void> {
-    const { connection } = browsers.get(id)
-    const { host, descriptor } = connection
-    // Files may be saved long after the window is gone, so their uploads do not depend on it.
-    connection.retain('editor')
-    let opening: AbortSignal | undefined
-    let uploading: AbortSignal | undefined
-    await activities.run(id, `Opening ${item.name}`, async task => {
-      opening = task.signal
-      await editor.edit({
-        host, descriptor, size: 1, close: async () => {},
-        use: (fn, o) => opening
-          ? connection.pool.use(s => { task.running(); return fn(s) }, o)
-          : activities.run(undefined, `Uploading ${item.name}`, t => { uploading = t.signal; return connection.pool.use(s => { t.running(); return fn(s) }, { ...o, signal: t.signal }) }),
-      }, item, {
-        signal: task.signal, ...(application && { editor: application }),
-        onUploaded: file => browsers.changed(host, { folders: [dirname(file.path)] }),
-        onConflict: (file, { attributes: { modified } }) => confirm(prompts.for(id), 'File has changed', modified
-          ? `${file.name} was changed on the server on ${new Date(modified).toLocaleString()}. Do you want to replace it with your version?`
-          : `${file.name} was changed on the server since you opened it. Do you want to replace it with your version?`, 'Replace', uploading),
-        onError: e => {
-          const error = toBackendError(e)
-          // The changes stay in the working copy and go with the next save.
-          if (isCanceled(error)) return
-          log.warn('An edited file was not uploaded', { path: item.path, reason: error.message })
-          platform.notify('Upload failed', `${item.name}: ${error.message}`)
-          const payload = { browser: id, error: error.toJSON() }
-          if (hub.has(id)) hub.emitTo(id, 'browser.error', payload); else hub.emit('browser.error', { error: payload.error })
-        },
-      })
-    }).finally(() => { opening = undefined })
   }
 
   const methods: EngineMethods = {
@@ -257,8 +255,14 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
       const host = bookmarks.get(uuid)
       return host !== undefined && (await credentials.load(host, descriptorOf(host.protocol, host.vendor))).password !== undefined
     },
-    'bookmarks.favicon': async () => undefined,
-    'host.suggest': async () => ({}),
+    'bookmarks.favicon': async uuid => {
+      const webUrl = preferences.getBoolean('bookmark.favicon.download', true) ? bookmarks.get(uuid)?.webUrl : undefined
+      return webUrl ? favicon(webUrl) : undefined
+    },
+    'host.suggest': async host => {
+      const descriptor = profiles.find(host.protocol, host.vendor)
+      return descriptor ? suggest(host, descriptor, preferences.forHost(host, descriptor)).catch(() => ({})) : {}
+    },
     'bookmarks.setPassword': async (uuid, password) => {
       const host = bookmarks.get(uuid) ?? history.get(uuid)
       if (!host) throw new BackendError('local-not-found', 'The bookmark does not exist anymore')
@@ -289,11 +293,11 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     },
     'browser.quota': async (id, path) => browsers.get(id).task('Reading quota', remote => remote.use(async s => s.features.quota?.({ signal: remote.signal, ...(path && { path }) }))),
 
-    ...fileMethods(context, browsers, previewFolder),
+    ...fileMethods(context, browsers, edits, previewFolder),
     ...infoMethods(context, browsers),
 
     'editor.list': fileName => editor.editors(fileName),
-    'editor.open': edit,
+    'editor.open': (id, item, application) => edits.open(id, item, application),
 
     'transfers.list': async () => transfers.queue.list(),
     'transfers.add': (request, browser) => transfers.add(request, browser),
@@ -345,7 +349,8 @@ export async function createEngine(deps: EngineDeps): Promise<Engine> {
     return stopping
   }
 
-  await removePreviews(paths.temp)
+  await privateFolder(paths.temp).catch((e: unknown) => log.error('The folder for temporary files cannot be used', { reason: toBackendError(e).message }))
+  await removeStale(paths.temp)
   await transfers.queue.load()
   discovery.start()
   return {
@@ -367,10 +372,15 @@ async function bookmarkFile(input: string): Promise<Host | undefined> {
   }
 }
 
-/** Previews of earlier runs that ended without cleaning up. Recent ones may belong to another running instance. */
-async function removePreviews(temp: string): Promise<void> {
+/** Copies of remote files that earlier runs have left behind when they ended without cleaning up. */
+async function removeStale(temp: string): Promise<void> {
+  const pattern = new RegExp(`^(?:preview-|${COPY_PREFIX})(\\d+-)?`)
   for (const name of await readdir(temp).catch(() => [])) {
-    const path = join(temp, name)
-    if (/^(preview|copy)-/.test(name) && Date.now() - ((await stat(path).catch(() => undefined))?.mtimeMs ?? Infinity) > DAY) await rm(path, { recursive: true, force: true }).catch(() => undefined)
+    const match = pattern.exec(name)
+    if (!match) continue
+    const path = join(temp, name), owner = match[1] ? parseInt(match[1]) : undefined
+    // The number of a process can be in use again, but nobody needs these files for days.
+    const old = Date.now() - ((await stat(path).catch(() => undefined))?.mtimeMs ?? Infinity) > DAY
+    if (old || (owner !== undefined && owner !== process.pid && !isRunning(owner))) await rm(path, { recursive: true, force: true }).catch(() => undefined)
   }
 }

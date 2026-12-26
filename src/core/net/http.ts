@@ -101,6 +101,8 @@ const SECRET_FIELD = /((?:"(?:access_token|refresh_token|id_token|token|secret|c
 export class HttpClient {
   readonly #options: HttpClientOptions
   readonly #agents = new Map<string, http.Agent>()
+  /** Signals of the requests that wait for a connection. */
+  readonly #signals = new WeakMap<http.ClientRequest, AbortSignal | undefined>()
   #closed = false
 
   constructor(options: HttpClientOptions) { this.#options = options }
@@ -203,6 +205,11 @@ export class HttpClient {
             cb(null, s)
           }, e => cb(e as Error))
       }
+      // Node replaces a closed connection for the next waiting request with the options of the request before, whose signal
+      // may be aborted.
+      const internal = agent as unknown as { createSocket(req: http.ClientRequest, options: object, cb: unknown): void }
+      const create = internal.createSocket
+      internal.createSocket = (req, o, cb) => create.call(agent, req, this.#signals.has(req) ? { ...o, connectSignal: this.#signals.get(req) } : o, cb)
       this.#agents.set(key, agent)
     }
     return agent
@@ -242,6 +249,7 @@ export class HttpClient {
         // Node hides `signal` from the agent, and the request would wait for the connection or its certificate prompt.
         ...(request.signal && { signal: request.signal, connectSignal: request.signal }),
       } as http.RequestOptions)
+      this.#signals.set(req, request.signal)
       let answer: http.IncomingMessage | undefined
       // Not `req.setTimeout`, which reports the first timeout of a connection only.
       req.once('socket', socket => {
@@ -328,7 +336,9 @@ function isParseError(e: unknown): boolean { return /^HPE_(?!INVALID_EOF_STATE)/
 export function redact(text: string): string { return text.replace(SECRET_QUERY, '$1********').replace(/\beyJ[\w-]+(?:\.[\w-]*){2,4}/g, '********')
   .replace(SECRET_FIELD, '$1********')
   // Azure and S3 quote the signature of a refused request.
-  .replace(/(MAC signature found in the HTTP request '|<SignatureProvided>)[^'<]*/g, '$1********') }
+  .replace(/(MAC signature found in the HTTP request '|<SignatureProvided>)[^'<]*/g, '$1********')
+  // Tokens of the server in the header `WWW-Authenticate`. Shorter ones are ordinary words, as in `NTLM authentication`, or hold a state only.
+  .replace(/\b(Negotiate|NTLM) [\w+/-]{24,}=*/gi, '$1 ********') }
 
 export function basicAuth(username: string, password: string): string {
   return 'Basic ' + Buffer.from(`${username}:${password}`, 'utf8').toString('base64')

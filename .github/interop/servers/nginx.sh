@@ -29,4 +29,4 @@ EOF
 sudo nginx -t -c "$data/nginx.conf"
 sudo nginx -c "$data/nginx.conf"
 wait_for port_open 127.0.0.1 8082
-target nginx PROTOCOL=dav PORT=8082 USER=$user PASSWORD=$password PATH=/files "RESTART=sudo pkill nginx; sleep 2; sudo nginx -c $data/nginx.conf"
+target nginx PROTOCOL=dav PORT=8082 USER=$user PASSWORD=$password PATH=/files "RESTART=$(restart_command "sudo pkill nginx; sleep 2; sudo nginx -c $data/nginx.conf")"

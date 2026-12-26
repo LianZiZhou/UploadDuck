@@ -9,6 +9,7 @@ import { file, folder, listAll } from '../../support/conformance.ts'
 import { buckets, cleanup, fail, MIB, mock, plainBuckets, region, volume, xml } from './mock.ts'
 import type { Answer, Handler, Seen } from './mock.ts'
 import { plain, s3 } from './peer.ts'
+import type { ConnectOptions } from './peer.ts'
 
 /** A small object store for operations that consist of several requests. Everything is in the bucket `b`. */
 function store(initial: Record<string, string>): { objects: Map<string, string>; handler: Handler } {
@@ -90,6 +91,54 @@ describe('S3 keeps data', () => {
     await s.features.delete!.run([folder('/b/a')])
     expect([...objects.keys()]).toEqual(['b'])
   })
+  it('creates folders before their contents and deletes them afterwards, as stores on a file system need it', async () => {
+    const { objects, handler } = store({ 'f/': '', 'f/a/': '', 'f/a/b/': '', 'f/a/b/1': 'x', 'f/2': 'x', 'f/a/3': 'x', 'f/z/': '' })
+    const missing: string[] = []
+    const server = await mock(plainBuckets, r => {
+      const key = decodeURIComponent(r.path.slice(3))
+      const parents = (k: string) => k.replace(/\/$/, '').split('/').slice(1, -1).map((_, i) => k.split('/').slice(0, i + 2).join('/') + '/').concat(k.replace(/\/$/, '').includes('/') ? [k.split('/')[0] + '/'] : [])
+      if (r.method === 'PUT') missing.push(...parents(key).filter(p => !objects.has(p) && p !== 'g/x/').map(p => `${key} before ${p}`))
+      if (r.query.has('delete')) for (const [, k] of r.body.toString().matchAll(/<Key>(.*?)<\/Key>/g)) { if ([...objects.keys()].some(o => o !== k && k!.endsWith('/') && o.startsWith(k!))) missing.push(`${k} deleted before its contents`); objects.delete(k!) }
+      return r.method === 'PUT' && r.path.endsWith('/') ? { ...handler(r)!, delay: 30 } : handler(r)
+    })
+    const s = await server.connect({ descriptor: plain, options: { 's3.listing.chunksize': '2' } })
+    await s.features.move!.run(folder('/b/f'), folder('/b/g'))
+    expect([...objects.keys()].sort()).toEqual(['g/', 'g/2', 'g/a/', 'g/a/3', 'g/a/b/', 'g/a/b/1', 'g/z/'])
+    await s.features.delete!.run([folder('/b/g')])
+    expect([...objects.keys()]).toEqual([])
+    expect(missing).toEqual([])
+  })
+  it('replaces folder placeholders that a store cannot copy, but never files', async () => {
+    const { objects, handler } = store({ 'f/': '', 'f/x': 'x' })
+    let content = ''
+    const server = await mock(plainBuckets, r => r.headers['x-amz-copy-source'] === 'b/f/' ? fail(404, 'NoSuchKey') : r.method === 'HEAD' && r.path === '/b/f/' ? { headers: { 'content-length': String(content.length), 'content-type': 'application/x-directory', 'x-amz-meta-a': 'b' } } : undefined, handler)
+    const s = await server.connect({ descriptor: plain })
+    content = 'data'
+    await expect(s.features.move!.run(folder('/b/f'), folder('/b/g'))).rejects.toMatchObject({ code: 'not-found' })
+    expect([...objects.keys()]).toEqual(['f/', 'f/x'])
+    content = ''
+    await s.features.move!.run(folder('/b/f'), folder('/b/g'))
+    expect(Object.fromEntries(objects)).toEqual({ 'g/': '', 'g/x': 'x' })
+    expect(server.seen.findLast(r => r.method === 'PUT' && r.path === '/b/g/')!.headers).toMatchObject({ 'content-type': 'application/x-directory', 'x-amz-meta-a': 'b', 'content-length': '0' })
+  })
+  it('removes folders that a store still shows after their last file is gone, and nothing else', async () => {
+    const requests = async (o: ConnectOptions, path: string, shown: string[]) => {
+      const server = await mock(buckets, region('us-east-1'), plainBuckets, r => {
+        if (r.query.has('delete')) return { body: xml('<DeleteResult/>') }
+        const prefix = r.query.get('prefix') ?? ''
+        if (r.query.has('delimiter')) return { body: xml(`<ListBucketResult>${shown.filter(k => k.startsWith(prefix) && /^[^/]+\/$/.test(k.slice(prefix.length))).map(k => `<CommonPrefixes><Prefix>${k}</Prefix></CommonPrefixes>`).join('')}</ListBucketResult>`) }
+        if (r.query.has('list-type')) return { body: xml('<ListBucketResult/>') }
+        return r.method === 'HEAD' ? { status: shown.some(k => r.path.endsWith('/' + k)) ? 200 : 404 } : undefined
+      })
+      const s = await server.connect(o)
+      await s.features.delete!.run([folder(path)])
+      return server.seen.filter(r => r.method === 'DELETE' || r.method === 'POST').flatMap(r => [...r.body.toString().matchAll(/<Key>(.*?)<\/Key>/g)].map(m => m[1]))
+    }
+    expect(await requests({ descriptor: plain }, '/b/f', ['f/', 'f/a/', 'f/a/b/', 'g/'])).toEqual(['f/a/b/', 'f/a/', 'f/'])
+    // A needless deletion would leave a delete marker in buckets with versions.
+    expect(await requests({ descriptor: plain }, '/b/f', [])).toEqual([])
+    expect(await requests({}, '/one/f', [])).toEqual([])
+  })
   it('asks before it deletes a bucket with old versions, and leaves everything alone when declined', async () => {
     const versions = xml('<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>a</Key><VersionId>2</VersionId><IsLatest>true</IsLatest></Version><Version><Key>a</Key><VersionId>1</VersionId><IsLatest>false</IsLatest></Version><DeleteMarker><Key>z</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></DeleteMarker></ListVersionsResult>')
     const handler: Handler = r => r.query.has('versioning') ? { body: xml('<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>') } : r.query.has('versions') ? { body: versions }
@@ -108,6 +157,38 @@ describe('S3 keeps data', () => {
       if (confirm) expect([...changes[0]!.body.toString().matchAll(/<Key>(.*?)<\/Key><VersionId>(.*?)</g)].map(m => [m[1], m[2]])).toEqual([['a', '2'], ['a', '1'], ['z', 'null']])
     }
   })
+  it('has every store verify the checksum of the caller', async () => {
+    const server = await mock(plainBuckets, r => r.method === 'PUT' ? r.headers['x-amz-content-sha256'] === createHash('sha256').update(r.body).digest('hex') ? {} : fail(400, 'XAmzContentSHA256Mismatch') : undefined)
+    const s = await server.connect({ descriptor: plain })
+    for (const size of [10, 2 * MIB]) {
+      const data = randomBytes(size)
+      const write = (hash: string) => s.features.write!(file('/b/a'), bufferStream(data), { size, checksum: { algorithm: s.features.checksumAlgorithm!, hash } })
+      await write(createHash('sha256').update(data).digest('hex'))
+      await expect(write('00'.repeat(32))).rejects.toMatchObject({ code: 'checksum-mismatch' })
+    }
+  })
+  it('passes on the checksum that Amazon calculates for the whole file', async () => {
+    let type = 'FULL_OBJECT'
+    const server = await mock(buckets, region('us-east-1'), r => r.query.has('uploadId') ? { body: xml(`<CompleteMultipartUploadResult><ETag>"x-1"</ETag><ChecksumCRC64NVME>AQIDBAUGBwg=</ChecksumCRC64NVME><ChecksumType>${type}</ChecksumType></CompleteMultipartUploadResult>`) } : undefined)
+    const s = await server.connect()
+    const complete = async () => (await s.features.multipart!.complete({ id: 'u', file: file('/one/a') }, [{ number: 1, size: 5, etag: 'x' }])).attributes.checksum
+    expect(await complete()).toEqual({ algorithm: 'crc64nvme', hash: '0102030405060708' })
+    type = 'COMPOSITE'
+    expect(await complete()).toBeUndefined()
+  })
+  it('continues listings of old servers in the order of the server', async () => {
+    // UTF-8 sorts U+FF5E before U+1F986, UTF-16 the other way round.
+    const keys = ['\uff5e', '\u{1f986}', '\u{1f987}']
+    const bytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b))
+    const server = await mock(plainBuckets, r => {
+      const rest = keys.filter(k => bytes(k, r.query.get('marker') ?? '') > 0)
+      return { body: xml(`<ListBucketResult><IsTruncated>${rest.length > 2}</IsTruncated>${rest.slice(0, 2).map((k, i) => !i ? `<CommonPrefixes><Prefix>${k}/</Prefix></CommonPrefixes>` : `<Contents><Key>${k}</Key></Contents>`).join('')}</ListBucketResult>`) }
+    })
+    const s = await server.connect({ descriptor: plain })
+    const names = (await listAll(s, volume('/b'))).map(i => i.name)
+    expect(names).toHaveLength(new Set(names).size)
+    expect(names.sort()).toEqual([...keys].sort())
+  })
   it('returns exactly the range that was asked for', async () => {
     const answers: Record<string, Answer> = {
       '/b/ignored': { body: '0123456789' }, '/b/other': { status: 206, headers: { 'content-range': 'bytes 0-2/10' }, body: '012' }, '/b/good': { status: 206, headers: { 'content-range': 'bytes 4-6/10' }, body: '456' },
@@ -120,6 +201,33 @@ describe('S3 keeps data', () => {
     await expect(read('/b/ignored', 4)).rejects.toMatchObject({ code: 'unsupported' })
     await expect(read('/b/other', 4, 3)).rejects.toMatchObject({ code: 'interoperability' })
   })
+  it('changes nothing when the folder to move does not exist', async () => {
+    const server = await mock(plainBuckets, r => r.query.has('delimiter') || r.method === 'HEAD' ? { body: xml('<ListBucketResult/>') } : r.query.has('list-type') ? { body: xml('<ListBucketResult/>') } : { status: 204 })
+    const s = await server.connect({ descriptor: plain })
+    await expect(s.features.move!.run(folder('/b/none'), folder('/b/new'))).rejects.toMatchObject({ code: 'not-found' })
+    expect(server.seen.filter(r => r.method === 'DELETE' || r.method === 'POST')).toEqual([])
+  })
+  it('returns to host names of buckets after an outage of the name service', async () => {
+    let offline = false
+    const server = await mock(plainBuckets, r => r.path === '/b/a' || r.path === '/a' ? { body: 'x' } : undefined)
+    const s = await server.connect({ descriptor: { ...plain, defaultHostname: 's3.store.example' }, unresolved: { test: () => offline } as unknown as RegExp })
+    offline = true
+    await server.drop()
+    await expect(s.features.read(file('/bbb/a'))).rejects.toMatchObject({ code: 'resolve-failed' })
+    offline = false
+    await readAll(await s.features.read(file('/bbb/a')))
+    expect(server.seen.at(-1)).toMatchObject({ path: '/a', host: expect.stringMatching(/^bbb\.s3\.store\.example/) })
+  })
+  it('keeps the protection of a file whose metadata change', async () => {
+    let hold = 'ON'
+    const server = await mock(...[buckets, region('us-east-1')], r => r.method === 'HEAD' ? { headers: { 'content-length': '1', 'x-amz-object-lock-mode': 'GOVERNANCE', 'x-amz-object-lock-retain-until-date': '2030-01-01T00:00:00Z', 'x-amz-object-lock-legal-hold': hold } } : r.headers['x-amz-copy-source'] ? { body: xml('<CopyObjectResult/>') } : undefined)
+    const s = await server.connect()
+    const sent = async () => { await s.features.metadata!.set(file('/one/a'), { a: 'b' }); const { headers } = server.seen.findLast(r => r.method === 'PUT')!; return [headers['x-amz-object-lock-mode'], headers['x-amz-object-lock-legal-hold']] }
+    expect(await sent()).toEqual(['GOVERNANCE', 'ON'])
+    // Naming this needs a permission of its own, although it changes nothing.
+    hold = 'OFF'
+    expect(await sent()).toEqual(['GOVERNANCE', undefined])
+  })
   it('goes on after empty pages before it says that a folder is missing', async () => {
     const server = await mock(plainBuckets, r => r.method === 'HEAD' ? { status: 404 } : r.path === '/b' && r.query.has('list-type') ? { body: xml(r.query.has('continuation-token')
       ? '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>f/x</Key></Contents></ListBucketResult>' : '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken></ListBucketResult>') } : undefined)
@@ -130,7 +238,7 @@ describe('S3 keeps data', () => {
   it('names MD5 checksums of parts, so that parts of another version of a file are noticed', async () => {
     const etag = '0cc175b9c0f1b6a831c399e269772661'
     let encrypted = false
-    const server = await mock(plainBuckets, r => r.query.has('uploads') ? { headers: encrypted ? { 'x-amz-server-side-encryption': 'aws:kms' } : {}, body: xml('<R><UploadId>u</UploadId></R>') }
+    const server = await mock(plainBuckets, r => r.query.has('uploads') ? { headers: (encrypted ? { 'x-amz-server-side-encryption': 'aws:kms' } : {}) as Record<string, string>, body: xml('<R><UploadId>u</UploadId></R>') }
       : r.query.has('uploadId') ? { body: xml(`<ListPartsResult><Part><PartNumber>1</PartNumber><Size>5</Size><ETag>"${etag}"</ETag></Part></ListPartsResult>`) } : undefined)
     const s = await server.connect({ descriptor: plain })
     const mp = s.features.multipart!
@@ -227,6 +335,38 @@ describe('S3 protects credentials', () => {
       await expect(s.features.delete!.run([file('/b/a')])).rejects.toMatchObject({ code: 'interoperability' })
       expect(server.seen.slice(before).every(r => r.host.startsWith('s3.fra.store.example'))).toBe(true)
     }
+  })
+  it('repeats the same request on the other host, whatever address the redirect names', async () => {
+    let answer: Answer = {}
+    const server = await mock(r => r.host.startsWith('s3.fra.store.example') && r.path !== '/' ? answer : undefined, plainBuckets, r => r.method === 'GET' ? { body: xml('<AccessControlPolicy><Owner><ID>me</ID></Owner></AccessControlPolicy>') } : { status: 204 })
+    const s = await server.connect({ descriptor: { ...plain, defaultHostname: 's3.fra.store.example' }, options: { 's3.bucket.virtualhost.disable': 'true' } })
+    const last = () => { const r = server.seen.at(-1)!; return [r.method, r.host.replace(/:\d+$/, ''), r.path, r.query.toString()] }
+    // Without its query the first request would replace the file, and the second would delete the current version.
+    answer = redirect('http://s3.ams.store.example/b/a')
+    await s.features.acl!.set(file('/b/a'), { entries: [], canned: 'private' })
+    expect(last()).toEqual(['PUT', 's3.ams.store.example', '/b/a', 'acl='])
+    await s.features.delete!.run([{ ...file('/b/a'), versionId: 'v1' }])
+    expect(last()).toEqual(['DELETE', 's3.ams.store.example', '/b/a', 'versionId=v1'])
+    // The name of the bucket moves from the path to the host.
+    answer = fail(307, 'TemporaryRedirect', '<Endpoint>b.s3.ams.store.example</Endpoint>')
+    await s.features.delete!.run([file('/b/a')])
+    expect(last()).toEqual(['DELETE', 'b.s3.ams.store.example', '/a', ''])
+  })
+  it('renews credentials also when the rejected upload cannot be repeated', async () => {
+    const used: string[] = []
+    let token = 'old'
+    class Renewing extends S3Session {
+      protected override login(): AwsLogin { return { interactive: false, prompt: { title: '', fields: {} }, complete: () => true, provider: () => ({ get: async () => ({ accessKeyId: 'A', secretAccessKey: 'x', sessionToken: token }), invalidate: c => { used.push(c!.sessionToken!); token = 'new' } }) } }
+    }
+    const server = await mock(plainBuckets, r => r.method === 'PUT' ? r.headers['x-amz-security-token'] === 'old' ? fail(400, 'ExpiredToken') : {} : undefined)
+    const { session, context } = server.session({ descriptor: plain, options: { 's3.upload.expect-continue': 'false' } })
+    const s = new Renewing(session.host, plain, context)
+    cleanup.push(() => s.close())
+    await s.connect()
+    const write = () => s.features.write!(file('/b/a'), bufferStream(Buffer.alloc(2 * MIB)), { size: 2 * MIB })
+    await expect(write()).rejects.toMatchObject({ code: 'expired-token' })
+    await write()
+    expect(used).toEqual(['old'])
   })
   it('stays within Amazon S3 when Amazon redirects', async () => {
     let target = ''
@@ -330,6 +470,7 @@ describe('S3 details of Amazon', () => {
     const server = await mock(...amazon, r => r.path !== '/a' ? undefined : r.headers['x-amz-checksum-mode'] ? { status: 403 } : r.method === 'HEAD' ? { headers: { 'content-length': '7' } } : fail(403, 'AccessDenied'))
     const s = await server.connect()
     expect((await s.features.stat(file('/one/a'))).attributes.size).toBe(7)
+    expect(await s.features.checksum!(file('/one/a'))).toBeUndefined()
   })
   it('signs links to buckets that charge the requester accordingly', async () => {
     const server = await mock(...amazon, r => r.path === '/a' ? { headers: { 'x-amz-request-charged': 'requester' }, body: 'x' } : undefined)
@@ -359,6 +500,22 @@ describe('S3 details of Amazon', () => {
     expect(server.seen.at(-1)!.headers['x-amz-transition-default-minimum-object-size']).toBe('varies_by_storage_class')
     expect(stored.match(/<Rule>/g)).toHaveLength(2)
     expect(stored.match(/<ID>UploadDuck<\/ID>/g)).toHaveLength(1)
+  })
+  it('changes only what was asked for in the settings for access logs', async () => {
+    const others = '<TargetGrants><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AuthenticatedUsers</URI></Grantee><Permission>READ</Permission></Grant></TargetGrants><TargetObjectKeyFormat><PartitionedPrefix><PartitionDateSource>EventTime</PartitionDateSource></PartitionedPrefix></TargetObjectKeyFormat>'
+    const server = await mock(...amazon, r => !r.query.has('logging') ? undefined : r.method === 'PUT' ? {} : { body: xml(`<BucketLoggingStatus xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LoggingEnabled><TargetBucket>logs</TargetBucket><TargetPrefix/>${others}</LoggingEnabled></BucketLoggingStatus>`) })
+    const { logging } = (await server.connect()).features
+    const current = await logging!.get(volume('/one'))
+    expect(current).toEqual({ enabled: true, target: 'logs', prefix: '' })
+    const sent = () => server.seen.at(-1)!.body.toString()
+    await logging!.set(volume('/one'), { ...current, target: 'other' })
+    expect(sent()).toContain('<TargetBucket>other</TargetBucket><TargetPrefix></TargetPrefix><TargetGrants>')
+    expect(sent()).toContain('xsi:type="Group"><URI>http://acs.amazonaws.com/groups/global/AuthenticatedUsers</URI>')
+    expect(sent()).toContain('<PartitionDateSource>EventTime</PartitionDateSource>')
+    await logging!.set(volume('/one'), { enabled: true, target: 'logs' })
+    expect(sent()).toContain('<TargetPrefix>logs/</TargetPrefix>')
+    await logging!.set(volume('/one'), { enabled: false })
+    expect(sent()).not.toContain('LoggingEnabled')
   })
   it('restores files from the archive tiers of Intelligent-Tiering', async () => {
     let storageClass = 'INTELLIGENT_TIERING'
@@ -401,6 +558,17 @@ describe('S3 properties of folders and buckets', () => {
     await s.features.acl!.set(folder('/b/f'), { entries: [{ kind: 'owner', identifier: '', role: 'FULL_CONTROL' }] })
     await expect(s.features.metadata!.set(file('/b/f'), { a: 'b' })).rejects.toMatchObject({ code: 'not-found' })
     expect(s.features.storageClass!.options(volume('/b'))).toEqual([])
+  })
+  it('shares files with a canned ACL where that means the same, and keeps other grants', async () => {
+    let grants = '<Grant><Grantee><ID>me</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant>'
+    const server = await mock(plainBuckets, r => !r.query.has('acl') ? undefined : r.method === 'PUT' ? {} : { body: xml(`<AccessControlPolicy><Owner><ID>me</ID></Owner><AccessControlList>${grants}</AccessControlList></AccessControlPolicy>`) })
+    const s = await server.connect({ descriptor: plain })
+    await s.features.share!.download!.create(file('/b/x'))
+    expect([server.seen.at(-1)!.headers['x-amz-acl'], server.seen.at(-1)!.body.length]).toEqual(['public-read', 0])
+    grants += '<Grant><Grantee><ID>friend</ID></Grantee><Permission>READ</Permission></Grant>'
+    await s.features.share!.download!.create(file('/b/x'))
+    expect(server.seen.at(-1)!.headers['x-amz-acl']).toBeUndefined()
+    expect(server.seen.at(-1)!.body.toString()).toMatch(/friend.*AllUsers/)
   })
   it('refuses files that no number of parts can hold', async () => {
     const s = await (await mock(plainBuckets)).connect({ descriptor: plain })

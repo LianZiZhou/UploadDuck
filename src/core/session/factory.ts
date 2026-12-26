@@ -83,7 +83,7 @@ export function createSessionFactory(o: SessionFactoryOptions): SessionServices 
           ...login,
           // Protocols also file other secrets under modified copies of the host; only the real login concerns the bookmark.
           succeeded: async (h, d, c) => { await login.succeeded(h, d, c); if (h === host) o.onLogin?.(host, publicPart(c)) },
-          confirm: async (title, message, choice) => choice?.suppressKey && !options.getBoolean(choice.suppressKey, true) ? true : login.confirm(title, message, choice),
+          confirm: async (title, message, choice) => choice?.suppressKey && !choice.cautious && !options.getBoolean(choice.suppressKey, true) ? true : login.confirm(title, message, choice),
         } satisfies SessionContext['login'],
         ...overrides,
       }

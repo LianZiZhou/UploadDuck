@@ -73,7 +73,7 @@ export async function startCloud(o: CloudOptions) {
   // wsgidav cannot lock below mounts whose name needs encoding, so it gets plain names, one per folder.
   const dirs = [...new Set(mounts.map(m => m.dir))]
   const inner = (m: Mount) => `/m${dirs.indexOf(m.dir)}`
-  const dav = await startWsgidav(work, Object.fromEntries(dirs.map((dir, i) => [`/m${i}`, dir])))
+  const dav = await startWsgidav(Object.fromEntries(dirs.map((dir, i) => [`/m${i}`, dir])))
 
   const log: Logged[] = []
   const metas = new Map<string, Meta>()
@@ -95,7 +95,7 @@ export async function startCloud(o: CloudOptions) {
       ...(o.kind === 'owncloud' && { privateLinks: true }),
       ...(o.kind === 'ocis' && { tus_support: { version: '1.0.0', resumable: '1.0.0', extension: 'creation,creation-with-upload,checksum,expiration', max_chunk_size: 0, http_method_override: '' } }),
     },
-    files_sharing: { api_enabled: true, public: { enabled: true, upload: true, password: { enforced: false } } },
+    files_sharing: { api_enabled: true, public: { enabled: true, upload: true, password: { enforced: false } }, ...(o.kind === 'ocis' && { search_min_length: 3 }) },
     ...(o.kind === 'owncloud' && { checksums: { supportedTypes: ['SHA1'], preferredUploadType: 'SHA1' } }),
     ...(o.kind === 'ocis' && { checksums: { supportedTypes: ['sha1', 'md5', 'adler32'], preferredUploadType: 'sha1' }, spaces: { version: '1.0.0', enabled: true, projects: true, share_jail: true } }),
   }
@@ -508,11 +508,17 @@ export async function startCloud(o: CloudOptions) {
     if (path === 'apps/files_sharing/api/v1/sharees') {
       if (o.kind === 'ocis' && !url.searchParams.get('search')) return ocs(res, 400, 'search must not be empty')
       if (!['file', 'folder'].includes(url.searchParams.get('itemType') ?? '')) return ocs(res, 400, 'Missing itemType')
-      return ocs(res, 200, 'OK', {
-        exact: { users: [], groups: [], remotes: [] }, lookupEnabled: false,
+      const term = (url.searchParams.get('search') ?? '').toLowerCase()
+      const known = {
         users: [{ label: 'Bob Brown', shareWithDisplayNameUnique: 'bob@example.net', value: { shareType: 0, shareWith: 'bob' } }],
         groups: [{ label: 'Staff', value: { shareType: 1, shareWith: 'staff' } }], emails: [{ label: 'carol@example.org', value: { shareType: 4, shareWith: 'carol@example.org' } }],
-      })
+      }
+      // Complete names and addresses are listed apart from those that only contain the term.
+      const pick = (exact: boolean) => Object.fromEntries(Object.entries(known).map(([kind, list]) => [kind, list.filter(e => {
+        const texts = [e.label, e.value.shareWith, 'shareWithDisplayNameUnique' in e ? String(e.shareWithDisplayNameUnique) : ''].map(t => t.toLowerCase())
+        return texts.includes(term) === exact && texts.some(t => t.includes(term))
+      })]))
+      return ocs(res, 200, 'OK', { exact: { ...pick(term !== ''), ...(term === '' && { users: [], groups: [], emails: [] }) }, lookupEnabled: false, ...(term === '' ? known : pick(false)) })
     }
     const id = /^apps\/files_sharing\/api\/v1\/shares(?:\/(\d+))?$/.exec(path)
     if (!id) return ocs(res, 998, 'Invalid query, please check the syntax.')

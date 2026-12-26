@@ -95,15 +95,19 @@ export async function enter(entrance: Entrance, login: Login): Promise<Admission
   return admit(next, token)
 }
 
+/** The zone of the server. */
+export async function zoneOf(connection: IrodsConnection, signal?: AbortSignal): Promise<string> {
+  return textOf((await connection.call('GET_MISC_SVR_INFO', '', { signal })).body, 'rodsZone')
+}
+
 /** Asks the server for its zone, which it tells before authentication. */
 export async function discoverZone({ context, host, port, config }: Entrance, user: string, signal?: AbortSignal): Promise<string> {
   const connection = await IrodsConnection.open(context, { host, port, user, userZone: '' }, config, config.policy, signal)
   try {
-    const { body } = await connection.call('GET_MISC_SVR_INFO', '', { signal })
-    const zone = textOf(body, 'rodsZone')
+    const zone = await zoneOf(connection, signal)
     if (zone) return zone
   } finally {
     await connection.close()
   }
-  throw new BackendError('invalid-argument', 'Specify the iRODS zone as region of the profile or as part of the user name (user#zone)')
+  throw new BackendError('invalid-argument', 'The server does not tell its zone. Enter it in the settings of the bookmark.')
 }

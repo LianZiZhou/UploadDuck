@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { accessSync, constants } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { addAbortSignal } from 'node:stream'
 import type { AppPaths, Credentials, CredentialStore, CustomVersioning, Host, Logger, PreferenceStore, ProfileRegistry, ProtocolDescriptor, SyncAction, TranscriptListener } from '../core/contracts/index.ts'
 import { createBookmarks } from '../core/bookmarks/index.ts'
@@ -95,8 +97,10 @@ export async function createContext(options: Options, { env, signal, terminal, s
       const profile = options.profile === undefined ? undefined : await descriptorOf(profiles, options.profile)
       const targets = urls.map(url => parseTarget(url, { profiles, preferences, bookmarks: collection.list(), ...(profile && { descriptor: profile }), ...(options.username !== undefined && { username: options.username }) }))
       if (!options.quiet && (options.password !== undefined || targets.some(t => t.password))) terminal.message('Warning: other users of this computer can see a password on the command line. UDUCK_PASSWORD and --password-stdin are safer.')
-      // The password belongs to the user name of the command line, else to the first server. It is never sent to another one.
-      const owner = options.username === undefined ? 0 : Math.max(0, targets.findIndex(t => !t.named))
+      // A password is never sent to another server than the one it is for: the one that --username applies to, else the first. The local disk is none.
+      const second = env.UDUCK_TARGET_PASSWORD, remote = targets.map(t => t.descriptor.category !== 'local')
+      const nameless = options.username === undefined ? -1 : targets.findIndex((t, i) => remote[i] && !t.named)
+      const owner = second !== undefined ? 0 : nameless >= 0 ? nameless : Math.max(0, remote.indexOf(true))
       const password = options.password ?? (options.passwordStdin ? await readPassword(terminal, signal) : undefined) ?? env.UDUCK_PASSWORD
       const opened: Opened[] = []
       for (const [i, target] of targets.entries()) {
@@ -108,7 +112,7 @@ export async function createContext(options: Options, { env, signal, terminal, s
         if (options.region !== undefined) host.region = options.region
         if (options.identity !== undefined) applyIdentity(host, descriptor, options.identity, targets.length === 1)
         if (Object.keys(changed).length) host.custom = { ...host.custom, ...changed }
-        const secret = target.password ?? (i === owner ? password : env.UDUCK_TARGET_PASSWORD)
+        const secret = target.password ?? (i === owner ? password : i === 1 ? second : undefined)
         const passphrase = env.UDUCK_PASSPHRASE
         const initial: Credentials | undefined = secret === undefined && passphrase === undefined ? undefined : {
           ...(host.username !== undefined && { username: host.username }), ...(secret !== undefined && { password: secret }),
@@ -142,8 +146,11 @@ async function descriptorOf(profiles: ProfileRegistry, path: string): Promise<Pr
 }
 
 function applyIdentity(host: Host, descriptor: ProtocolDescriptor, path: string, only: boolean): void {
-  if (descriptor.identityConfigurable) host.identityFile = path
-  else if (descriptor.certificateConfigurable) host.clientCertificate = path
+  if (descriptor.identityConfigurable) {
+    // The login would silently go on without it.
+    accessSync(path.replace(/^~(?=$|[\\/])/, homedir()), constants.R_OK)
+    host.identityFile = path
+  } else if (descriptor.certificateConfigurable) host.clientCertificate = path
   // The other server of a copy may be the one it is meant for.
   else if (only) throw new UsageError(`${descriptor.name} does not use private keys: --identity has no meaning`)
 }
@@ -156,5 +163,6 @@ async function readPassword(terminal: Terminal, signal: AbortSignal): Promise<st
     text += chunk
     if (text.includes('\n')) break
   }
-  return text.replace(/\r?\n[\s\S]*$/, '')
+  // Windows PowerShell may put a byte order mark in front.
+  return text.replace(/^\ufeff|\r?\n[\s\S]*$/g, '')
 }

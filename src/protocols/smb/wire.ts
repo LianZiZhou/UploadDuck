@@ -1,8 +1,9 @@
 const EPOCH = 116444736000000000n
 
-/** Epoch milliseconds to 100 ns intervals since 1601. */
+/** Epoch milliseconds to 100 ns intervals since 1601. Earlier times cannot be expressed, and 0 means none. */
 export function toFileTime(ms: number): bigint {
-  return BigInt(Math.round(ms)) * 10000n + EPOCH
+  const time = BigInt(Math.round(ms)) * 10000n + EPOCH
+  return time > 0n ? time : 1n
 }
 
 /** Undefined for the special values 0 and -1. */

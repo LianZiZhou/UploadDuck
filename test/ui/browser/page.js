@@ -86,6 +86,15 @@
     equal('rename', called('files.rename').at(-1)?.[2], 'robots.bak')
     equal('focus returns to the list', !!document.activeElement.closest('.ub-list'), true)
   }
+  // With the option switched off Enter opens
+  await window.duck.engine.call('prefs.set', 'browser.enterkey.rename', 'false')
+  await click(label('css'))
+  await press('Enter')
+  await until('Enter opens the folder', () => path() === `${HOME}/css`)
+  equal('Enter does not rename', !!$('.k-rename'), false)
+  await press('Backspace')
+  await until('back from the folder', () => path() === HOME)
+  await window.duck.engine.call('prefs.set', 'browser.enterkey.rename', 'true')
 
   // Keyboard navigation
   await click(label('images'))
@@ -138,6 +147,11 @@
   await until('quick connect', () => called('browser.connect').at(-1)?.[1].hostname === 'ftp.example.org')
   await until('unencrypted connection is marked', () => document.title.startsWith('Public Mirror'))
 
+  // Font size of the list, and Enter that opens instead of renaming
+  await window.duck.engine.call('prefs.set', 'browser.font.size', '18')
+  await until('font size', () => $('.ub-list') && getComputedStyle($('.ub-list')).fontSize === '18px')
+  await window.duck.engine.call('prefs.set', 'browser.font.size', '11')
+
   // Bookmarks: reorder by dragging, import dropped address
   await press('b', { ctrlKey: true })
   await until('bookmarks', () => row('Backups'))
@@ -147,5 +161,46 @@
   url.setData('text/uri-list', 'ftp://files.example.org/pub')
   await drop(url, $('.ub-list .k-list-scroll'))
   await until('dropped address', () => called('bookmarks.save').at(-1)?.[0].hostname === 'files.example.org')
+
+  // Icons of web sites replace those of the protocol
+  const DOT = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+  window.duck.engine.call = (original => (m, ...a) => m === 'bookmarks.favicon' ? Promise.resolve(DOT) : original(m, ...a))(window.duck.engine.call)
+  const hosts = await window.duck.engine.call('bookmarks.list', 'bookmarks')
+  await window.duck.engine.call('bookmarks.save', { ...hosts.find(h => h.nickname === 'Backups'), webUrl: 'https://www.example.net/' })
+  await until('web site icon', () => $('.ub-favicon img', row('Backups'))?.naturalWidth === 1)
+  equal('one icon only', $$('.ub-favicon').length, 1)
+  await window.duck.engine.call('prefs.set', 'bookmark.favicon.download', 'false')
+  await until('web site icons switched off', () => !$('.ub-favicon'))
+
+  // Names in the list: the extension stays visible, nothing is reordered, a clipped name has a tip
+  await press('b', { ctrlKey: true })
+  await until('files again', () => row('index.html'))
+  const long = 'invoice.pdf' + ' '.repeat(60) + 'x'.repeat(150) + '.exe', spoofed = 'photo\u202egpj.exe'
+  for (const name of [long, spoofed]) await window.duck.engine.call('files.touch', 'mock', { path: HOME, type: 'directory' }, name)
+  window.duck.engine.emit('browser.reload', { browser: 'mock', directories: [HOME] })
+  await until('new names', () => row('invoice') && row('photo\ufffd'))
+  const cell = $('.k-first', row('invoice')).getBoundingClientRect(), extension = $('.k-extension', row('invoice')).getBoundingClientRect()
+  equal('extension of a long name', [$('.k-extension', row('invoice')).textContent, extension.width > 10, extension.right <= cell.right + 1], ['.exe', true, true])
+  equal('spoofed name', label('photo').textContent, 'photo\ufffdgpj.exe')
+  for (const direction of ['rtl', 'ltr']) {
+    document.documentElement.dir = direction
+    await wait(50)
+    const [name, end] = ['.k-name', '.k-extension'].map(s => $(s, row('index.html')).getBoundingClientRect())
+    equal('the extension is at the end of the name, ' + direction, end.left >= name.right - 1, true)
+  }
+
+  // The list changes while its menu is open: the command still belongs to the file it was opened for
+  await click(label('index.html'))
+  label('index.html').dispatchEvent(new PointerEvent('contextmenu', { ...at(label('index.html')), button: 2, pointerType: 'mouse' }))
+  await until('context menu', () => $('.k-menu [data-id="file.delete"]'))
+  for (const step of [{ clientX: 1 }, { clientX: 30 }]) mouse($('.k-menu [data-id="file.delete"]'), 'mousemove', step)
+  await window.duck.engine.call('files.delete', 'mock', [{ path: HOME + '/about.html', type: 'file' }])
+  await until('list without the other file', () => !row('about.html'))
+  mouse($('.k-menu [data-id="file.delete"]'), 'mousedown'); mouse($('.k-menu [data-id="file.delete"]'), 'mouseup')
+  if (await until('deleting asks', () => button('Delete'))) {
+    equal('question names the file', /\u2022 (.*?)(?=Do not ask|$)/.exec($('.k-message').textContent)?.[1], 'index.html')
+    equal('Cancel is the default', document.activeElement.textContent, 'Cancel')
+    await press('Escape')
+  }
   return failures
 })()

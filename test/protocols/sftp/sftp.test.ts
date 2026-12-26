@@ -48,7 +48,9 @@ describe('SFTP client', () => {
     await expect(client.remove(path)).rejects.toMatchObject({ code })
   })
   it('survives incomplete packets', async () => {
-    const client = await SftpClient.start(channel(() => string(uint8(101))), 1000)
+    // Later than the request, as an exception would not reach anybody then.
+    const stream = channel(() => { setTimeout(() => stream.push(string(uint8(101))), 10); return undefined })
+    const client = await SftpClient.start(stream, 1000)
     await expect(client.remove(path)).rejects.toMatchObject({ code: 'interoperability' })
   })
   it('takes an empty list of names for the end of the folder', async () => {

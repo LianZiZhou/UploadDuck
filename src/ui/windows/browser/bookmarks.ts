@@ -77,14 +77,19 @@ export function createBookmarks({ duck: { engine, shell }, prefs, ui, session, o
     async remove(source: BookmarkSource, hosts: Host[]) {
       const history = source === 'history'
       const { ok } = await ui.confirm({
-        title: history ? t('Delete History') : t('Delete Bookmark'), icon: 'question', ok: t('Delete'), dangerous: !history,
+        title: history ? t('Delete History') : t('Delete Bookmark'), icon: 'question', ok: t('&Delete'), dangerous: !history,
         message: history ? t('Do you want to delete the selected entries?') : t('Do you want to delete the selected bookmarks?'), detail: nameList(hosts.map(h => ({ name: title(h) }))),
       })
       if (ok) await engine.call('bookmarks.remove', source, hosts.map(h => h.uuid))
     },
     async sort(by: 'nickname' | 'hostname' | 'protocol') { await engine.call('bookmarks.sort', by); await load('bookmarks') },
-    async importDialog() {
-      const choice = await ui.importBookmarks(await engine.call('bookmarks.importers'))
+    /** For the first start: says nothing unless there is something to import. */
+    async offerImport() {
+      const importers = await engine.call('bookmarks.importers')
+      if (importers.some(i => i.found)) await bookmarks.importFrom(await ui.importBookmarks(importers))
+    },
+    async importDialog() { await bookmarks.importFrom(await ui.importBookmarks(await engine.call('bookmarks.importers'))) },
+    async importFrom(choice: Awaited<ReturnType<Ui['importBookmarks']>>) {
       if (!choice) return
       if (choice.files) {
         const paths = await shell.call('dialog.open', { title: t('Import Bookmarks'), files: true, multiple: true, filters: [{ name: t('Bookmarks'), extensions: ['duck'] }] })

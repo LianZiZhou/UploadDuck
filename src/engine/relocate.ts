@@ -62,7 +62,7 @@ async function findExisting({ remote, prompts, caseSensitive, replace }: Place, 
  * Moves or copies files and folders within one server. Asks before anything is replaced or leaves a vault decrypted; whole
  * vaults that are moved stay encrypted and are locked at their new place. `onDone` learns about every finished item.
  */
-export async function relocate(place: Place, how: 'move' | 'copy', items: Crossing[], onDone?: (source: RemoteItem, target: RemoteItem) => void): Promise<RemoteItem[]> {
+export async function relocate(place: Place, how: 'move' | 'copy', items: Crossing[], onDone?: (source: RemoteItem, target: RemoteItem, asStored: boolean) => void): Promise<RemoteItem[]> {
   checkCrossings(items, place.caseSensitive)
   const { remote, vaults, prompts } = place
   const stored = await crossVaults(items, vaults, vaults, {
@@ -71,6 +71,10 @@ export async function relocate(place: Place, how: 'move' | 'copy', items: Crossi
     settled: ({ source, target }) => (how === 'move' && vaults.service.find(source.path) !== undefined) || isServerSide(remote, how, source, target),
   })
   const { existing, same } = await findExisting(place, items)
+  for (const { target: { path } } of existing) {
+    const vault = vaults.service.list().find(v => v.directory.path === path || isDescendant(v.directory.path, path))
+    if (vault) throw new BackendError('conflict', `The vault ${basename(vault.directory.path)} cannot be replaced. Delete it first`, { path: vault.directory.path })
+  }
   const done: RemoteItem[] = []
   for (const item of items) {
     const { target } = item
@@ -81,15 +85,15 @@ export async function relocate(place: Place, how: 'move' | 'copy', items: Crossi
       await copyTree(at, source, target, existing.has(item))
     } else {
       try { await moveTree(at, source, target, { overwrite: existing.has(item), same: same.has(item) }) } catch (e) {
-        // A part of the vault may be at the new place already.
-        if (vaults.within([source.path]).length) vaults.forget(source.path)
+        // A part of a vault may be at the new place already. Locked, it stays protected until it is opened again.
+        for (const vault of vaults.within([source.path])) vaults.lock({ path: vault, type: 'directory' })
         throw e
       }
       if (isFolder(source)) { if (stored.has(item)) await vaults.moved(source.path, target.path); else vaults.forget(source.path) }
     }
     const result = await statItem(remote, target)
     done.push(result)
-    onDone?.(source, result)
+    onDone?.(source, result, stored.has(item))
   }
   return done
 }

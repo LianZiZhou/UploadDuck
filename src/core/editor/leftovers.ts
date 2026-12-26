@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
 import { readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { uptime } from 'node:os'
 import { dirname, join } from 'node:path'
 import { hashStream } from '../util/streams.ts'
 
@@ -8,11 +9,12 @@ const KEEP_MS = 30 * 86_400_000
  * Describes a working copy, so that a later run can tell whether it holds changes that never reached the server. Without a
  * hash the download has not been finished.
  */
-interface Record { pid: number; file: string; hash: string }
+interface Record { pid: number; file: string; hash: string; /** When the user was told about the changes for the first time. */ reported?: number }
 
-export async function writeRecord(folder: string, file: string, hash = ''): Promise<void> {
+export function writeRecord(folder: string, file: string, hash = ''): Promise<void> { return save(folder, { pid: process.pid, file, hash }) }
+async function save(folder: string, record: Record): Promise<void> {
   const next = folder + '.json.tmp'
-  await writeFile(next, JSON.stringify({ pid: process.pid, file, hash } satisfies Record), { mode: 0o600 })
+  await writeFile(next, JSON.stringify(record), { mode: 0o600 })
   await rename(next, folder + '.json')
 }
 
@@ -33,9 +35,11 @@ export async function removeLeftovers(temp: string, onRecovered?: (path: string)
   for (const name of folders) {
     const folder = join(temp, name)
     const record = await readRecord(folder)
-    if (record && record.pid !== process.pid && isRunning(record.pid)) continue
-    const unsent = await findUnsent(folder, record)
-    if (unsent === undefined) { await removeWorkingCopy(folder); continue }
+    if (record && record.pid !== process.pid && isRunning(record.pid) && !await isFromEarlierBoot(folder)) continue
+    const unsent = await findUnsent(folder, record), reported = record?.reported ?? Date.now()
+    if (unsent === undefined || Date.now() - reported > KEEP_MS) { await removeWorkingCopy(folder); continue }
+    // The time counts from the first report: nothing disappears before the user has heard of it.
+    if (!record?.reported) await save(folder, { pid: 0, file: unsent, hash: record?.hash ?? 'unknown', reported }).catch(() => undefined)
     for (const suffix of ['.download', '.snapshot']) await rm(folder + suffix, { force: true }).catch(() => undefined)
     onRecovered?.(unsent)
   }
@@ -55,11 +59,18 @@ async function findUnsent(folder: string, record: Record | undefined): Promise<s
   const file = record?.file ?? (await readdir(folder, { withFileTypes: true }).catch(() => [])).filter(e => e.isFile()).map(e => join(folder, e.name))[0]
   if (file === undefined) return undefined
   try {
-    if (Date.now() - (await stat(file)).mtimeMs > KEEP_MS) return undefined
+    await stat(file)
     return record && await hashStream(createReadStream(file), 'sha256') === record.hash ? undefined : file
   } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : file }
 }
 
+/** The number of the process is worth nothing then. */
+async function isFromEarlierBoot(folder: string): Promise<boolean> {
+  const written = (await stat(folder + '.json').catch(() => undefined))?.mtimeMs
+  return written !== undefined && written < Date.now() - uptime() * 1000 - 60_000
+}
+
 export function isRunning(pid: number): boolean {
+  if (!(pid > 0)) return false
   try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' }
 }

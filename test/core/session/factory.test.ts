@@ -59,7 +59,7 @@ describe('createSessionFactory', () => {
   })
   it('asks once for a pool and remembers the password for the scope only', async () => {
     const logins: [Host, string | undefined][] = []
-    const { sessions, attempts, preferences, log, credentials } = setup({ onLogin: (h, u) => logins.push([h, u]) })
+    const { sessions, attempts, preferences, log, credentials } = setup({ onLogin: (h, u) => logins.push([h, u.username]) })
     const answers = ['wrong', 'secret']
     const prompts = testPrompts({ login: async () => { await new Promise(r => setTimeout(r, 10)); return { username: 'jane', password: answers.shift()! } } })
     const factory = sessions.scoped({ prompts })
@@ -155,6 +155,17 @@ describe('createSessionFactory', () => {
     expect(prompts.asked).toHaveLength(0)
     expect(await ask(host)).toBe(true)
     expect(await ask(host)).toBe(true)
+    expect(prompts.asked).toHaveLength(1)
+  })
+  it('lets no bookmark or profile answer a question that can do harm', async () => {
+    const { sessions, prompts, preferences } = setup()
+    prompts.on.confirm = () => ({ ok: false })
+    const foreign = await sessions.context({ ...host, custom: { 'x.trust': 'false' } }, { ...descriptor, properties: { 'x.trust': 'false' } })
+    const ask = () => foreign.login.confirm('Trust', 'Go on?', { suppressKey: 'x.trust', cautious: true })
+    expect(await ask()).toBe(false)
+    expect(prompts.asked[0]).toMatchObject({ kind: 'confirm', cautious: true })
+    await preferences.set('x.trust', 'false')
+    expect(await ask()).toBe(true)
     expect(prompts.asked).toHaveLength(1)
   })
   it('provides a context whose OAuth service and transcript belong to the scope', async () => {

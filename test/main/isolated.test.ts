@@ -2,13 +2,14 @@ import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Page } from '@playwright/test'
-import { beforeAll, describe, expect, test } from 'vitest'
-import { attach, buildApp, electronPath, environment, ready } from './support/app.ts'
+import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { attach, buildApp, electronPath, environment, ready, removeApp } from './support/app.ts'
 
 // These run in a window station of their own: its clipboard and desktop are not those of the person at the computer.
 describe.runIf(process.platform === 'win32')('separate desktop', () => {
   let dir: string
   beforeAll(async () => { dir = await buildApp('isolated-test') }, 60_000)
+  afterAll(() => removeApp(dir), 30_000)
 
   async function run(name: string, env: Record<string, string>, body: (page: Page, home: string, ended: Promise<unknown>) => Promise<void>) {
     const home = join(dir, name)

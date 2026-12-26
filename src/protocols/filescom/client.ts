@@ -4,10 +4,12 @@ import { BackendError, httpStatusToCode } from '../../core/errors.ts'
 import type { BackendErrorCode } from '../../core/errors.ts'
 import { HttpClient } from '../../core/net/http.ts'
 import type { HttpRequest, HttpResponse } from '../../core/net/http.ts'
+import { untilAborted } from '../../core/session/gate.ts'
+import { runOnce } from '../../core/util/async.ts'
 
 /** Moving or deleting a large folder keeps a request open for a long time. */
 export const LONG_TIMEOUT = 600_000
-const LOGOUT_TIMEOUT = 5000
+const LOGOUT_TIMEOUT = 2000
 
 interface ErrorBody {
   /** `<family>/<name>`, the documented way to tell errors apart. */
@@ -40,14 +42,17 @@ class ApiError extends BackendError {
     const retryAfter = Number(response.header('retry-after') ?? NaN) * 1000
     super(TYPES[body.type] ?? FAMILIES[body.type.split('/')[0]!] ?? httpStatusToCode(response.status), body.error, { status: response.status, ...(Number.isFinite(retryAfter) && { retryAfter }) })
     this.type = body.type
-    this.data = body.data ?? {}
+    const host = response.header('x-files-host')
+    this.data = { ...(host && { host }), ...body.data }
   }
 }
+/** Machine readable `type` of an error, e.g. `not-found/file-upload-not-found`. */
+export const typeOf = (e: unknown): string | undefined => e instanceof ApiError ? e.type : undefined
 
 function apiError(response: HttpResponse, body: Buffer): BackendError | undefined {
   const text = body.toString('utf8')
   // Older servers answer in plain text when the site has to be reached through another region.
-  if (response.status === 403 && text.startsWith('You have connected to a URL')) return new ApiError(response, { type: 'not-authenticated/lockout-region-mismatch', error: text, data: { host: response.header('x-files-host') ?? '' } })
+  if (response.status === 403 && text.startsWith('You have connected to a URL')) return new ApiError(response, { type: 'not-authenticated/lockout-region-mismatch', error: text })
   try {
     const json = JSON.parse(text) as ErrorBody
     return typeof json.type === 'string' ? new ApiError(response, { ...json, type: json.type }) : undefined
@@ -62,12 +67,14 @@ type AskCode = (reason: string) => Promise<string>
 /** Access to the REST API of one site, authenticated with a session or an API key. */
 export class FilesClient {
   readonly http: HttpClient
+  readonly #context: SessionContext
   #origin: string
   #auth: { header: 'x-filesapi-auth' | 'x-filesapi-key'; value: string } | undefined
   #login: (() => Promise<void>) | undefined
   #renewing: Promise<void> | undefined
 
   constructor(host: Host, context: SessionContext) {
+    this.#context = context
     this.#origin = new URL(`https://${host.hostname}:${host.port}`).origin
     this.http = new HttpClient({
       context, mapError: apiError,
@@ -79,7 +86,8 @@ export class FilesClient {
 
   /** The path is relative to the API; all bodies are JSON and can be repeated. */
   async request(request: HttpRequest & { url: string }): Promise<HttpResponse> {
-    const send = () => this.http.request({ ...request, url: `${this.#origin}/api/rest/v1${request.url}`, headers: { accept: 'application/json', ...request.headers } })
+    // A prompt for a one-time password may be open, which does not end with the request.
+    const send = () => untilAborted(this.http.request({ ...request, url: `${this.#origin}/api/rest/v1${request.url}`, headers: { accept: 'application/json', ...request.headers } }), request.signal)
     try {
       return await send()
     } catch (e) {
@@ -93,18 +101,26 @@ export class FilesClient {
   async json<T>(request: HttpRequest & { url: string }): Promise<T> { return (await this.request(request)).json<T>() }
   async send(request: HttpRequest & { url: string }): Promise<void> { await (await this.request(request)).discard() }
 
+  /** For requests that must not be executed twice: when the answer gets lost, `check` finds out what `run` has done. */
+  once<T>(run: () => Promise<T>, check: () => Promise<T | undefined>, signal?: AbortSignal): Promise<T> {
+    return runOnce(run, check, { retries: this.#context.options.getNumber('connection.retry', 1), ...(signal && { signal }) })
+  }
+
   async login(credentials: Credentials, ask: AskCode, signal?: AbortSignal): Promise<void> {
     const { username = '', password = '' } = credentials
     this.#auth = undefined
     this.#login = undefined
     if (!username || /^@api(-|$)/i.test(username)) {
       this.#auth = { header: 'x-filesapi-key', value: password }
-      // Any other answer than 401 proves the key, even when it is restricted to a folder.
-      await this.request({ url: '/folders/', query: { per_page: 1 }, allow: [403, 404], ...(signal && { signal }) }).then(r => r.discard())
-      return
+      return this.ping(signal)
     }
     this.#auth = { header: 'x-filesapi-auth', value: await this.#createSession(username, password, ask, signal) }
     this.#login = async () => { this.#auth = { header: 'x-filesapi-auth', value: await this.#createSession(username, password, ask) } }
+  }
+
+  /** A key or user may be restricted to a folder and not allowed to read the root. That proves the login, too. */
+  async ping(signal?: AbortSignal): Promise<void> {
+    await this.send({ url: '/folders/', query: { per_page: 1 }, ...(signal && { signal }) }).catch(e => { if (!/^not-(authorized|found)(\/|$)/.test(typeOf(e) ?? '')) throw e })
   }
 
   async #createSession(username: string, password: string, ask: AskCode, signal?: AbortSignal): Promise<string> {
@@ -136,7 +152,7 @@ export class FilesClient {
   async close(): Promise<void> {
     if (this.#auth?.header === 'x-filesapi-auth') {
       this.#login = undefined
-      await this.send({ method: 'DELETE', url: '/sessions', retries: 0, timeout: LOGOUT_TIMEOUT }).catch(() => { /* the session expires anyway */ })
+      await this.send({ method: 'DELETE', url: '/sessions', retries: 0, signal: AbortSignal.timeout(LOGOUT_TIMEOUT) }).catch(() => { /* the session expires anyway */ })
     }
     this.#auth = undefined
     this.http.close()

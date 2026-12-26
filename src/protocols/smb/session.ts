@@ -9,17 +9,17 @@ import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { basename, dirname, isFolder, isRoot, joinPath, makeItem } from '../../core/util/paths.ts'
 import { bufferStream } from '../../core/util/streams.ts'
 import {
-  abandon, childOf, closeFile, copyChunks, createEntry, flushFile, getFreeSpace, getStatus, hasTimes, listSnapshots, lockFile, openContents, openDirectory, openFile, readDirectory, remove, removeTree, rename,
-  setLock, setTimes, setTimestamps, settle, truncate, visit, writeContents, writeSmall,
+  abandon, childOf, closeFile, copyContents, createEntry, flushFile, getFreeSpace, getStatus, hasTimes, intactSize, listSnapshots, lockFile, openContents, openDirectory, openFile, readDirectory, remove, removeTree, rename,
+  replaceContents, replaceWith, setLock, setTimes, setTimestamps, settle, truncate, visit, writeContents, writeSmall,
 } from './files.ts'
 import type { Details, OpenFile, Parameters, Times } from './files.ts'
 import { Access, Attribute, Disposition, Options } from './messages.ts'
 import type { DirectoryEntry } from './messages.ts'
-import { fromWire, toWire } from './names.ts'
+import { fromWire, isEntryName, toWire } from './names.ts'
 import { Namespace } from './namespace.ts'
 import type { Place } from './namespace.ts'
 import type { Identity } from './ntlm.ts'
-import { isLink } from './reparse.ts'
+import { DFS_LINK, isLink } from './reparse.ts'
 import { interruptible, Server } from './server.ts'
 import { readSettings } from './settings.ts'
 import type { Settings } from './settings.ts'
@@ -35,6 +35,13 @@ const SMALL_FILE = 256 * 1024
 
 /** Files locked by all sessions of this process: a transfer may use another session than the one that took the lock. */
 const locks = new Map<string, OpenFile>()
+
+/**
+ * Names that the server has stored although this client would write them in another way, such as `a.` on NTFS, by server and
+ * path. Known from listings of all sessions; anything else is addressed as `toWire` says.
+ */
+const storedNames = new Map<string, string>()
+const MAX_STORED_NAMES = 10_000
 
 /** The first path segment is the share. */
 export class SmbSession extends BaseSession {
@@ -67,7 +74,7 @@ export class SmbSession extends BaseSession {
     })
     await server.connect(signal)
     await this.authenticate(
-      { title: `Login ${host.hostname}`, fields: { username: { label: 'Username' }, password: { label: 'Password', secret: true }, anonymous: true, save: true } },
+      { title: `Log in to ${host.hostname}`, fields: { username: { label: 'Username' }, password: { label: 'Password', secret: true }, anonymous: true, save: true } },
       c => Boolean(c.anonymous || c.username && c.password !== undefined),
       c => this.#login(server, c, signal),
     )
@@ -114,26 +121,45 @@ export class SmbSession extends BaseSession {
   // ---- paths
 
   /** Runs `fn` at the location of the file; repeated when the server refers to another one. */
-  async #run<T>({ path }: PathRef, fn: (place: Place) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async #run<T>({ path }: PathRef, fn: (place: Place) => Promise<T>, signal?: AbortSignal, entry = false): Promise<T> {
     throwIfAborted(signal)
     if (!this.#server) throw new BackendError('connection-lost')
-    const names = path.split('/').slice(1).map(n => toWire(n, this.#settings.mapNames))
+    const names = this.#wireNames(path)
     try {
-      return await this.#namespace.run(path, names, signal, fn)
+      return await this.#namespace.run(path, names, signal, fn, entry)
     } catch (e) {
       throw toBackendError(e, { fallback: 'interoperability', path })
     }
   }
-  /** For everything that changes files, which exist inside of shares only. */
-  async #change<T>(ref: PathRef, fn: (place: Place) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    if (ref.path.split('/').length < 3) throw new BackendError('unsupported', 'Shares can only be managed on the server', { path: ref.path })
-    if (ref.versionId) throw new BackendError('unsupported', 'Previous versions cannot be changed', { path: ref.path })
-    return this.#run(ref, fn, signal)
+  #wireNames(path: string): string[] {
+    let parent = ''
+    return path.split('/').slice(1).map(name => {
+      parent += `/${name}`
+      return storedNames.get(this.#keyOf(parent)) ?? toWire(name, this.#settings.mapNames)
+    })
+  }
+  #keyOf(path: string): string { return `${this.host.hostname.toLowerCase()}:${this.host.port}${path}` }
+  /** Name of an entry of a listing for the user. */
+  #nameOf(directory: PathRef, stored: string): string {
+    const { mapNames } = this.#settings
+    const name = fromWire(stored, mapNames)
+    const key = this.#keyOf(joinPath(directory.path, name))
+    if (mapNames && toWire(name, true) !== stored) {
+      if (storedNames.size >= MAX_STORED_NAMES) storedNames.clear()
+      storedNames.set(key, stored)
+    } else storedNames.delete(key)
+    return name
+  }
+
+  /** For everything that changes files. `entry` as in `Namespace.run`. */
+  async #change<T>(ref: PathRef, fn: (place: Place) => Promise<T>, signal?: AbortSignal, entry = false): Promise<T> {
+    assertChangeable(ref)
+    return this.#run(ref, fn, signal, entry)
   }
 
   #item(ref: PathRef, { attributes: bits, target, reparseTag, ...status }: Details): RemoteItem {
     const { path, versionId } = ref
-    const directory = (bits & Attribute.DIRECTORY) !== 0
+    const directory = (bits & Attribute.DIRECTORY) !== 0 || reparseTag === DFS_LINK
     const link = isLink(reparseTag)
     const letters = [[Attribute.READONLY, 'R'], [Attribute.HIDDEN, 'H'], [Attribute.SYSTEM, 'S']] as const
     const flags = letters.filter(([bit]) => bits & bit).map(([, letter]) => letter).join('')
@@ -159,18 +185,56 @@ export class SmbSession extends BaseSession {
     return this.#item(ref, await this.#run(ref, place => getStatus(place, signal, snapshotOf(ref)), signal))
   }
 
-  async *#list(directory: PathRef, { signal }: ListOptions = {}): AsyncGenerator<RemoteItem[]> {
+  async *#list(directory: PathRef, { signal, versions, onUnreadable }: ListOptions = {}): AsyncGenerator<RemoteItem[]> {
     if (isRoot(directory)) { yield await this.#listVolumes(signal); return }
+    const withVersions = versions && directory.versionId === undefined && this.#features.versioning !== undefined
+    /** By name, to compare with older ones. */
+    const known = new Map<string, DirectoryEntry>()
+    let invalid = false
+    for await (const entries of this.#entries(directory, signal)) {
+      const valid = entries.filter(e => isEntryName(e.name))
+      if (valid.length < entries.length) {
+        invalid = true
+        for (const { name } of entries) if (!isEntryName(name)) onUnreadable?.({ path: joinPath(directory.path, name), reason: 'The server sent an invalid file name' })
+      }
+      if (withVersions) for (const e of valid) known.set(e.name.toLowerCase(), e)
+      if (valid.length) yield await mapLimit(valid, 8, entry => this.#child(directory, entry, signal))
+    }
+    if (invalid && !onUnreadable) throw new BackendError('interoperability', 'The server sent an invalid file name', { path: directory.path })
+    if (withVersions) yield* this.#listVersions(directory, known, signal)
+  }
+
+  async *#entries(directory: PathRef, signal?: AbortSignal): AsyncGenerator<DirectoryEntry[]> {
     const opened = await this.#run(directory, place => openDirectory(place, signal, snapshotOf(directory)), signal)
     try {
-      for await (const entries of readDirectory(opened, signal)) yield await mapLimit(entries, 8, entry => this.#child(directory, entry, signal))
+      yield* readDirectory(opened, signal)
     } catch (e) {
       throw toBackendError(e, { fallback: 'interoperability', path: directory.path })
     }
   }
 
+  /** Files of the snapshots that differ from the next newer one, and folders that no longer exist. Newest first. */
+  async *#listVersions(directory: PathRef, newer: Map<string, DirectoryEntry>, signal?: AbortSignal): AsyncGenerator<RemoteItem[]> {
+    for (const versionId of await this.#snapshotsOf(directory, signal)) {
+      const old: PathRef = { ...directory, versionId }
+      try {
+        for await (const entries of this.#entries(old, signal)) {
+          const changed = entries.filter(e => {
+            const next = newer.get(e.name.toLowerCase())
+            return isEntryName(e.name) && !(next && (next.attributes & e.attributes & Attribute.DIRECTORY || next.modified === e.modified && next.size === e.size))
+          })
+          for (const e of changed) newer.set(e.name.toLowerCase(), e)
+          if (changed.length) yield await mapLimit(changed, 8, entry => this.#child(old, entry, signal))
+        }
+      } catch (e) {
+        // The folder did not exist yet, or the server has just deleted the snapshot.
+        if (toBackendError(e).code !== 'not-found') throw e
+      }
+    }
+  }
+
   async #child(directory: PathRef, entry: DirectoryEntry, signal?: AbortSignal): Promise<RemoteItem> {
-    const ref: PathRef = { path: joinPath(directory.path, fromWire(entry.name, this.#settings.mapNames)), type: 'file', ...(directory.versionId !== undefined && { versionId: directory.versionId }) }
+    const ref: PathRef = { path: joinPath(directory.path, this.#nameOf(directory, entry.name)), type: 'file', ...(directory.versionId !== undefined && { versionId: directory.versionId }) }
     if (!isLink(entry.reparseTag)) return this.#item(ref, entry)
     const { target } = await this.#run(ref, place => getStatus(place, signal, snapshotOf(ref)), signal).catch(e => { if (isCanceled(e)) throw e; return { target: undefined } })
     return this.#item(ref, { ...entry, ...(target !== undefined && { target }) })
@@ -191,7 +255,7 @@ export class SmbSession extends BaseSession {
       if (!this.#shares.size) await this.#askForShare(server, signal)
       return [...this.#shares].map(volume)
     }
-    const items = shares.filter(s => s.kind === 'disk' && s.name.toUpperCase() !== 'IPC$').map(s => makeItem(`/${s.name}`, 'volume', { ...((s.special || s.name.endsWith('$')) && { hidden: true }), ...(s.comment && { custom: { 'smb.comment': s.comment } }) }))
+    const items = shares.filter(s => s.kind === 'disk' && s.name.toUpperCase() !== 'IPC$' && isEntryName(s.name)).map(s => makeItem(`/${s.name}`, 'volume', { ...((s.special || s.name.endsWith('$')) && { hidden: true }), ...(s.comment && { custom: { 'smb.comment': s.comment } }) }))
     const listed = new Set(items.map(i => i.name.toLowerCase()))
     // Servers do not list every share, and the one of the bookmark may be misspelled.
     const unlisted = [...this.#shares].filter(name => !listed.has(name.toLowerCase()))
@@ -202,15 +266,16 @@ export class SmbSession extends BaseSession {
   async #askForShare(server: Server, signal?: AbortSignal): Promise<void> {
     for (let reason = 'The server does not list its shares. Enter the name of a share.'; ;) {
       const answer = await this.context.login.prompt(this.host, this.descriptor, { title: 'Share Name', reason, fields: { username: { label: 'Share Name' } } })
-      const share = answer.username?.replace(/^[\\/]+|[\\/]+$/g, '')
+      const share = answer.username?.split(/[\\/]/).find(Boolean)
       if (!share) continue
       try {
         await server.tree(toWire(share, false), signal)
         this.#shares.add(share)
         return
       } catch (e) {
-        if (!hasStatus(e, Status.BAD_NETWORK_NAME, Status.ACCESS_DENIED)) throw e
-        reason = `${e.message}. Enter the name of a share.`
+        const { code, message } = toBackendError(e)
+        if (code !== 'invalid-filename' && !hasStatus(e, Status.BAD_NETWORK_NAME, Status.ACCESS_DENIED)) throw e
+        reason = `${message}. Enter the name of a share.`
       }
     }
   }
@@ -231,7 +296,7 @@ export class SmbSession extends BaseSession {
     try {
       const locked = lockToken === undefined ? undefined : locks.get(lockToken)
       // A lock ends with its connection.
-      if (locked && !locked.place.server.closed) return this.#written(file, await this.#writeLocked(locked, source, options, times))
+      if (locked && !locked.place.server.closed && locked.place.path === file.path) return this.#written(file, await this.#writeLocked(locked, source, options, times))
       let content = source
       if (size !== undefined && size <= SMALL_FILE && !options.append) {
         const data = await this.#collect(source, size, file.path, signal)
@@ -240,8 +305,8 @@ export class SmbSession extends BaseSession {
         content = bufferStream(data)
       }
       const opened = await this.#change(file, place => options.append
-        ? openFile(place, { ...WRITING, disposition: Disposition.OPEN_IF }, signal)
-        : this.#replace(place, p => openFile(place, p, signal), async p => { const f = await openFile(place, p, signal); await truncate(f, 0, signal); return f }, options), signal)
+        ? openFile(place, { ...WRITING, disposition: options.offset ? Disposition.OPEN : Disposition.OPEN_IF }, signal)
+        : this.#replace(place, p => openFile(place, p, signal), p => openFile(place, p, signal), options), signal)
       try {
         const status = await this.#fill(opened, content, options, times)
         return this.#written(file, { ...status ?? await getStatus(opened.place, signal), reparseTag: 0 })
@@ -289,10 +354,9 @@ export class SmbSession extends BaseSession {
   /** Writes the contents and closes the file. */
   async #fill(file: OpenFile, source: Readable, { signal, size, append, offset = 0 }: WriteOptions, times: Times): Promise<Omit<Details, 'reparseTag'> | undefined> {
     const start = append ? offset : 0
-    if (append) {
-      if (file.status.size < start) throw new BackendError('conflict', 'The file on the server is shorter than expected', { path: file.place.path })
-      if (file.status.size > start) await truncate(file, start, signal)
-    }
+    const intact = intactSize(file.place, file.status.size)
+    if (intact < start) throw cannotContinue(intact, file.place.path)
+    if (file.status.size > start) await truncate(file, start, signal)
     const written = await writeContents(file, source, start, signal)
     if (size !== undefined && written !== size) throw sizeError(size, written, file.place.path)
     if (hasTimes(times)) await setTimes(file, times, signal)
@@ -302,7 +366,8 @@ export class SmbSession extends BaseSession {
   /** Uses the file that was opened for the lock, because it keeps out every other one. */
   async #writeLocked(file: OpenFile, source: Readable, { signal, size, append, offset = 0 }: WriteOptions, times: Times): Promise<Details> {
     const start = append ? offset : 0
-    if ((await getStatus(file.place, signal)).size < start) throw new BackendError('conflict', 'The file on the server is shorter than expected', { path: file.place.path })
+    const intact = intactSize(file.place, (await getStatus(file.place, signal)).size)
+    if (intact < start) throw cannotContinue(intact, file.place.path)
     await setLock(file, false, signal)
     try {
       await truncate(file, start, signal)
@@ -312,8 +377,8 @@ export class SmbSession extends BaseSession {
       // Others can only see the contents reliably after this, as the file stays open.
       await flushFile(file, signal)
     } finally {
-      // Also after an abort, but then without waiting.
-      await interruptible(setLock(file, true), signal)
+      // Also after an abort, but then without waiting. The way the file is open protects it even if this fails.
+      await settle((file.ending ?? Promise.resolve()).then(() => setLock(file, true)), signal)
     }
     return getStatus(file.place, signal)
   }
@@ -328,24 +393,18 @@ export class SmbSession extends BaseSession {
   }
 
   async #rename(source: PathRef, target: PathRef, overwrite: boolean, signal?: AbortSignal): Promise<RemoteItem> {
+    assertChangeable(target)
     const parent: PathRef = { path: dirname(target.path), type: 'directory' }
-    const to = await this.#change(target, () => this.#run(parent, async folder => {
+    const to = await this.#run(parent, async folder => {
       if (folder.name) await visit(folder, signal)
-      return childOf(folder, toWire(basename(target.path), this.#settings.mapNames))
-    }, signal), signal)
-    await this.#change(source, async from => {
-      if (from.tree !== to.tree) throw new BackendError('unsupported', 'Files cannot be moved between shares', { path: source.path })
-      try {
-        await rename(from, to, overwrite, signal)
-      } catch (e) {
-        // The server does not replace folders.
-        if (!overwrite || !hasStatus(e, Status.ACCESS_DENIED, Status.OBJECT_NAME_COLLISION) || from.name.toLowerCase() === to.name.toLowerCase()) throw e
-        const existing = await getStatus(to, signal).catch(() => undefined)
-        if (!existing || !(existing.attributes & Attribute.DIRECTORY)) throw e
-        await removeTree(to, signal)
-        await rename(from, to, false, signal)
-      }
+      return childOf(folder, this.#wireNames(target.path).at(-1)!)
     }, signal)
+    await this.#change(source, async from => {
+      if (from.server !== to.server || from.tree.share.toLowerCase() !== to.tree.share.toLowerCase()) throw new BackendError('unsupported', 'Files cannot be moved between shares', { path: source.path })
+      const target = { ...to, tree: from.tree }
+      if (overwrite) await replaceWith(from, target, signal)
+      else await rename(from, target, false, signal)
+    }, signal, true)
     return this.#stat({ path: target.path, type: source.type }, signal)
   }
 
@@ -358,16 +417,16 @@ export class SmbSession extends BaseSession {
     const from = await this.#run(source, place => openFile(place, { access: Access.READ_DATA | Access.READ_ATTRIBUTES, options: Options.NON_DIRECTORY, snapshot: snapshotOf(source) }, signal), signal)
     try {
       // The server reads the target while it copies.
-      const access = WRITING.access | Access.READ_DATA
-      const to = await this.#change(target, place => overwrite
-        ? this.#replace(place, p => openFile(place, { ...p, access }, signal), async p => { const f = await openFile(place, { ...p, access }, signal); await truncate(f, 0, signal); return f }, { signal })
-        : openFile(place, { ...WRITING, access, disposition: Disposition.CREATE }, signal), signal)
-      try {
-        await this.#copyContents(from, to, signal)
-        await setTimes(to, { modified: from.status.modified }, signal)
-        await closeFile(to, signal)
+      const p = { ...WRITING, access: WRITING.access | Access.READ_DATA }
+      const created = await this.#change(target, place => openFile(place, { ...p, disposition: Disposition.CREATE }, signal), signal)
+        .catch(e => { if (!overwrite || !hasStatus(e, Status.OBJECT_NAME_COLLISION)) throw e })
+      if (!created) await this.#change(target, place => replaceContents(from, place, p, signal), signal)
+      else try {
+        await copyContents(from, created, signal)
+        await setTimes(created, { modified: from.status.modified }, signal)
+        await closeFile(created, signal)
       } catch (e) {
-        await settle(abandon(to).then(() => overwrite ? undefined : remove(to.place)), signal)
+        await settle(abandon(created).then(() => remove(created.place)), signal)
         throw toBackendError(e, { fallback: 'interoperability', path: target.path })
       }
     } finally {
@@ -376,24 +435,9 @@ export class SmbSession extends BaseSession {
     return this.#stat({ path: target.path, type: 'file' }, signal)
   }
 
-  /** Lets the server copy when it can; otherwise the data takes the way through this computer. */
-  async #copyContents(from: OpenFile, to: OpenFile, signal?: AbortSignal): Promise<void> {
-    if (from.place.server === to.place.server) {
-      try {
-        return await copyChunks(from, to, signal)
-      } catch (e) {
-        const { code } = toBackendError(e)
-        // Some servers only copy inside of one share.
-        if (code !== 'unsupported' && code !== 'access-denied' && code !== 'not-found' && code !== 'invalid-argument') throw e
-      }
-    }
-    const source = await openContents(from.place, 0, Infinity, signal, from.snapshot)
-    await writeContents(to, source, 0, signal)
-  }
-
   async #delete(items: PathRef[], { signal, onDeleted }: OpOptions & { onDeleted?: (item: PathRef) => void } = {}): Promise<void> {
     const one = async (item: PathRef) => {
-      await this.#change(item, place => isFolder(item) ? removeTree(place, signal) : remove(place, signal), signal)
+      await this.#change(item, place => isFolder(item) ? removeTree(place, signal) : remove(place, signal), signal, true)
       onDeleted?.(item)
     }
     // A folder may follow its own contents.
@@ -411,15 +455,8 @@ export class SmbSession extends BaseSession {
 
   /** Previous versions from the snapshots of the volume, newest first, each content once. */
   async #versions(file: PathRef, signal?: AbortSignal): Promise<RemoteItem[]> {
-    let tokens: string[]
-    try {
-      tokens = await this.#run(file, place => listSnapshots(place, signal), signal)
-    } catch (e) {
-      if (hasStatus(e, Status.INVALID_DEVICE_REQUEST, Status.NOT_SUPPORTED)) return []
-      throw e
-    }
     const status = (snapshot?: bigint) => this.#run(file, place => getStatus(place, signal, snapshot), signal).catch(e => { if (toBackendError(e).code === 'not-found') return undefined; throw e })
-    const refs = tokens.sort().reverse().map((versionId): PathRef => ({ path: file.path, type: file.type, versionId }))
+    const refs = (await this.#snapshotsOf(file, signal)).map((versionId): PathRef => ({ path: file.path, type: file.type, versionId }))
     const [current, ...old] = await mapLimit([undefined, ...refs], 8, ref => status(ref && snapshotOf(ref)))
     let newer = current
     return refs.flatMap((ref, i) => {
@@ -428,6 +465,16 @@ export class SmbSession extends BaseSession {
       newer = version
       return [this.#item(ref, version)]
     })
+  }
+
+  /** Identifiers of the snapshots, newest first. */
+  async #snapshotsOf(ref: PathRef, signal?: AbortSignal): Promise<string[]> {
+    try {
+      return (await this.#run(ref, place => listSnapshots(place, signal), signal)).sort().reverse()
+    } catch (e) {
+      if (hasStatus(e, Status.INVALID_DEVICE_REQUEST, Status.NOT_SUPPORTED)) return []
+      throw e
+    }
   }
 
   async #quota({ signal, path }: OpOptions & { path?: PathRef } = {}): Promise<Quota> {
@@ -492,6 +539,14 @@ const WRITING = {
   access: Access.WRITE_DATA | Access.READ_ATTRIBUTES | Access.WRITE_ATTRIBUTES, options: Options.NON_DIRECTORY | Options.SEQUENTIAL_ONLY, attributes: Attribute.NORMAL,
 } as const satisfies Parameters
 
+/** Shares cannot be changed, only what is in them, and snapshots never. */
+function assertChangeable({ path, versionId }: PathRef): void {
+  if (path.split('/').length < 3) throw new BackendError('unsupported', 'Shares can only be managed on the server', { path })
+  if (versionId !== undefined) throw new BackendError('unsupported', 'Previous versions cannot be changed', { path })
+}
+
+/** The transfer engine reads from the status where it may go on. */
+const cannotContinue = (intact: number, path: string) => new BackendError('conflict', 'The file on the server is shorter than expected, so that the upload cannot be continued there', { path, status: `resume:${intact}` })
 const sizeError = (expected: number, actual: number, path: string) => new BackendError('interoperability', `Expected ${expected} bytes, got ${actual}`, { path })
 
 /** `DOMAIN\\user`, `user@domain` or a plain name in the default domain. */

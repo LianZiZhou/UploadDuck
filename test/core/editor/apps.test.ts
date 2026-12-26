@@ -1,6 +1,7 @@
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { isInterpreter } from '../../../src/core/editor/apps.ts'
 import { execArguments, linuxApps, mediaTypes, parseDesktopFile, parseExec } from '../../../src/core/editor/linux.ts'
 import { parseApplications } from '../../../src/core/editor/macos.ts'
 import { parseHandlers, windowsApps } from '../../../src/core/editor/windows.ts'
@@ -46,6 +47,10 @@ describe('Linux desktop entries', () => {
     expect(execArguments(['x'], '/f')).toEqual(['x', '/f'])
     expect(parseExec('sh -c "echo \\"a b\\"" x')).toEqual(['sh', '-c', 'echo "a b"', 'x'])
   })
+  it('passes names on as they are', async () => {
+    const names = ['-rf.txt', 'a"b\'c.txt', '%f %U $(id) `id` & ; |.txt', '--new-window']
+    for (const name of names) expect(execArguments(['x', '%f', '--file=%f'], `/tmp/${name}`)).toEqual(['x', `/tmp/${name}`, `--file=/tmp/${name}`])
+  })
   it('parses groups and knows textual types', () => {
     expect(parseDesktopFile('# c\n[A]\nx = 1\nx=2\n[B]\nx=3').get('A')!.get('x')).toBe('1')
     expect(mediaTypes('a.json')).toEqual(['application/json', 'text/plain'])
@@ -59,6 +64,12 @@ describe('macOS applications', () => {
     expect(parseApplications('[{"path":"/System/Applications/TextEdit.app","name":"TextEdit"},{"path":"/Applications/BBEdit.app","name":"BBEdit.app"}]')).toEqual([
       { id: '/System/Applications/TextEdit.app', name: 'TextEdit', path: '/System/Applications/TextEdit.app' }, { id: '/Applications/BBEdit.app', name: 'BBEdit', path: '/Applications/BBEdit.app' }])
   })
+})
+
+it('knows programs that would run a script instead of showing it', () => {
+  const runs = (path: string) => isInterpreter({ id: path, name: '', path })
+  for (const p of ['C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe', 'C:\\Java\\javaws.exe', 'C:\\Program Files\\Git\\git-bash.exe', 'C:\\R\\bin\\Rscript.exe', 'C:\\lua\\lua54.exe', 'C:\\Tcl\\bin\\wish86t.exe', '/usr/bin/zsh', '/usr/bin/deno']) expect([p, runs(p)]).toEqual([p, true])
+  for (const p of ['C:\\Windows\\notepad.exe', 'C:\\Program Files\\Notepad++\\notepad++.exe', 'C:\\Code\\Code.exe', '/usr/bin/gedit', '/Applications/TextEdit.app', '/Applications/Nova.app', '/usr/bin/kate', '/usr/bin/lunacy']) expect([p, runs(p)]).toEqual([p, false])
 })
 
 describe('Windows applications', () => {

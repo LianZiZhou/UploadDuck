@@ -4,7 +4,7 @@ import path from 'node:path'
 import { domainToASCII } from 'node:url'
 import type { HostKeyCallback, Logger, OptionReader } from '../contracts/context.ts'
 import { BackendError, toBackendError } from '../errors.ts'
-import { Mutex } from '../util/async.ts'
+import { locked } from '../preferences/files.ts'
 import { readOptional, replaceFile } from './files.ts'
 import type { Prompts } from './prompts.ts'
 import { createSingleFlight } from './single-flight.ts'
@@ -89,21 +89,26 @@ export interface KnownHostsOptions {
   log: Logger
   /** Read-only files of the system. */
   global?: string[]
+  platform?: NodeJS.Platform
 }
 
 export function createKnownHosts(o: KnownHostsOptions): KnownHosts {
-  const { preferences, log, global = systemFiles() } = o
+  const { preferences, log, platform = process.platform, global = systemFiles(platform) } = o
   /** Accepted until the application quits. */
   const session = new Set<string>()
   const flight = createSingleFlight()
-  const mutex = new Mutex()
   /** Keeps the bytes of comments, whatever their encoding is. */
   const encoding = 'latin1'
   const file = () => preferences.getString('ssh.knownhosts', '~/.ssh/known_hosts').replace(/^~(?=$|[\\/])/, os.homedir())
 
   async function entries(): Promise<KnownHostEntry[]> {
-    const contents = await Promise.all([file(), ...global].map(f => readOptional(f, encoding).catch((e: unknown) => { log.warn('Cannot read known hosts', { file: f, error: e }); return undefined })))
-    return contents.flatMap(c => (c ?? '').split(/\r?\n/).flatMap(line => parseKnownHostsLine(line) ?? []))
+    const read = async (f: string) => {
+      const content = await readOptional(f, encoding).catch((e: unknown) => { log.warn('Cannot read known hosts', { file: f, error: e }); return undefined })
+      return (content ?? '').split(/\r?\n/).flatMap(line => parseKnownHostsLine(line) ?? [])
+    }
+    const [own, ...others] = await Promise.all([file(), ...global].map(read))
+    // Every user may create folders in ProgramData, so that file must not make a server trusted. A revocation does no harm.
+    return [...own!, ...others.flat().filter(e => platform !== 'win32' || e.marker === 'revoked')]
   }
   /** Entries for the port, and those recorded without port, which hold for the whole machine. */
   async function lookup(host: { hostname: string; port: number }): Promise<{ own: KnownHostEntry[]; general: KnownHostEntry[] }> {
@@ -144,7 +149,8 @@ export function createKnownHosts(o: KnownHostsOptions): KnownHosts {
     if (!accept) return false
     session.add(`${name} ${encoded}`)
     if (always) {
-      await mutex.run(async () => replaceFile(file(), updateKnownHosts(await readOptional(file(), encoding) ?? '', name, type, encoded, preferences.getBoolean('ssh.knownhosts.hostname.hash', false)), encoding))
+      // The application and the command line client may save at the same time.
+      await locked(file(), async () => replaceFile(file(), updateKnownHosts(await readOptional(file(), encoding) ?? '', name, type, encoded, preferences.getBoolean('ssh.knownhosts.hostname.hash', false)), encoding))
         .catch((e: unknown) => log.warn('Cannot save the host key', { file: file(), error: e }))
     }
     return true
@@ -174,8 +180,8 @@ function certificateProblem(c: NonNullable<ReturnType<typeof parseHostCertificat
   return undefined
 }
 
-function systemFiles(): string[] {
-  return [process.platform === 'win32' ? path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'ssh', 'ssh_known_hosts') : '/etc/ssh/ssh_known_hosts']
+function systemFiles(platform: NodeJS.Platform): string[] {
+  return [platform === 'win32' ? path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'ssh', 'ssh_known_hosts') : '/etc/ssh/ssh_known_hosts']
 }
 
 export function createHostKeyCallback(knownHosts: KnownHosts, prompts: Prompts): HostKeyCallback {

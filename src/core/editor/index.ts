@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { Host } from '../contracts/host.ts'
-import type { PathRef, RemoteItem } from '../contracts/item.ts'
+import type { RemoteItem } from '../contracts/item.ts'
 import type { PreferenceStore, CustomVersioning, EditorApp, EditorService, SessionPool } from '../contracts/services.ts'
 import { BackendError } from '../errors.ts'
 import { basename } from '../util/paths.ts'
@@ -37,13 +37,9 @@ export interface EditOptions {
    * Without a handler the upload fails with `conflict`.
    */
   onConflict?: (file: RemoteItem, remote: RemoteItem) => Promise<boolean>
-  /** Throws when nothing may be written to `file` at the moment. The changes stay in the working copy. */
-  beforeUpload?: (file: PathRef) => void
 }
 export interface OpenEdit {
   localPath: string
-  /** False when the file was open already; it still uses the pool it was opened with then. */
-  isNew: boolean
   /** Resolves when the file is not watched anymore. */
   closed: Promise<void>
   close(): Promise<void>
@@ -52,8 +48,6 @@ export interface DesktopEditorService extends EditorService {
   edit(pool: SessionPool, file: RemoteItem, options?: EditOptions): Promise<OpenEdit>
   /** A file or folder was moved. Files that are open follow it. */
   moved(isServer: (host: Host) => boolean, source: RemoteItem, target: RemoteItem): void
-  /** Uploads the changes of some of the open files and stops watching them. */
-  closeWhere(matches: (host: Host, file: PathRef) => boolean): Promise<void>
 }
 
 const CACHE_MS = 60_000
@@ -110,7 +104,7 @@ export function createEditorService(options: EditorServiceOptions): DesktopEdito
     for (;;) {
       const existing = [...open].find(s => s.isFor(pool.host, file))
       if (!existing) break
-      if (await existing.join(o)) return { session: existing, isNew: false }
+      if (await existing.join(pool, o)) return { session: existing, isNew: false }
     }
     const session = new EditSession({ pool, file, folder: temp, id: randomUUID(), preferences, versioning, debounce: options.debounce ?? 400, options: o })
     open.add(session)
@@ -118,22 +112,19 @@ export function createEditorService(options: EditorServiceOptions): DesktopEdito
     await session.start(o.signal)
     return { session, isNew: true }
   }
-  const closeWhere: DesktopEditorService['closeWhere'] = async matches => {
-    await Promise.all([...open].filter(s => matches(s.address.host, s.address.file)).map(s => s.close()))
-  }
 
   return {
-    editors, closeWhere,
+    editors,
 
     async edit(pool, file, o = {}) {
       await ready
       const app = await choose(file.name, o.editor)
       const { session, isNew } = await join(pool, file, o)
       try { await apps.open(app, session.localPath) } catch (e) { if (isNew) await session.close(); throw e }
-      return { localPath: session.localPath, isNew, closed: session.closed, close: () => session.close() }
+      return { localPath: session.localPath, closed: session.closed, close: () => session.close() }
     },
 
-    moved(isServer, source, target) { for (const s of open) if (isServer(s.address.host)) s.moved(source, target) },
-    closeAll: () => closeWhere(() => true),
+    moved(isServer, source, target) { for (const s of open) if (isServer(s.host)) s.moved(source, target) },
+    async closeAll() { await Promise.all([...open].map(s => s.close())) },
   }
 }

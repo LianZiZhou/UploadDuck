@@ -30,6 +30,11 @@ function expiryDate(value: string): string {
   return String(seconds)
 }
 
+/** `Cache-Control=public,max-age=86400 Creator=me`, the notation of `openstack.metadata.default`. */
+export function parseDefaults(value: string): Record<string, string> {
+  return Object.fromEntries(value.split(/\s+/).map(pair => /^([^=]+)=(.*)$/.exec(pair)).filter(m => m !== null).map(([, name, content]) => [name!, content!]))
+}
+
 /** Request headers that store `metadata`. */
 export function metadataHeaders(owner: MetadataOwner, metadata: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {}

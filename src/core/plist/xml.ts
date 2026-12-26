@@ -4,7 +4,8 @@ import { escapeXml, parseXml } from '../net/xml.ts'
 import type { XmlNode } from '../net/xml.ts'
 import type { PlistDict, PlistValue } from './index.ts'
 
-const invalid = (detail: string) => new BackendError('invalid-argument', `Invalid property list: ${detail}`)
+/** The detail may quote the file, which can be large and belongs neither into a message nor into the log. */
+const invalid = (detail: string) => new BackendError('invalid-argument', `Invalid property list: ${detail.length > 100 ? detail.slice(0, 100) + '…' : detail}`)
 
 export function parseXmlPlist(text: string): PlistValue {
   const source = text.replace(/^\uFEFF/, '')

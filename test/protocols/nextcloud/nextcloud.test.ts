@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { readFile, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type { MultipartFeature, PathRef, RemoteItem, Session } from '../../../src/core/contracts/index.ts'
+import type { MultipartFeature, RemoteItem, Session } from '../../../src/core/contracts/index.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { conformance, file, folder, listAll } from '../../support/conformance.ts'
 import { LOGIN, PASSWORD, startCloud, USER } from './server.ts'
@@ -335,6 +335,9 @@ describe.runIf(hasPython)('Nextcloud', () => {
       const share = s.features.share!
       const recipients = await share.recipients!(file('/shared/doc.txt'))
       expect(recipients).toEqual([{ id: '0:bob', label: 'Bob Brown (bob@example.net)' }, { id: '1:staff', label: 'Staff (staff)' }, { id: '4:carol@example.org', label: 'carol@example.org' }])
+      expect(share.recipientSearch).toBeFalsy()
+      const search = async (query: string) => (await share.recipients!(file('/shared/doc.txt'), { query })).map(r => r.id)
+      expect([await search('BRO'), await search(' carol@example.org '), await search('nobody')]).toEqual([['0:bob'], ['4:carol@example.org'], []])
       const { fileId } = await s.features.stat(file('/shared/doc.txt'))
       expect((await share.download!.create(file('/shared/doc.txt'), { recipient: '0:bob' })).url).toBe(`${cloud.origin}/cloud/index.php/f/${fileId}`)
       expect(last()).toMatchObject({ share_type: 0, share_with: 'bob', permissions: 1, send_mail: 'true' })
@@ -384,6 +387,14 @@ describe.runIf(hasPython)('restricted Nextcloud servers', () => {
     expect(await get(s, file('/old.txt'))).toBe('old')
     expect(cloud.log.some(r => r.path === '/remote.php/webdav/old.txt')).toBe(true)
     expect(s.features.multipart).toBeUndefined()
+  }))
+  it('asks for a search term when the server keeps its accounts secret', () => using({ kind: 'owncloud', capabilities: c => { c.files_sharing.user_enumeration = { enabled: false } } }, async (cloud, s) => {
+    const share = s.features.share!
+    expect(share.recipientSearch).toBe(true)
+    cloud.take()
+    expect(await share.recipients!(folder('/'))).toEqual([])
+    expect(cloud.log).toEqual([])
+    expect((await share.recipients!(folder('/'), { query: 'bob@example.net' })).map(r => r.id)).toEqual(['0:bob'])
   }))
   it('restricts links that were created readable', () => using({ kind: 'nextcloud', ignoresLinkPermissions: true }, async (cloud, s) => {
     await s.features.mkdir!(folder('/drop'))

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, connect as netConnect } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -39,6 +39,19 @@ describe.skipIf(!available)('SFTP connections', () => {
       expect((await readAll(await session.features.read(file('/compressed.txt')))).length).toBe(250_000)
       await session.close()
     })
+    it('files the password under the user name of the configuration', async () => {
+      const server = await serve()
+      const context = sftpContext({ options: configFile('User configured'), answers: [{ username: 'configured', password: 'secret', save: true }] })
+      const accounts: (string | undefined)[] = []
+      const { prompt } = context.login
+      context.login.stored = async host => { accounts.push(host.username); return {} }
+      context.login.prompt = async (host, ...rest) => { accounts.push(host.username); return prompt(host, ...rest) }
+      const session = sftpSession(server.port, context)
+      await session.connect()
+      expect(accounts).toEqual(['configured', 'configured'])
+      expect(context.saved[0]).toMatchObject({ username: 'configured' })
+      await session.close()
+    })
     it('connects through jump hosts', async () => {
       const [outer, inner, target] = [await serve({ forward: true }), await serve({ forward: true, password: 'inner' }), await serve({ password: 'target' })]
       const options = configFile(['Host target', ' HostName 127.0.0.1', ` Port ${target!.port}`, ` ProxyJump 127.0.0.1:${outer!.port},jumper@inner`, 'Host inner', ' HostName localhost', ` Port ${inner!.port}`].join('\n'))
@@ -63,6 +76,29 @@ describe.skipIf(!available)('SFTP connections', () => {
       await expect.poll(() => jump.count('disconnect')).toBe(1)
       await expect(connect(22, user, { options: configFile('Host a\n ProxyJump b\nHost b\n ProxyJump a') }, { hostname: 'a' })).rejects.toMatchObject({ code: 'invalid-argument' })
     })
+    it('asks before it runs a command, once for each', async () => {
+      const server = await serve()
+      const marker = join(root, 'started')
+      const script = join(root, 'marker.mjs')
+      writeFileSync(script, "import { appendFileSync } from 'node:fs'; appendFileSync(process.argv[2], process.pid + '\\n'); setInterval(() => {}, 1000)")
+      process.env.ELECTRON_RUN_AS_NODE = '1'
+      const options = configFile(`ProxyCommand "${process.execPath}" "${script}" "${marker}"`)
+      const declined = sftpContext({ credentials: user, options, confirm: false })
+      await expect(sftpSession(server.port, declined).connect()).rejects.toMatchObject({ code: 'login-canceled' })
+      expect(declined.confirms).toEqual([expect.stringContaining('marker.mjs')])
+      expect(existsSync(marker)).toBe(false)
+      const questions: number[] = []
+      for (let i = 0; i < 2; i++) {
+        const context = sftpContext({ credentials: user, options })
+        await expect(sftpSession(server.port, context).connect(AbortSignal.timeout(1500))).rejects.toMatchObject({ code: 'canceled' })
+        questions.push(context.confirms.length)
+      }
+      expect(questions).toEqual([1, 0])
+      // The program ignores that its input has ended, and must not stay behind.
+      const running = () => readFileSync(marker, 'utf8').trim().split('\n').filter(pid => { try { return process.kill(Number(pid), 0) } catch { return false } })
+      expect(readFileSync(marker, 'utf8').trim().split('\n')).toHaveLength(2)
+      await expect.poll(running, { timeout: 5000 }).toEqual([])
+    })
     it('connects through a command', async () => {
       const server = await serve()
       const relay = join(root, 'relay.mjs')
@@ -86,10 +122,32 @@ describe.skipIf(!available)('SFTP connections', () => {
       expect(keys[0]).toContain(`127.0.0.1:${server.port} ${(server.events.find(e => e.event === 'hostkeys')!.keys as string[])[0]}`)
       expect(server.count('password')).toBe(0)
     })
+    it('sends nothing about the user before the key is accepted', async () => {
+      const server = await serve({ hasty: true })
+      const question = Promise.withResolvers<boolean>()
+      const context = sftpContext({ credentials: { username: 'plain-user', password: 'plain-secret' }, hostKeys: () => question.promise })
+      const connecting = sftpSession(server.port, context).connect().catch((e: unknown) => e)
+      await new Promise(r => setTimeout(r, 1000))
+      expect(server.events.filter(e => e.event === 'raw' && (e.user || e.password))).toEqual([])
+      question.resolve(false)
+      expect(await connecting).toBeInstanceOf(BackendError)
+      expect(server.events.filter(e => e.event === 'raw' && (e.user || e.password))).toEqual([])
+    })
     it('reports revoked keys', async () => {
       const server = await serve()
       const context = sftpContext({ credentials: user, hostKeys: async () => { throw new BackendError('host-key-rejected', 'The key was revoked') } })
       await expect(sftpSession(server.port, context).connect()).rejects.toMatchObject({ code: 'host-key-rejected', message: 'The key was revoked' })
+    })
+    it('looks up an alias of the host key without the port, like OpenSSH', async () => {
+      const server = await serve()
+      const context = sftpContext({ credentials: user, options: configFile(`Host 127.0.0.1\n HostKeyAlias cluster`) })
+      const hosts: object[] = []
+      context.hostKeys.verify = async host => { hosts.push(host); return true }
+      context.hostKeys.knownTypes = async host => { hosts.push(host); return [] }
+      const session = sftpSession(server.port, context)
+      await session.connect()
+      expect(hosts).toEqual([{ hostname: 'cluster', port: 22 }, { hostname: 'cluster', port: 22 }])
+      await session.close()
     })
     it('prefers the types that are already known', async () => {
       const server = await serve({ hostKeys: ['ssh-ed25519', 'ecdsa-sha2-nistp256', 'ssh-rsa'] })
@@ -125,6 +183,15 @@ describe.skipIf(!available)('SFTP connections', () => {
       await Promise.all([first.session.close(), second.session.close()])
       const declining = await serve({ options: legacy })
       await expect(connect(declining.port, user, { confirm: false })).rejects.toMatchObject({ code: 'interoperability', message: 'The server supports no matching key exchange algorithm' })
+    })
+    it('asks again for the same address behind another jump host', async () => {
+      const [target, first, second] = [await serve({ options: legacy }), await serve({ forward: true }), await serve({ forward: true })]
+      const via = (jump: TestServer) => connect(22, user, { options: configFile(`Host target\n HostName 127.0.0.1\n Port ${target!.port}\n ProxyJump 127.0.0.1:${jump.port}`) }, { hostname: 'target' })
+      for (const [jump, questions] of [[first, 1], [first, 0], [second, 1]] as const) {
+        const { session, context } = await via(jump!)
+        expect(context.confirms).toHaveLength(questions)
+        await session.close()
+      }
     })
     it('uses them by option', async () => {
       const server = await serve({ options: legacy })

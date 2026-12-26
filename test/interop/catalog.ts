@@ -77,33 +77,6 @@ export const CATALOG = {
     url: github('fsouza/fake-gcs-server', 'v1.56.1', 'fake-gcs-server_1.56.1_Windows_amd64.tar.gz'),
     checksum: '79c1a92b6d666c6fc2a60439f8ebee9e01b918dad90cae6f003ade4a5877a566', published: github('fsouza/fake-gcs-server', 'v1.56.1', 'checksums.txt'),
   },
-  ocis: {
-    version: '2.0.0-rc.1', license: 'Apache-2.0', file: 'ocis.exe', single: true,
-    url: github('owncloud/ocis', 'v2.0.0-rc.1', 'ocis-2.0.0-rc.1-windows-amd64'),
-    checksum: '4f34670663f99b163e17eb076e7d3a9cb571f43b791a0e4ea819164811fe7b46', published: github('owncloud/ocis', 'v2.0.0-rc.1', 'ocis-2.0.0-rc.1-windows-amd64.sha256'),
-  },
-  nextcloud: {
-    version: '35.0.4', license: 'AGPL-3.0', file: 'nextcloud/version.php',
-    url: 'https://download.nextcloud.com/server/releases/nextcloud-35.0.4.zip',
-    checksum: 'd36c6fb0675e3acdba645ef866a669d218d9717ee643832db8878c8d93dff3f2', published: 'https://download.nextcloud.com/server/releases/nextcloud-35.0.4.zip.sha256',
-  },
-  owncloud: {
-    version: '20260522', license: 'AGPL-3.0', file: 'owncloud/version.php',
-    url: 'https://download.owncloud.com/server/stable/owncloud-complete-20260522.zip',
-    checksum: 'e007f91d9f296b27569df19e14b60eddc27ed8eccb5712aad582803c6a512a0c', published: 'https://download.owncloud.com/server/stable/owncloud-complete-20260522.zip.sha256',
-  },
-  /** Runs Nextcloud. */
-  php8: {
-    version: '8.4.29', license: 'PHP-3.01', file: 'php-cgi.exe',
-    url: 'https://windows.php.net/downloads/releases/php-8.4.29-nts-Win32-vs17-x64.zip',
-    checksum: 'ed349675f2a8d34dd19867285465ee594e24157c4969c1fe7538366892f0eaa6', published: 'https://windows.php.net/downloads/releases/sha256sum.txt',
-  },
-  /** Runs ownCloud 10, which does not support PHP 8. */
-  php7: {
-    version: '7.4.33', license: 'PHP-3.01', file: 'php-cgi.exe',
-    url: 'https://windows.php.net/downloads/releases/php-7.4.33-nts-Win32-vc15-x64.zip',
-    checksum: '14ae3250d4447c8ccfc4c45a70d90adfbcd61e728d85f0be56a7ddf8f9c8aace', published: 'https://windows.php.net/downloads/releases/sha256sum.txt',
-  },
   smblibrary: {
     version: '1.5.8', license: 'LGPL-3.0', file: 'SMBServer/net40/SMBLibrary.dll',
     url: github('TalAloni/SMBLibrary', 'v1.5.8', 'SMBServer_1.5.8.zip'),

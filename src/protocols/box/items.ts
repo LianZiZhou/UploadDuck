@@ -14,6 +14,13 @@ export function boxType(type: ItemType): BoxType { return type === 'file' ? 'fil
 /** Query for the complete attributes. Web links always come complete and have no such parameter. */
 export function fieldsOf(type: BoxType): { fields?: string } { return type === 'web_link' ? {} : { fields: ITEM_FIELDS } }
 
+/** Undefined when the folders above are not visible, because only the item itself was shared with the user. */
+export function pathOf({ name, path_collection: collection }: BoxItem): string | undefined {
+  const folders = collection?.entries ?? []
+  const root = folders.findIndex(f => f.id === '0')
+  return root < 0 ? undefined : '/' + [...folders.slice(root + 1).map(f => f.name), name].join('/')
+}
+
 const time = (value?: string | null): number | undefined => value ? Date.parse(value) : undefined
 /** RFC 3339 without the milliseconds, which Box does not store. */
 export function formatTime(ms: number): string { return new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z') }

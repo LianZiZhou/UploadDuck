@@ -1,7 +1,7 @@
 import { PassThrough } from 'node:stream'
 import type { Readable } from 'node:stream'
 import type { ListOptions, OpOptions, PathRef, ReadOptions, RemoteItem } from '../../core/contracts/index.ts'
-import { BackendError } from '../../core/errors.ts'
+import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
 import { rangeHeader } from '../../core/net/http.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
 import { isRoot, joinPath, keyOf, makeItem } from '../../core/util/paths.ts'
@@ -30,10 +30,10 @@ async function* containers(store: SwiftStore, signal?: AbortSignal): AsyncGenera
     }
     return items
   }))
-  for (const [i, items] of regions.entries()) {
-    for (const item of items) store.remember(item.name, store.regions[i]!)
-    if (items.length) yield items
-  }
+  const places = new Map<string, Region[]>()
+  for (const [i, items] of regions.entries()) for (const { name } of items) places.set(name, [...places.get(name) ?? [], store.regions[i]!])
+  for (const [name, found] of places) store.remember(name, found)
+  for (const items of regions) if (items.length) yield items
 }
 
 function containerItem(row: Row, { region }: Region): RemoteItem {
@@ -84,7 +84,12 @@ export async function objectItem(store: SwiftStore, place: ObjectPlace, path: st
   const previousVersion = row.is_latest === false || deleteMarker
   // Dynamic large objects and symbolic links appear as empty files; the size takes a look at the object.
   if (!row.bytes && row.hash === EMPTY_MD5 && !previousVersion) {
-    const response = await store.head({ region, container: place.container, key: row.name! }, signal)
+    const response = await store.head({ region, container: place.container, key: row.name! }, signal).catch((e: unknown) => {
+      // A loop of links, or segments that this user must not read. It is no reason to hide the other files.
+      const error = toBackendError(e)
+      if (error.retriable || isCanceled(error)) throw error
+      return undefined
+    })
     if (response?.header('x-object-manifest') || Number(response?.header('content-length')) > 0) return makeItem(path, 'file', objectAttributes(response!, region.region), regionOf(region))
   }
   const modified = listingDate(row.last_modified)
@@ -141,7 +146,11 @@ export async function read(store: SwiftStore, ref: PathRef, { offset = 0, length
     if (response.header('content-range')?.endsWith('/' + offset)) return emptyStream()
     throw new BackendError('invalid-argument', 'The requested range is outside of the file', { path: ref.path, status: 416 })
   }
-  if (response.status === 206) return connect(response.body, new PassThrough(), signal)
+  if (response.status === 206) {
+    const start = /^bytes (\d+)-/i.exec(response.header('content-range') ?? '')?.[1]
+    if (Number(start) !== offset) { response.body.destroy(); throw new BackendError('interoperability', 'The server sent another part of the file than requested', { path: ref.path }) }
+    return connect(response.body, new PassThrough(), signal)
+  }
   const md5 = contentMd5(response)
   const content = connect(response.body, new VerifyingStream(md5 ? { md5 } : {}), signal)
   return range === undefined ? content : connect(content, new SliceStream(offset, length))

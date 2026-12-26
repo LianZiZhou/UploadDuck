@@ -3,7 +3,7 @@ import type { MouseEvent as ReactMouseEvent, Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../icons/index.tsx'
 import { t } from '../../shared/i18n.ts'
-import { cx, mnemonicKey } from './dom.ts'
+import { cx, isRtl, logicalKey, mnemonicKey } from './dom.ts'
 import { Glyph } from './glyph.tsx'
 import { LabelText } from './label.tsx'
 import { byLetter, step, tidy } from './menu-model.ts'
@@ -72,7 +72,7 @@ export function MenuTree(p: MenuTreeProps) {
     const level = now.current.length - 1
     const { items, active } = now.current[level]!
     clearTimeout(timer.current)
-    switch (e.key) {
+    switch (logicalKey(e.key)) {
       case 'ArrowDown': setActive(level, step(items, active, 1)); return
       case 'ArrowUp': setActive(level, step(items, active, -1)); return
       case 'Home': setActive(level, step(items, -1, 1)); return
@@ -137,9 +137,13 @@ function MenuPopup({ level, sub, openIndex, ref, onHover, onPress, onRelease, on
     const { anchor } = level
     const w = box.offsetWidth
     const h = Math.min(box.offsetHeight, H)
+    const rtl = isRtl()
+    const right = anchor.right - 3, leftSide = anchor.left + 3 - w
+    // Submenus open in reading direction unless there is only room on the other side.
+    const beside = rtl ? leftSide >= 0 || right + w > W ? leftSide : right : right + w <= W || leftSide < 0 ? right : leftSide
     const [left, top] = sub
-      ? [anchor.right - 3 + w <= W || anchor.left + 3 - w < 0 ? anchor.right - 3 : anchor.left + 3 - w, anchor.top - 3]
-      : [anchor.left, anchor.bottom + h > H && anchor.top - h >= 0 ? anchor.top - h : anchor.bottom]
+      ? [beside, anchor.top - 3]
+      : [rtl ? anchor.right - w : anchor.left, anchor.bottom + h > H && anchor.top - h >= 0 ? anchor.top - h : anchor.bottom]
     box.style.left = `${Math.max(0, Math.min(left, W - w))}px`
     box.style.top = `${Math.max(0, Math.min(top, H - h))}px`
     setScrolls(box.offsetHeight >= H && list.current!.scrollHeight > list.current!.clientHeight)

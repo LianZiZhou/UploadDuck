@@ -42,7 +42,7 @@ export function FilesView({ source }: { source: MenuSource }) {
     }
   }), [prefs['browser.columns'], widths])
 
-  const target = (row: Row | undefined) => connection && workdir && { host: connection.host, descriptor: connection.descriptor, capabilities: connection.capabilities, directory: dropDirectory(row?.item, workdir, connection.descriptor) }
+  const target = (row: Row | undefined) => connection && workdir && { host: connection.host, descriptor: connection.descriptor, capabilities: connection.capabilities, directory: dropDirectory(row?.item, workdir, session.folder) }
   const kindAt = (row: Row | undefined, e: DragEvent, payload = draggedHere()): DropKind | undefined => {
     const to = target(row)
     return to && dropKind({ types: [...e.dataTransfer.types], copy: wantsCopy(e, info.platform), ...(payload && { payload }) }, to)
@@ -64,6 +64,9 @@ export function FilesView({ source }: { source: MenuSource }) {
     if (plain && e.key === 'Enter' && !e.shiftKey && controller.prefs.bool('browser.enterkey.rename') && session.selected().length === 1) {
       e.preventDefault()
       void controller.run('file.rename')
+    } else if (plain && e.key === ' ' && !e.shiftKey && !e.repeat && info.platform === 'darwin') {
+      e.preventDefault()
+      void controller.quickLook()
     } else if (plain && e.key === 'Delete' && e.shiftKey) {
       e.preventDefault()
       void attempt(() => operations.remove(session.selected(), true))

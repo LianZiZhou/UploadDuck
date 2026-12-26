@@ -20,6 +20,8 @@ export function createTransferStore(engine: Pick<DuckBridge['engine'], 'call' | 
   const gone = new Set<string>()
   let published: TransferSnapshot[] = []
   let loaded = false
+  /** Every process of the engine has its own; answers of earlier ones do not count. */
+  let round = 0, loading = false
   let timer: ReturnType<typeof setTimeout> | undefined
 
   const publish = () => {
@@ -27,26 +29,35 @@ export function createTransferStore(engine: Pick<DuckBridge['engine'], 'call' | 
     published = [...items.values()].reverse()
     for (const l of [...listeners]) l()
   }
-  const changed = () => { timer ??= setTimeout(publish, interval) }
+  const changed = () => { if (!loading) timer ??= setTimeout(publish, interval) }
   const off = [
     engine.on('transfer.changed', t => { if (!gone.has(t.id)) { items.set(t.id, t); changed() } }),
     engine.on('transfer.removed', ({ id }) => { gone.add(id); if (items.delete(id)) changed() }),
+    // The application reports the crash itself. Transfers keep their ids, removed ones may be back.
+    engine.on('engine.restarted', () => { items.clear(); gone.clear(); load(() => {}) }),
   ]
-  engine.call('transfers.list').then(list => {
+  function load(failed: (e: unknown) => void): void {
+    const mine = ++round
+    loading = true
+    clearTimeout(timer)
+    timer = undefined
+    engine.call('transfers.list').then(list => { if (mine === round) merge(list) }, e => { if (mine === round) failed(e) })
+      .finally(() => { if (mine === round) { loading = false; publish() } })
+  }
+  function merge(list: TransferSnapshot[]): void {
     // Events received meanwhile are newer than the list, but the list defines the order.
     const early = new Map(items)
     items.clear()
     for (const t of list) if (!gone.has(t.id)) items.set(t.id, early.get(t.id) ?? t)
     for (const [id, t] of early) if (!items.has(id)) items.set(id, t)
     loaded = true
-    clearTimeout(timer)
-    publish()
-  }).catch(onError)
+  }
+  load(onError)
 
   return {
     list: () => published,
     loaded: () => loaded,
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
-    close() { clearTimeout(timer); listeners.clear(); for (const f of off) f() },
+    close() { round++; clearTimeout(timer); listeners.clear(); for (const f of off) f() },
   }
 }

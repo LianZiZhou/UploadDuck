@@ -129,8 +129,13 @@ class Transfer {
   /** Deletes everything about the transfer except the files of the user. */
   async discard(): Promise<void> {
     await this.#file.remove()
-    const { transfers } = this.#environment.deps.paths
-    for (const name of this.#uploads) await rm(join(transfers, 'uploads', name), { force: true }).catch(() => undefined)
+    const { log, paths } = this.#environment.deps
+    for (const name of this.#uploads) {
+      const file = new JsonFile<{ upload?: unknown }>(join(paths.transfers, 'uploads', name), log)
+      // Uploads in parts can contain signed addresses and leave nothing at the target. Of others an incomplete file remains
+      // there, which a later transfer must not take for the beginning of a new version; `load` deletes old entries.
+      if ((await file.read())?.upload) await file.remove()
+    }
     await this.closeJournal()
   }
 
@@ -191,7 +196,7 @@ class Transfer {
     record.finishedAt = Date.now()
     if (error && !isCanceled(error)) record.error = error.toJSON()
     const state = !error ? 'complete' : isCanceled(error) ? 'stopped' : 'failed'
-    this.#enter(state, { complete: progress.identical ? 'Skipped files whose source and target are the same' : 'Transfer complete', stopped: 'Transfer canceled', failed: 'Transfer incomplete' }[state])
+    this.#enter(state, { complete: progress.unresolved ? 'Some files still differ and could not be synchronized' : progress.identical ? 'Skipped files whose source and target are the same' : 'Transfer complete', stopped: 'Transfer canceled', failed: 'Transfer incomplete' }[state])
     await this.save()
     if (state !== 'stopped') deps.notify?.(state === 'complete' ? COMPLETE[record.request.kind] : 'Transfer incomplete', record.name, { transferId: record.id })
     return this.snapshot()

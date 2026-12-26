@@ -1,5 +1,6 @@
 import type net from 'node:net'
-import { BackendError, toBackendError } from '../errors.ts'
+import { BackendError, isCanceled, toBackendError } from '../errors.ts'
+import { createInitiator, ticketStatus } from '../kerberos/index.ts'
 import { parseChallenges } from './challenge.ts'
 import type { Challenge } from './challenge.ts'
 import type { ProxySettings } from './connector.ts'
@@ -19,30 +20,54 @@ export interface TunnelOptions {
 interface Answer { status: number; challenges: Challenge[]; /** Another request may follow on this connection. */ reusable: boolean; /** Data of the target after a success. */ rest: Buffer }
 
 const MAX_ANSWER = 64 * 1024
+/** A KDC that cannot be reached must not hold up the other ways to log in for long. */
+const KDC_TIMEOUT = 5000
 const CLOSED = 'The proxy closed the connection during the NTLM login'
 
-/** Tunnel through an HTTP proxy with CONNECT (RFC 9110, section 9.3.6), logging in with NTLM or Basic when it is asked for. */
+/** Tunnel through an HTTP proxy with CONNECT (RFC 9110, section 9.3.6), logging in with Kerberos, NTLM or Basic when it is asked for. */
 export async function openTunnel(o: TunnelOptions): Promise<net.Socket> {
-  const { proxy, authority, dial } = o
+  const { proxy, authority } = o
+  // Between two requests nobody else listens, and an error without a listener would end the process.
+  const ignore = () => {}
+  const dial = async () => (await o.dial()).on('error', ignore)
   let socket = await dial()
   let reusable = true
   const send = async (authorization?: string): Promise<Answer> => {
-    if (!reusable) { socket.destroy(); socket = await dial() }
+    if (!reusable || socket.destroyed) { socket.destroy(); socket = await dial() }
     const answer = await exchange(socket, `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Connection: Keep-Alive\r\n${authorization ? `Proxy-Authorization: ${authorization}\r\n` : ''}\r\n`, o)
     reusable = answer.reusable
     return answer
   }
+  /** Gives the connection up when the next request may take a while, as the proxy could close it meanwhile. */
+  const hangUp = () => { socket.destroy() }
   try {
     // Asks without credentials first: only the answer tells whether they have to be sent in clear text.
     let answer = await send()
     if (answer.status === 407) {
-      answer = await logIn(proxy, answer.challenges, send)
+      // Credentials are entered after the ticket was refused, or because the user prefers them.
+      if (proxy.username === undefined && answer.challenges.some(c => c.scheme === 'negotiate')) answer = await useTicket(o, send, hangUp) ?? answer
+      if (answer.status === 407) answer = await logIn(proxy, answer.challenges, send)
       if (answer.status === 407) throw new BackendError('login-failure', 'Proxy authentication failed', { status: 407 })
     }
     if (answer.status < 200 || answer.status > 299) throw new BackendError('proxy-failure', `Proxy refused the tunnel (${answer.status})`, { status: answer.status })
     if (answer.rest.length) socket.unshift(answer.rest)
-    return socket
+    return socket.off('error', ignore)
   } catch (e) { socket.destroy(); throw e }
+}
+
+/** Logs in with the Kerberos ticket of the user. Undefined without a ticket for this proxy; then nothing was sent. */
+async function useTicket({ proxy, timeout, signal }: TunnelOptions, send: (authorization: string) => Promise<Answer>, hangUp: () => void): Promise<Answer | undefined> {
+  const service = `HTTP@${proxy.host}`
+  const options = { spnego: true, timeout: Math.min(timeout, KDC_TIMEOUT), ...(signal && { signal }) }
+  if (!(await ticketStatus(service, options)).usable) return undefined
+  hangUp()
+  const initiator = await createInitiator(service, options).catch((e: unknown) => { if (isCanceled(e)) throw e })
+  if (!initiator) return undefined
+  const answer = await send(`Negotiate ${initiator.step()!.toString('base64')}`)
+  const token = answer.challenges.find(c => c.scheme === 'negotiate')?.token
+  // Proves the identity of the proxy. Not all of them send it.
+  if (answer.status !== 407 && token) initiator.step(Buffer.from(token, 'base64'))
+  return answer
 }
 
 /** Prefers NTLM, because everybody on the way to the proxy can read a password sent with Basic. */

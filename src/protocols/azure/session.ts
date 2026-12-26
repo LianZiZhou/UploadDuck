@@ -6,7 +6,7 @@ import { throwIfAborted } from '../../core/util/async.ts'
 import { isFolder, isRoot, makeItem, normalizePath, ROOT, volumeOf } from '../../core/util/paths.ts'
 import { accountOf, AzureClient, blobName, createdSince, resolveEndpoint } from './client.ts'
 import type { BlobName, Endpoint } from './client.ts'
-import { copyBlob, listVersions, revertVersion } from './copy.ts'
+import { copyBlob, listVersions, moveBlob, revertVersion } from './copy.ts'
 import { createDirectory, isHierarchical, permissionFeature, renamePath } from './datalake.ts'
 import { isCode } from './errors.ts'
 import { findFolder, hasChildren, listBlobs, listContainers, listFolder, listsPermissions } from './list.ts'
@@ -160,6 +160,7 @@ export class AzureSession extends BaseSession {
     const may = (letters: RegExp) => granted === undefined || letters.test(granted)
     // Service and user delegation signatures never cover containers and account settings.
     const account = authorization.kind !== 'sas' || authorization.sas.resourceTypes !== undefined
+    const files = (source: PathRef, target: PathRef) => [source, target].every(ref => !isRoot(ref) && !blobName(ref).root && !isFolder(ref))
     const writable: Partial<SessionFeatures> = {
       checksumAlgorithm: 'md5',
       write: (file, source, o) => writeBlob(client, file, source, o, settings),
@@ -169,8 +170,7 @@ export class AzureSession extends BaseSession {
       },
       mkdir: (directory, o) => this.#mkdir(client, directory, o?.signal),
       copy: {
-        recursive: false,
-        supported: (source, target) => [source, target].every(ref => !isRoot(ref) && !blobName(ref).root && !isFolder(ref)),
+        recursive: false, supported: files,
         run: async (source, target, o = {}) => {
           await copyBlob(client, blobName(source), blobName({ path: target.path, type: 'file' }), o)
           return stat({ path: target.path, type: 'file' }, o)
@@ -193,6 +193,15 @@ export class AzureSession extends BaseSession {
       ...readable,
       ...(may(/[cw]/) && writable),
       ...(may(/d/) && { delete: deleteFeature(client, hierarchical) }),
+      ...(!hierarchical && may(/[cw]/) && may(/d/) && {
+        move: {
+          recursive: false, supported: (source, target) => files(source, target) && source.versionId === undefined,
+          run: async (source, target, o = {}) => {
+            await moveBlob(client, blobName(source), blobName({ path: target.path, type: 'file' }), o)
+            return stat({ path: target.path, type: 'file' }, o)
+          },
+        },
+      }),
       ...((account || hierarchical) && { acl: aclFeature(client, hierarchical) }),
       ...(account && { logging: loggingFeature(client) }),
       ...(hierarchical && may(/[cwm]/) && {

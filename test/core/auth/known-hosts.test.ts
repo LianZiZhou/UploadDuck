@@ -27,8 +27,8 @@ beforeEach(async () => {
   prompts = testPrompts({ 'host-key': () => ({ accept: true, always: true }) })
 })
 afterAll(() => fs.rm(root, { recursive: true, force: true }))
-const open = (options: Record<string, string> = {}, global: string[] = []) => {
-  const known = createKnownHosts({ preferences: testPreferences({ 'ssh.knownhosts': file, ...options }), log: testLogger(), global })
+const open = (options: Record<string, string> = {}, global: string[] = [], platform: NodeJS.Platform = 'linux') => {
+  const known = createKnownHosts({ preferences: testPreferences({ 'ssh.knownhosts': file, ...options }), log: testLogger(), global, platform })
   return { known, verify: (hostname: string, port: number, key: Uint8Array) => known.verify(prompts, { hostname, port }, key) }
 }
 
@@ -100,6 +100,16 @@ describe('host key verification', () => {
     await expect(verify('files.test', 22, other)).rejects.toMatchObject({ code: 'host-key-rejected' })
     expect(prompts.asked).toHaveLength(0)
   })
+  it('takes only revocations from the global file on Windows, where other users may have created it', async () => {
+    const global = file + '.global'
+    await fs.writeFile(global, `files.test ssh-ed25519 ${key.toString('base64')}\n@revoked * ssh-ed25519 ${other.toString('base64')}\n`)
+    prompts.on['host-key'] = () => ({ accept: false, always: false })
+    const { verify, known } = open({}, [global], 'win32')
+    expect(await verify('files.test', 22, key)).toBe(false)
+    expect(prompts.asked).toMatchObject([{ changed: false }])
+    expect(await known.knownTypes({ hostname: 'files.test', port: 22 })).toEqual([])
+    await expect(verify('files.test', 22, other)).rejects.toMatchObject({ code: 'host-key-rejected' })
+  })
   it('applies revocations and types recorded without port to other ports', async () => {
     await fs.writeFile(file, `@revoked files.test ssh-ed25519 ${other.toString('base64')}\nfiles.test ssh-rsa ${fakeKey('ssh-rsa', 1).toString('base64')}\n`)
     const { verify, known } = open()
@@ -130,6 +140,13 @@ describe('host key verification', () => {
   it('reports malformed keys as such', async () => {
     for (const bad of [Buffer.alloc(2), Buffer.concat([key.subarray(0, 4), Buffer.from('ssh')]), Buffer.concat([Buffer.from([0, 0, 0, 32]), Buffer.from('ssh-ed25519-cert-v01@openssh.com')]), fakeKey('x AAAA\ngithub.com ssh-ed25519', 1)]) await expect(open().verify('files.test', 22, bad)).rejects.toMatchObject({ code: 'interoperability' })
     expect(existsSync(file)).toBe(false)
+  })
+  it('loses no entry when several processes save at the same time', async () => {
+    // Each instance stands for a process: they share nothing but the file.
+    const names = Array.from({ length: 8 }, (_, i) => `host${i}.test`)
+    expect(await Promise.all(names.map(name => open().verify(name, 22, key)))).toEqual(names.map(() => true))
+    expect((await fs.readFile(file, 'utf8')).trim().split('\n').map(l => l.split(' ')[0]).sort()).toEqual(names)
+    expect(await fs.readdir(path.dirname(file))).toEqual(['known_hosts'])
   })
   it('saves the key although another program has the file open', async () => {
     await fs.writeFile(file, 'other.test ssh-rsa AAAA\n')

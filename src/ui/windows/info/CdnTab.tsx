@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { CdnDistribution, CdnMethod } from '../../../core/contracts/index.ts'
 import { isRoot } from '../../../core/util/paths.ts'
-import { t } from '../../../shared/i18n.ts'
+import { t, tn } from '../../../shared/i18n.ts'
 import { Button, CheckBox, ComboBox, Field, GroupBox } from '../../kit/index.ts'
 import { showError } from '../shared/errors.ts'
-import { formatDuration, formatNumber } from '../shared/format.ts'
+import { formatDuration } from '../shared/format.ts'
 import { CommitBox, LABEL, Unsupported, UrlRow, type TabProps } from './controls.tsx'
 import { CDN_METHODS } from './model.ts'
 
@@ -75,7 +75,7 @@ export function CdnTab({ browser, items: refs, data, info }: TabProps) {
       {supports.purge && d.method !== 'website' && (
         <Field label={t('Invalidation:')} labelWidth={LABEL}>
           <div className="ud-row">
-            <span className="ud-grow">{purged ? t('Invalidation requested') : objects.length === 1 ? t('1 selected object') : t('{0} selected objects', formatNumber(objects.length))}</span>
+            <span className="ud-grow">{purged ? t('Invalidation requested') : tn(objects.length, '1 selected object', '{0} selected objects')}</span>
             <Button label={t('In&validate')} disabled={!objects.length || !d.enabled || loading || info.busy} onClick={purge} />
           </div>
         </Field>

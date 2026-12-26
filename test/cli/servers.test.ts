@@ -7,18 +7,8 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { startProvider } from '../core/auth/provider.ts'
-import { bundle, converse, createHome, python, runInside, startFtp, startS3, startSftp, startWebdav } from './support.ts'
+import { bundle, converse, createHome, PROFILE, python, runInside, startFtp, startS3, startSftp, startWebdav } from './support.ts'
 import type { Home, PythonServer } from './support.ts'
-
-/** Amazon S3 without encryption, for moto. */
-const PROFILE = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Protocol</key><string>s3</string><key>Vendor</key><string>moto</string><key>Description</key><string>Test server</string>
-<key>Scheme</key><string>http</string><key>Schemes</key><array><string>moto</string></array>
-<key>Default Hostname</key><string>127.0.0.1</string><key>Default Port</key><string>PORT</string>
-<key>Properties</key><dict><key>s3.bucket.virtualhost.disable</key><string>true</string></dict>
-</dict></plist>`
 
 /** Creates a distribution and prints its id, or prints the invalidated paths of one. */
 const CLOUDFRONT = `import boto3, sys
@@ -121,6 +111,23 @@ describe.skipIf(!python)('uduck with other servers', () => {
     expect((await home.run(['--move', source + '/x.txt', target + '2.txt', '-y'], { env })).code).toBe(2)
   })
 
+  it('gives the password to the only server when the other side is the local disk', async () => {
+    home.file('x.txt', 'X')
+    const disk = 'file:' + home.file('.').replaceAll('\\', '/'), target = `ftp://duck@127.0.0.1:${ftp.port}/from-disk.txt`
+    expect((await home.run(['--copy', disk + '/x.txt', target, '-y'], { env: { UDUCK_PASSWORD: 'quack' } })).code).toBe(0)
+    expect(readFileSync(join(ftp.root, 'from-disk.txt'), 'utf8')).toBe('X')
+    expect((await home.run(['--copy', target, disk + '/y.txt', '-y'], { env: { UDUCK_PASSWORD: 'quack' } })).code).toBe(0)
+    expect(home.read('y.txt')).toBe('X')
+  })
+
+  it('tells when files with the same name get a number', async () => {
+    home.file('a/i.txt', '1'); home.file('b/i.txt', '2')
+    const result = await home.run(['--upload', `ftp://duck@127.0.0.1:${ftp.port}/twice/`, 'a/i.txt', 'b/i.txt', '-y'], { env: { UDUCK_PASSWORD: 'quack' } })
+    expect(result.code).toBe(0)
+    expect(result.stderr).toContain('get a number: /twice/i.txt')
+    expect(readdirSync(join(ftp.root, 'twice')).sort()).toEqual(['i (2).txt', 'i.txt'])
+  })
+
   it('logs in anonymously', async () => {
     writeFileSync(join(ftp.root, 'public.txt'), 'p')
     expect((await home.run(['--user', 'anonymous', '--list', `ftp://127.0.0.1:${ftp.port}/public.txt`, '-y'])).stdout).toBe('public.txt\n')
@@ -171,6 +178,12 @@ describe.skipIf(!python)('uduck with other servers', () => {
     const { code, messages } = await runInside(home, ['--purge', `ftp://127.0.0.1:${ftp.port}/htdocs/css/`, '-y'], { secrets, answers: ['AKIDEXAMPLE', 'secret-key'], env: { UPLOADDUCK_S3_CLOUDFRONT_ENDPOINT: moto } })
     expect(code, messages.join('\n')).toBe(0)
     expect(boto(moto, 'paths', id)).toBe('/css/*')
+  })
+
+  it.runIf(process.platform === 'win32')('understands drive letters in file URLs', async () => {
+    home.file('disk/f.txt', 'F')
+    const folder = home.file('disk')
+    for (const url of [`file:${folder}\\`, `file:/${folder}/`, `file://${folder}/`, `file:///${folder.replaceAll('\\', '/')}/`]) expect(await home.run(['--list', url]), url).toMatchObject({ code: 0, stdout: 'f.txt\n' })
   })
 
   describe('vaults written by Cryptomator', () => {

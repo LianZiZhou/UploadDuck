@@ -54,6 +54,7 @@ it('reads the system proxy of macOS', () => {
 describe('programs of the system', () => {
   it.runIf(process.platform === 'win32')('are started by their full path, not from the current folder', async () => {
     for (const name of ['reg.exe', 'rundll32.exe']) expect(isAbsolute(systemProgram(name))).toBe(true)
+    for (const root of ['', '.', 'Windows']) expect(systemProgram('reg.exe', root)).toBe('C:\\Windows\\System32\\reg.exe')
     expect(await createPlatform({ interactive: true, env: {} }).resolveSystemProxy('https://example.net/')).toMatch(/^(DIRECT|PROXY |SOCKS5 )/)
   })
   it('open only web pages, and only when somebody can see them', async () => {

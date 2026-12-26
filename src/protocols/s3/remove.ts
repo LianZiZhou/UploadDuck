@@ -6,6 +6,7 @@ import { isFolder, isRoot, keyOf } from '../../core/util/paths.ts'
 import { isAddressable } from './endpoints.ts'
 import { hasCode, s3Error } from './errors.ts'
 import type { S3Error } from './errors.ts'
+import { head } from './files.ts'
 import { listPages, prefixOf, versionPages } from './listing.ts'
 import { promptMfa } from './mfa.ts'
 import { abortUpload } from './multipart.ts'
@@ -69,13 +70,36 @@ async function requiresMfa(s: S3Session, bucket: string, options: OpOptions): Pr
   } catch (e) { if (options.signal?.aborted) throw e; return false }
 }
 
-/** Deletes everything below a prefix, including its placeholder. */
+/** Keys of folders. */
+export const isPlaceholder = (key: string): boolean => key.endsWith('/')
+
+/** Folders that a store on a file system keeps although their last file is gone. Object stores have none. */
+async function emptyFolders(s: S3Session, bucket: string, prefix: string, known: Set<string>, options: OpOptions): Promise<void> {
+  const signal = options.signal && { signal: options.signal }
+  if (prefix && !known.has(prefix) && (await head(s, { bucket, key: prefix }, { allow: [403, 404], ...signal })).ok) known.add(prefix)
+  for await (const page of listPages(s, { bucket, prefix, delimiter: '/', ...signal })) {
+    for (const p of page.prefixes) if (p.startsWith(prefix) && p.length > prefix.length) await emptyFolders(s, bucket, p, known, options)
+  }
+}
+
+/** Ends the deletion of a folder whose files are gone: removes the placeholders, the inner ones first. */
+export async function deleteFolders(s: S3Session, bucket: string, prefix: string, placeholders: string[], options: OpOptions): Promise<void> {
+  const keys = new Set(placeholders)
+  if (!s.aws) await emptyFolders(s, bucket, prefix, keys, options)
+  await deleteKeys(s, bucket, [...keys].sort().reverse().map(key => ({ key })), options)
+}
+
+/** Deletes everything below a prefix. Placeholders follow at the end, because stores that keep files in real folders ignore the deletion of one with contents. */
 async function deleteTree(s: S3Session, directory: PathRef, options: OpOptions & { onDeleted?: (item: PathRef) => void }): Promise<void> {
   const bucket = bucketOf(directory)
+  const folders: string[] = []
   for await (const page of listPages(s, { bucket, prefix: prefixOf(directory), ...(options.signal && { signal: options.signal }) })) {
-    await deleteKeys(s, bucket, page.objects.map(o => ({ key: o.key })), options)
-    for (const { key } of page.objects) if (!key.endsWith('/')) options.onDeleted?.({ path: `/${bucket}/${key}`, type: 'file' })
+    const files = page.objects.filter(o => !isPlaceholder(o.key))
+    await deleteKeys(s, bucket, files.map(({ key }) => ({ key })), options)
+    for (const { key } of files) options.onDeleted?.({ path: `/${bucket}/${key}`, type: 'file' })
+    for (const { key } of page.objects) if (isPlaceholder(key)) folders.push(key)
   }
+  await deleteFolders(s, bucket, prefixOf(directory), folders, options)
 }
 
 /**

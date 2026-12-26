@@ -49,11 +49,10 @@ export interface DropSource {
 }
 
 /** Folder that receives a drop on `row`: the folder itself, or the one that contains the file. */
-export function dropDirectory(row: RemoteItem | undefined, workdir: PathRef, descriptor?: ProtocolDescriptor): PathRef {
+export function dropDirectory(row: RemoteItem | undefined, workdir: PathRef, folder: (path: string) => PathRef): PathRef {
   if (!row) return workdir
   if (isNavigable(row)) return directoryRef(row)
-  const parent = dirname(row.path)
-  return parent === workdir.path ? workdir : folderAt(parent, descriptor)
+  return folder(dirname(row.path))
 }
 
 export function dropKind(source: DropSource, target: DropTarget): DropKind | undefined {

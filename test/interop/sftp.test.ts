@@ -1,17 +1,19 @@
 import { createHmac } from 'node:crypto'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createReadStream, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { listAll } from '../support/conformance.ts'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { file, listAll } from '../support/conformance.ts'
 import { opensshSftpServer, available as python, startServer } from '../protocols/sftp/server.ts'
 import { installed } from './install.ts'
 import { dataFolder } from './process.ts'
 import { startRclone } from './rclone.ts'
+import { digestOf, mib, Sample } from './sample.ts'
 import { interop } from './scenarios.ts'
 import { startSftpgo } from './sftpgo.ts'
 import type { Sftpgo } from './sftpgo.ts'
-import { create, using } from './target.ts'
+import { create, open, using } from './target.ts'
 import type { Target } from './target.ts'
 
 /** Windows keeps no UNIX permissions. */
@@ -31,7 +33,61 @@ function oneTimeCode(secret: string, now = Date.now()): string {
   return String((hash.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, '0')
 }
 
+/** Forwards connections until `cut`, which resets them like a broken network. */
+async function brittle(port: number): Promise<{ port: number; cut(): void; close(): Promise<void> }> {
+  const sockets = new Set<net.Socket>()
+  const server = net.createServer(near => {
+    const far = net.connect(port, '127.0.0.1')
+    for (const [a, b] of [[near, far], [far, near]] as const) { sockets.add(a); a.pipe(b); a.on('error', () => b.destroy()); a.on('close', () => { sockets.delete(a); b.destroy() }) }
+  })
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  const cut = () => { for (const s of sockets) s.resetAndDestroy() }
+  return { port: (server.address() as net.AddressInfo).port, cut, close: () => { cut(); return new Promise(done => server.close(() => done())) } }
+}
+/** What is left of an upload that ends in the middle has to be a true beginning of the file, or resuming would hide the damage. */
+function interruptions(name: string, start: () => Promise<Target>): void {
+  describe(`${name} interruptions`, () => {
+    let target: Target
+    const data = new Sample(mib(64), 'interrupted')
+    beforeAll(async () => { target = await start() }, 60_000)
+    afterAll(async () => { await target?.close() })
+    /** Checks the stored beginning, appends the rest and compares everything. */
+    async function finish(path: string): Promise<void> {
+      const stored = () => statSync(join(target.disk!, path), { throwIfNoEntry: false })?.size
+      // rclone copies from its cache shortly after the file was closed.
+      await vi.waitFor(() => { if (stored() === undefined) throw new Error(`${path} is not stored`) }, { timeout: 10_000, interval: 200 })
+      const size = stored()!
+      expect(size).toBeGreaterThan(0)
+      expect(size).toBeLessThan(data.size)
+      expect(await digestOf(createReadStream(join(target.disk!, path)))).toEqual({ hash: data.digest(0, size), size })
+      await using(target, async session => {
+        await expect(session.features.write!(file(path), data.open(size + 1000, 1000), { size: 1000, append: true, offset: size + 1000, exists: true })).rejects.toMatchObject({ code: 'conflict', status: `resume:${size}` })
+        await session.features.write!(file(path), data.open(size), { size: data.size - size, append: true, offset: size, exists: true })
+      })
+      expect(await digestOf(createReadStream(join(target.disk!, path)))).toEqual({ hash: data.digest(), size: data.size })
+    }
+    it('keeps a true beginning when the connection breaks', async () => {
+      const proxy = await brittle(target.host.port)
+      try {
+        const { session } = await open(target, { host: { port: proxy.port } })
+        await expect(session.features.write!(file('/broken.bin'), data.open(0, data.size, { position: mib(30), run: proxy.cut }), { size: data.size })).rejects.toMatchObject({ code: 'connection-lost' })
+        await session.close()
+      } finally { await proxy.close() }
+      await new Promise(done => setTimeout(done, 1000))
+      await finish('/broken.bin')
+    }, 60_000)
+    it('keeps a true beginning when the upload is cancelled', async () => {
+      const controller = new AbortController()
+      await using(target, async session => {
+        await expect(session.features.write!(file('/canceled.bin'), data.open(0, data.size, { position: mib(30), run: () => controller.abort() }), { size: data.size, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
+      })
+      await finish('/canceled.bin')
+    }, 60_000)
+  })
+}
+
 describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
+  interruptions('SFTPGo SFTP', async () => { const server = await startSftpgo(); return server.target('sftp', duck, await server.addUser(duck)) })
   interop('SFTPGo SFTP', async () => {
     const server = await startSftpgo()
     return server.target('sftp', duck, await server.addUser(duck))
@@ -91,21 +147,22 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
 })
 
 describe.skipIf(!installed('rclone'))('rclone', () => {
+  interruptions('rclone SFTP', () => startRclone('sftp'))
   interop('rclone SFTP', () => startRclone('sftp'), WINDOWS)
 })
 
 /** Transport and login are those of asyncssh here; only the SFTP server is the one of OpenSSH. */
 describe.skipIf(!python || !opensshSftpServer)('sftp-server of OpenSSH', () => {
-  interop('OpenSSH sftp-server', async (): Promise<Target> => {
+  const start = async (): Promise<Target> => {
     const folder = dataFolder('openssh')
     const disk = join(folder, 'files')
     mkdirSync(disk)
-    let server = await startServer({ root: disk, password: duck.password, sftpServer: opensshSftpServer })
+    const server = await startServer({ root: disk, password: duck.password, sftpServer: opensshSftpServer })
     const base = '/' + disk.replaceAll('\\', '/').replace(/^([A-Za-z]):/, (_, d: string) => d.toLowerCase())
-    const target: Target = {
+    return {
       protocol: 'sftp', credentials: duck, disk, root: process.platform === 'win32' ? base : disk, host: { port: server.port },
       async close() { await server.stop(); rmSync(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) },
     }
-    return target
-  }, WINDOWS)
+  }
+  interop('OpenSSH sftp-server', start, WINDOWS)
 })

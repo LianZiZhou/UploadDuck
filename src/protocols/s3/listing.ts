@@ -59,7 +59,8 @@ export async function* listPages(s: S3Session, q: ListQuery): AsyncGenerator<Lis
     if (token) continue
     // A server without version 2 ignored `list-type` and expects a marker.
     version = 1
-    const last = [objects.at(-1)?.key, prefixes.at(-1)].filter(v => v !== undefined).sort().at(-1)
+    // Servers sort the bytes of the names.
+    const last = [objects.at(-1)?.key, prefixes.at(-1)].filter(v => v !== undefined).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).at(-1)
     const next = decode(textOf(root, 'NextMarker')) || last
     if (!next || next === marker) throw new BackendError('interoperability', 'Server returned an incomplete listing without a marker to continue')
     marker = next

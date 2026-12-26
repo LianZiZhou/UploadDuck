@@ -9,7 +9,7 @@ import { filesAllowed } from './command-state.ts'
 import type { RemoteClipboard } from './clipboard.ts'
 import { dropKind, ITEMS_TYPE, serverKey, serverType } from './drop.ts'
 import type { DropKind, RemotePayload } from './drop.ts'
-import { directoryRef, isNavigable } from './items.ts'
+import { childRef, directoryRef, folderAt, isNavigable } from './items.ts'
 import { visibleText } from '../../kit/text.ts'
 import { duplicateName, localBasename, localJoin, localName, nameProblem } from './names.ts'
 import type { Platform } from './names.ts'
@@ -105,30 +105,30 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
     const mode = request.host.transferMode ?? prefs.get('queue.transfer.type')
     if (mode !== 'browser' && prefs.bool('queue.window.open.transfer.start')) await shell.call('window.open', 'transfers')
   }
-  async function uploadRoots(paths: string[], directory: string): Promise<TransferRoot[]> {
+  async function uploadRoots(paths: string[], directory: PathRef): Promise<TransferRoot[]> {
     return Promise.all(paths.map(async local => {
       const stat = await shell.call('fs.stat', local)
       if (!stat.exists) throw new BackendError('local-not-found', undefined, { path: local })
-      return { remote: { path: joinPath(directory, localBasename(local, platform)), type: stat.directory ? 'directory' : 'file' }, local }
+      return { remote: childRef(directory, localBasename(local, platform), stat.directory ? 'directory' : 'file'), local }
     }))
   }
   async function upload(paths: string[], directory: PathRef) {
     if (!paths.length) return
     checkFolder(directory)
-    await transfer({ kind: 'upload', host: connection().host, roots: await uploadRoots(paths, directory.path) })
+    await transfer({ kind: 'upload', host: connection().host, roots: await uploadRoots(paths, directory) })
   }
   /** Copies between servers; also used when the server cannot copy by itself. */
-  function copyBetween({ host, items }: RemotePayload, targetHost: Host, directory: string) {
-    return transfer({ kind: 'copy', host, targetHost, roots: topmost(items).map(i => ({ remote: targetRef(i), target: { path: joinPath(directory, i.name), type: i.type === 'volume' ? 'directory' : i.type } })) })
+  function copyBetween({ host, items }: RemotePayload, targetHost: Host, directory: PathRef) {
+    return transfer({ kind: 'copy', host, targetHost, roots: topmost(items).map(i => ({ remote: targetRef(i), target: childRef(directory, i.name, i.type === 'volume' ? 'directory' : i.type) })) })
   }
   /** Start folder of a bookmark; asks when it has none. */
-  async function folderOf(host: Host): Promise<string | undefined> {
+  async function folderOf(host: Host): Promise<PathRef | undefined> {
     const descriptor = descriptorOf(host, await engine.call('protocols.list'))
     const usable = (path: string) => filesAllowed({ path: normalizePath(path), type: 'directory' }, descriptor)
-    if (host.defaultPath?.startsWith('/') && usable(host.defaultPath)) return normalizePath(host.defaultPath)
+    if (host.defaultPath?.startsWith('/') && usable(host.defaultPath)) return folderAt(normalizePath(host.defaultPath), descriptor)
     const problem = (path: string) => !path.startsWith('/') ? t('Enter an absolute path.') : usable(path) ? undefined : t('Files cannot be stored here. Enter a path that begins with a volume.')
     const path = await ui.text({ title: t('Upload'), message: t('Enter the folder on {0} that receives the files:', host.nickname || host.hostname), value: '/', ok: t('Upload'), icon: 'upload', validate: problem })
-    return path && normalizePath(path)
+    return path === undefined ? undefined : folderAt(normalizePath(path), descriptor)
   }
   async function duplicate(items: RemoteItem[], directory: PathRef) {
     const exists = existsIn(directory)
@@ -189,7 +189,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
           message: t('Everything in the following volumes will be deleted for good, including all folders, old versions and unfinished uploads. This cannot be undone.'),
         })
         if (!ok) return
-      } else if (!await confirm('browser.delete.confirm', { title: t('Delete'), message: deleteMessage(capabilities, trash, old), detail, ok: t('Delete'), icon: 'warning', dangerous: !trash })) return
+      } else if (!await confirm('browser.delete.confirm', { title: t('Delete'), message: deleteMessage(capabilities, trash, old), detail, ok: t('&Delete'), icon: 'warning', dangerous: !trash })) return
       await call('files.delete', id, items.map(targetRef), { trash })
     },
     async revert(items: RemoteItem[]) {
@@ -262,7 +262,7 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
         await call('files.move', id, items.map(targetRef), directory)
       } else if (kind === 'copy') await call('files.copy', id, items.map(targetRef), directory)
       else if (kind === 'duplicate') await duplicate(items, directory)
-      else await copyBetween(payload, connection().host, directory.path)
+      else await copyBetween(payload, connection().host, directory)
       return true
     },
     async copy(items: RemoteItem[], cut: boolean) {
@@ -312,8 +312,8 @@ export function createOperations({ id, duck: { engine, shell }, session, prefs, 
       const { capabilities } = connection()
       const ref = targetRef(item)
       return ui.share({
-        item, direction, password: capabilities.sharePassword,
-        recipients: () => call('files.shareRecipients', id, ref),
+        item, direction, password: capabilities.sharePassword, search: capabilities.shareSearch,
+        recipients: query => query === undefined ? call('files.shareRecipients', id, ref) : call('files.shareRecipients', id, ref, query),
         create: options => call('files.share', id, ref, { direction, ...options }),
         copy: url => { shell.call('clipboard.writeText', url).catch(e => void ui.error(e)) },
         open: url => { shell.call('shell.openExternal', url).catch(e => void ui.error(e)) },

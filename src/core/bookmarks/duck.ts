@@ -159,9 +159,11 @@ export function buildDuck(host: Host, original: PlistDict = {}): PlistDict {
   return dict
 }
 
+const MAX_SIZE = 1024 * 1024
+
 /** Raw dictionary of a bookmark file. */
 export async function readDuckDict(path: string): Promise<PlistDict> {
-  const data = await readSmallFile(path)
+  const data = await readSmallFile(path, MAX_SIZE)
   let value: PlistValue
   try { value = parsePlist(data) } catch (e) { throw new BackendError('invalid-argument', `${basename(path)} is not a valid bookmark file`, { path, cause: e }) }
   if (!isPlistDict(value) || !text(value.Protocol)) throw new BackendError('invalid-argument', `${basename(path)} is not a bookmark file`, { path })

@@ -2,12 +2,13 @@ import { app, clipboard, dialog, nativeImage, shell } from 'electron'
 import type { OpenDialogOptions } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, stat, writeFile } from 'node:fs/promises'
-import { hostname, userInfo } from 'node:os'
+import { readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir, hostname, userInfo } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import type { AppPaths, Host, OptionReader } from '../core/contracts/index.ts'
+import { privateFolder } from '../core/editor/private-folder.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import type { FileFilter, ShellMethods, WindowKind, WindowParams } from '../shared/api.ts'
 import { bool, integer, list, optional, record, text } from './arguments.ts'
@@ -86,6 +87,10 @@ export function createShell(options: ShellOptions): (w: ShellWindow) => ShellMet
     'shell.openExternal': url => openLink(text(url)),
     'shell.openPath': async path => openPath(localPath(path)),
     'shell.showItem': async path => shell.showItemInFolder(localPath(path)),
+    'shell.quickLook': async path => {
+      if (process.platform !== 'darwin') throw new BackendError('unsupported', 'Quick Look is part of macOS')
+      w.win.previewFile(localPath(path))
+    },
     'shell.openTerminal': (host, directory) => openTerminal(host, text(directory)),
     'clipboard.writeText': value => clipboard.writeText(text(value)),
     'clipboard.readFiles': async () => {
@@ -128,18 +133,32 @@ export function createShell(options: ShellOptions): (w: ShellWindow) => ShellMet
     const host: Host = { uuid: '', protocol: text(h.protocol), hostname: text(h.hostname), port: integer(h.port), ...(username && { username }), ...(identityFile && { identityFile }) }
     const command = terminalCommand(process.platform, host, directory, {
       command: prefs.getString('terminal.command.ssh', ''), bundle: prefs.getString('terminal.bundle.identifier', ''),
-      find: findProgram, ...(process.env.TERMINAL && { preferred: process.env.TERMINAL }),
+      openssh: prefs.getBoolean('terminal.openssh.enable', true), home: homedir(), find: findProgram, ...(process.env.TERMINAL && { preferred: process.env.TERMINAL }),
     })
     let { args } = command
+    let script: string | undefined
     if (command.script) {
-      const file = join(paths.temp, `terminal-${randomUUID()}${command.script.extension}`)
-      await mkdir(paths.temp, { recursive: true })
+      await removeScripts(await privateFolder(paths.temp))
+      const file = script = join(paths.temp, `${SCRIPT_PREFIX}${randomUUID()}${command.script.extension}`)
       await writeFile(file, command.script.content, { mode: 0o700, flag: 'wx' })
       args = args.map(a => a === SCRIPT ? file : a)
     }
     const child = spawn(command.file, args, { detached: true, stdio: 'ignore', env: { ...process.env, ...command.env }, ...(command.verbatim && { windowsVerbatimArguments: true }) })
     await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', e => reject(toBackendError(e))) })
     child.unref()
+    // On macOS the script deletes itself: `open` has ended before Terminal reads it.
+    if (script && process.platform === 'win32') child.once('exit', () => { void rm(script, { force: true }).catch(() => {}) })
+  }
+}
+
+const SCRIPT_PREFIX = 'terminal-'
+/** Scripts of terminals that were still open when the application ended. */
+async function removeScripts(folder: string): Promise<void> {
+  for (const name of await readdir(folder)) {
+    if (!name.startsWith(SCRIPT_PREFIX)) continue
+    const file = join(folder, name)
+    const age = Date.now() - ((await stat(file).catch(() => undefined))?.mtimeMs ?? Infinity)
+    if (age > 86_400_000) await rm(file, { force: true }).catch(() => {})
   }
 }
 

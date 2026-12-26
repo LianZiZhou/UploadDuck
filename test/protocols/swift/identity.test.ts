@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { file } from '../../support/conformance.ts'
+import { descriptors } from '../../../src/protocols/swift/descriptor.ts'
 import { SwiftMock } from './server.ts'
 import { collect, create, DEMO, open, volume } from './support.ts'
 
@@ -86,6 +87,23 @@ describe('other identity services', () => {
     await expect(failed.session.connect()).rejects.toMatchObject({ code: 'login-canceled' })
     expect(failed.context.prompts[0]!.reason).toBe('Unable to authenticate user with credentials provided.')
   })
+  it('sends an API key to Rackspace from a plain bookmark, too', async () => {
+    const { session, context } = await open(mock, { context: undefined, host: { hostname: 'lon.auth.api.rackspacecloud.com' }, credentials: { username: 'racker', password: 'a00f6f6e4b1c4b0f8a7f0c1d2e3f4a5b' } })
+    expect(auth()).toEqual({ 'RAX-KSKEY:apiKeyCredentials': { username: 'racker', apiKey: 'a00f6f6e4b1c4b0f8a7f0c1d2e3f4a5b' } })
+    expect(context.prompts).toEqual([])
+    await session.close()
+  })
+  it('creates containers in the default region of a Rackspace account', async () => {
+    mock.defaultRegion = 'RegionTwo'
+    const { session } = await open(mock, { vendor: 'rackspace', credentials: { username: 'racker', password: 'a00f6f6e4b1c4b0f8a7f0c1d2e3f4a5b' } })
+    expect(session.features.location!.defaultRegion).toBe('RegionTwo')
+    await session.features.mkdir!(volume('/new'))
+    expect(mock.region('RegionTwo').containers.has('new')).toBe(true)
+    await session.close()
+  })
+  it('offers the documented regions of Rackspace', () => {
+    expect(descriptors.map(d => [d.vendor, d.regions])).toEqual([[undefined, undefined], ['rackspace', ['DFW', 'ORD', 'IAD', 'HKG', 'SYD']], ['rackspaceuk', ['LON']]])
+  })
   it('discovers the service without a context and without sending credentials', async () => {
     const v3 = await open(mock, { context: undefined })
     expect(mock.identityLog.map(l => l.path)).toEqual(['GET /v3', 'POST /v3/auth/tokens'])
@@ -126,6 +144,27 @@ describe('regions', () => {
     expect(f.copy!.supported(file('/one/a'), file('/two/a'))).toBe(false)
     expect(f.copy!.supported(file('/one/a'), file('/both/a'))).toBe(true)
     await session.close()
+  })
+  it('never guesses which of several containers with the same name is to be changed', async () => {
+    for (const region of ['RegionOne', 'RegionTwo']) { mock.addContainer('both', region); mock.addObject('both', 'a.txt', region, {}, region) }
+    for (const listed of [false, true]) {
+      const { session } = await open(mock)
+      const f = session.features, second = { region: 'RegionTwo' }, [a, b] = [file('/both/a.txt'), file('/both/b.txt')]
+      if (listed) await collect(f.list({ path: '/', type: 'directory' }))
+      const refused = { code: 'invalid-argument', message: expect.stringContaining('RegionOne, RegionTwo') }
+      await expect(f.write!(a, bufferStream('x'), { size: 1 })).rejects.toMatchObject(refused)
+      await expect(f.delete!.run([a])).rejects.toMatchObject(refused)
+      await expect(f.delete!.run([volume('/both')])).rejects.toMatchObject(refused)
+      await expect(f.mkdir!({ path: '/both/dir', type: 'directory' })).rejects.toMatchObject(refused)
+      await expect(f.metadata!.set(a, {})).rejects.toMatchObject(refused)
+      await expect(f.acl!.set(volume('/both'), { entries: [] })).rejects.toMatchObject(refused)
+      // The region of the source also holds for a new name in the same container.
+      expect(f.move!.supported({ ...a, ...second }, b)).toBe(true)
+      expect(await f.move!.run({ ...a, ...second }, b)).toMatchObject(second)
+      await f.move!.run({ ...b, ...second }, a)
+      for (const region of ['RegionOne', 'RegionTwo']) expect([mock.keys('both', region), (await readAll(await f.read({ ...a, region }))).toString()]).toEqual([['a.txt'], region])
+      await session.close()
+    }
   })
   it('finds the region of a container that was not listed before', async () => {
     mock.addContainer('two', 'RegionTwo'); mock.addObject('two', 'a.txt', 'found', {}, 'RegionTwo')

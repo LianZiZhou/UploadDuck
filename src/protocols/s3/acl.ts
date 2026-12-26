@@ -1,7 +1,7 @@
 import type { Acl, AclFeature, OpOptions, PathRef } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { hasCode } from './errors.ts'
-import { ALL_USERS, AUTHENTICATED_USERS, buildAcl, LOG_DELIVERY, parseAcl } from './grants.ts'
+import { ALL_USERS, AUTHENTICATED_USERS, buildAcl, isDefaultAcl, LOG_DELIVERY, parseAcl } from './grants.ts'
 import type { OwnedAcl } from './grants.ts'
 import { bucketOf, isBucket, objectOf, versionQuery, xmlBody } from './objects.ts'
 import type { S3Session } from './session.ts'
@@ -63,5 +63,6 @@ export async function publish(s: S3Session, file: PathRef, options: OpOptions = 
   if (await s.aclsDisabled(bucketOf(file), options.signal)) {
     throw new BackendError('unsupported', 'The bucket does not allow ACLs. Enable them in the Object Ownership settings of the bucket or use a pre-signed URL.', { path: file.path })
   }
-  await writeAcl(s, file, { entries: [...acl.entries, { kind: 'group', identifier: ALL_USERS, role: 'READ' }] }, options)
+  // Stores that know no ACL documents may still know the canned ones.
+  await writeAcl(s, file, isDefaultAcl(acl) ? { entries: [], canned: 'public-read' } : { entries: [...acl.entries, { kind: 'group', identifier: ALL_USERS, role: 'READ' }] }, options)
 }

@@ -110,6 +110,12 @@ describe('storegate', () => {
       expect(server.find('/Home/alice/a.txt')).toBeUndefined()
     })
 
+    it('does not store the beginning of a longer source', async () => {
+      await expect(s.features.write!(file(`${ROOT}/a.bin`), bufferStream(randomBytes(PART + 5)), { size: PART })).rejects.toMatchObject({ code: 'interoperability' })
+      expect(server.find('/Home/alice/a.bin')).toBeUndefined()
+      expect(server.uploads.size).toBe(0)
+    })
+
     it('withdraws a cancelled upload', async () => {
       const controller = new AbortController()
       server.before = call => { if (call.method === 'PUT') controller.abort(); return undefined }

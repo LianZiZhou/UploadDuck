@@ -89,22 +89,23 @@ export interface ExpectedContent { offset: number; length?: number | undefined; 
  */
 export async function rangeOf(response: HttpResponse, { offset, length, size, signal }: ExpectedContent): Promise<Readable> {
   const { body, status } = response
-  const wrong = (what: string) => new BackendError('interoperability', `The server delivered other content than the file has: ${what}`, { status })
-  const refuse = (what: string): never => { body.destroy(); throw wrong(what) }
+  const wrongPart = () => new BackendError('interoperability', 'The server delivered another part of the file than requested', { status })
+  const wrongSize = (actual: number | string, wanted: number) => new BackendError('interoperability', `The server delivered ${actual} instead of ${wanted} bytes`, { status })
+  const refuse = (e: BackendError): never => { body.destroy(); throw e }
   if (status === 416) {
     await response.discard()
-    if (size !== undefined && offset < size) throw wrong('no range')
+    if (size !== undefined && offset < size) throw wrongPart()
     return emptyStream()
   }
   let skip = offset, left = length ?? Infinity, delivered = 0
   if (status === 206) {
     const [, start, total] = /^bytes (\d+)-\d+\/(\d+|\*)$/i.exec(response.header('content-range') ?? '') ?? []
-    if (Number(start) !== offset) refuse('another range')
-    if (size !== undefined && total !== '*' && Number(total) !== size) refuse(`${total} instead of ${size} bytes`)
+    if (Number(start) !== offset) refuse(wrongPart())
+    if (size !== undefined && total !== '*' && Number(total) !== size) refuse(wrongSize(total!, size))
     skip = 0
   } else {
     const total = response.header('content-length')
-    if (size !== undefined && total !== undefined && Number(total) !== size) refuse(`${total} instead of ${size} bytes`)
+    if (size !== undefined && total !== undefined && Number(total) !== size) refuse(wrongSize(total, size))
   }
   const expected = size === undefined ? undefined : Math.max(0, Math.min(length ?? Infinity, size - offset))
   const out = new Transform({
@@ -118,7 +119,7 @@ export async function rangeOf(response: HttpResponse, { offset, length, size, si
       if (left === 0) { body.unpipe(this); this.end() }
       done()
     },
-    flush(done) { done(expected !== undefined && delivered !== expected ? wrong(`${delivered} instead of ${expected} bytes`) : null) },
+    flush(done) { done(expected !== undefined && delivered !== expected ? wrongSize(delivered, expected) : null) },
   })
   // A cancellation may come before the caller listens; it still sees the error when it reads.
   out.on('error', () => undefined).once('close', () => body.destroy())

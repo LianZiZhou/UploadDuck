@@ -54,7 +54,7 @@ export async function mock(...handlers: Handler[]) {
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   cleanup.push(() => { server.closeAllConnections(); server.close() })
   const { port } = server.address() as AddressInfo
-  return { seen, port, /** Requests without a complete answer. */ open: () => running.size, connect: async (o: ConnectOptions = {}) => { const s = await connect(port, o); cleanup.push(() => s.close()); seen.length = 0; return s }, session: (o: ConnectOptions = {}) => createSession(port, o) }
+  return { seen, port, /** Requests without a complete answer. */ open: () => running.size, /** Ends idle connections. */ drop: async () => { server.closeIdleConnections(); await new Promise(r => setTimeout(r, 50)) }, connect: async (o: ConnectOptions = {}) => { const s = await connect(port, o); cleanup.push(() => s.close()); seen.length = 0; return s }, session: (o: ConnectOptions = {}) => createSession(port, o) }
 }
 
 export const buckets: Handler = r => r.method === 'GET' && r.path === '/' && r.host.startsWith('s3.') && !r.query.has('location') ? { body: xml('<ListAllMyBucketsResult><Buckets><Bucket><Name>one</Name><CreationDate>2020-01-02T03:04:05.000Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>') } : undefined

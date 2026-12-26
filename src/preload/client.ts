@@ -36,11 +36,21 @@ function engineClient(native: NativeBridge): RpcClient<EngineMethods, EngineEven
   const browsers = new Set<string>()
   engine.client.on('browser.state', s => { browsers.add(s.id) })
   engine.client.on('browser.closed', c => { browsers.delete(c.browser) })
+  /** The process this window has read its state from is gone. */
+  let stale = false
   window.addEventListener('message', e => {
     if (e.source !== window || e.origin !== location.origin) return
     const news = (e.data as { duckEngine?: EngineNews } | null)?.duckEngine
     if (!news) return
-    if (news.state === 'connected') { if (e.ports[0]) engine.attach(domPort(e.ports[0])); return }
+    if (news.state === 'connected') {
+      if (!e.ports[0]) return
+      engine.attach(domPort(e.ports[0]))
+      // Before any event of the new process, so that listeners can start over with an empty state.
+      if (stale) engine.emit('engine.restarted', null)
+      stale = false
+      return
+    }
+    stale = true
     if (news.state === 'failed') engine.fail(news.error); else engine.detach()
     for (const browser of [...browsers]) engine.emit('browser.closed', { browser, error: news.error })
   })

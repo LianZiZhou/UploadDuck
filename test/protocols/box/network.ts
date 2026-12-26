@@ -15,6 +15,8 @@ export class FakeInternet {
   readonly plain: string[] = []
   constructor(listener: RequestListener) { this.#server = createServer(listener) }
   async start(): Promise<void> { this.#server.listen(0, '127.0.0.1'); await once(this.#server, 'listening') }
+  /** Breaks all connections. */
+  async disconnect(): Promise<void> { this.#server.closeAllConnections(); await new Promise(r => setTimeout(r, 20)) }
   async stop(): Promise<void> { this.#server.closeAllConnections(); this.#server.close(); await once(this.#server, 'close') }
   readonly connector: Connector = {
     connect: ({ host, port, tls }) => new Promise((resolve, reject) => {

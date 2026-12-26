@@ -17,15 +17,19 @@ export interface Service { service: string; host: string; /** Realm of the serve
 /** Milliseconds that the clock of the KDC is ahead. */
 interface Clock { offset: number }
 /** A ticket for a service with the clock that its KDC accepted. */
-export interface ServiceTicket { credential: Credential; clock: Clock }
+export interface ServiceTicket { credential: Credential; clock: Clock; /** The name of the service is not the one that was asked for. */ renamed: boolean }
 
 /** Referrals between realms; Active Directory forests need three or four. */
 const MAX_HOPS = 10
 /** Obtained tickets, because the cache of the user is never written. */
 const obtained = new Map<string, ServiceTicket>()
 const MAX_OBTAINED = 200
+/** KDCs that did not answer, so that connections opened together do not wait one after the other, e.g. outside of the company network. */
+const failed = new Map<string, { error: unknown; until: number }>()
+const FAILURE_TIME = 10_000
+const UNREACHABLE = new Set(['connection-timeout', 'connection-refused', 'connection-lost', 'resolve-failed'])
 
-export const isValid = (c: Credential, offset: number, call: Call): boolean => c.endTime * 1000 > call.environment.now() + offset
+const isValid = (c: Credential, offset: number, call: Call): boolean => c.endTime * 1000 > call.environment.now() + offset
 const canUse = (c: Credential): boolean => SUPPORTED.includes(c.key.type)
 
 /** The ticket that the user got by logging in, or why there is none that can be used. */
@@ -54,18 +58,29 @@ export async function serviceTicket(cache: CredentialCache, s: Service, config: 
   for (let i = 0; i < names.length; i++) {
     const host = names[i]!
     const cached = cachedTicket(cache, s, host, call)
-    if (cached) return { credential: cached, clock }
+    const fromDns = host !== s.host
+    if (fromDns) call.log.info('Using the host name from DNS for Kerberos', { entered: s.host, canonical: host })
+    if (cached) return { credential: cached, clock, renamed: fromDns }
     if ('reason' in login) { unknown = new BackendError('login-failure', login.reason); continue }
-    const key = createHash('sha256').update(login.credential.ticket).update(JSON.stringify([s.service, host, s.realm])).digest('hex')
+    const key = createHash('sha256').update(login.credential.ticket).update(JSON.stringify([s.service, host, s.realm, fromDns])).digest('hex')
     const earlier = obtained.get(key)
     if (earlier && isValid(earlier.credential, earlier.clock.offset, call)) return earlier
+    const failure = failed.get(key)
+    if (failure && failure.until > Date.now()) throw failure.error
     try {
-      const ticket = { credential: await obtain(login.credential, [s.service, host], s.realm, clock, config, call), clock }
+      const credential = await obtain(login.credential, [s.service, host], s.realm, clock, config, call)
+      // KDCs may know an alias; their answer is encrypted for us, so that nobody else can choose the name.
+      const renamed = fromDns || credential.server.name.join('/') !== `${s.service}/${host}`
+      const ticket = { credential, clock, renamed }
       for (const [k, t] of obtained) if (obtained.size >= MAX_OBTAINED || !isValid(t.credential, t.clock.offset, call)) obtained.delete(k)
       obtained.set(key, ticket)
       return ticket
     } catch (e) {
-      if (!isUnknownService(e)) throw e
+      if (!isUnknownService(e)) {
+        for (const [k, f] of failed) if (failed.size >= MAX_OBTAINED || f.until <= Date.now()) failed.delete(k)
+        if (e instanceof BackendError && UNREACHABLE.has(e.code)) failed.set(key, { error: e, until: Date.now() + FAILURE_TIME })
+        throw e
+      }
       unknown ??= e
       if (config.canonicalize === 'fallback' && i === 0) {
         const canonical = await canonicalName(host, config, call)

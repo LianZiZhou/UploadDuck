@@ -50,6 +50,32 @@ describe('transfer store', () => {
     expect(store.list().map(x => [x.id, x.state])).toEqual([['new', 'running'], ['a', 'complete']])
   })
 
+  test('starts again with a new engine process', async () => {
+    let round = 0
+    const pending: { answer: (list: ReturnType<typeof transfer>[]) => void; fail: (e: Error) => void }[] = []
+    const engine = fakeEngine({ 'transfers.list': () => round++ ? new Promise((answer, fail) => { pending.push({ answer, fail }) }) : Promise.resolve([transfer('a'), transfer('b')]) })
+    const errors = vi.fn()
+    const store = createTransferStore(engine, 100, errors)
+    await flush()
+    engine.emit('transfer.removed', { id: 'b' })
+    engine.emit('engine.restarted', null)
+    // This process ended as well before it could answer.
+    engine.emit('engine.restarted', null)
+    engine.emit('transfer.changed', transfer('a', { state: 'stopped' }))
+    pending[0]!.answer([transfer('a'), transfer('old')])
+    await flush()
+    // The old list stays until the new one is there; the late answer never counts.
+    expect(store.list().map(x => x.id)).not.toContain('old')
+    pending[1]!.answer([transfer('a', { state: 'stopped' }), transfer('b', { state: 'stopped' })])
+    await flush()
+    expect(store.list().map(x => [x.id, x.state])).toEqual([['b', 'stopped'], ['a', 'stopped']])
+    engine.emit('engine.restarted', null)
+    pending[2]!.fail(new Error('gone'))
+    await flush()
+    expect(store.list()).toEqual([])
+    expect(errors).not.toHaveBeenCalled()
+  })
+
   test('stops listening when closed', async () => {
     const engine = fakeEngine({ 'transfers.list': async () => [] })
     const store = createTransferStore(engine)

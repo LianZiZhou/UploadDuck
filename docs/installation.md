@@ -37,7 +37,7 @@ Passwords are kept in the keyring of the desktop (*Secret Service*: GNOME Keyrin
 
 `uduck` is part of every package. The deb and rpm packages install it as `/usr/bin/uduck`. Elsewhere, add its folder to `PATH` or create a link:
 
-- Windows: `resources\bin` in the program folder contains `uduck.cmd`.
+- Windows: `resources\bin` in the program folder contains `uduck.exe`.
 - macOS: `sudo ln -s /Applications/UploadDuck.app/Contents/Resources/bin/uduck /usr/local/bin/uduck`
 - Linux, unpacked archive: `resources/bin/uduck`
 

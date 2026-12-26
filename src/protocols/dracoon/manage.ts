@@ -69,16 +69,17 @@ export class NodeManager {
       const existing = await this.#tree.node({ path: target.path, type: 'file' }, signal).catch(e => { if (isMissing(e)) return undefined; throw e })
       if (existing?.type === 'file' && existing.id !== node.id) replaced = existing
     }
-    if (replaced) {
-      if (node.permissions?.change === false) throw new BackendError('access-denied', 'You are not allowed to rename this file', { path: source.path })
+    if (replaced && node.permissions?.change === false) throw new BackendError('access-denied', 'You are not allowed to rename this file', { path: source.path })
+    let renamed: ApiNode
+    try {
       // Renaming has no strategy for conflicts. The replaced file remains in the recycle bin.
-      await this.#remove(replaced.id, signal)
-    }
-    const renamed = await this.#update(node, { name: basename(target.path) }, signal).catch(async e => {
+      if (replaced) await this.#remove(replaced.id, signal)
+      renamed = await this.#update(node, { name: basename(target.path) }, signal)
+    } catch (e) {
       // Independent of `signal`, which may be the reason for getting here. Fails when the file has been renamed nevertheless.
       if (replaced) await this.#restore(replaced.id, 'fail', AbortSignal.timeout(10_000)).catch(r => this.#http.context.log.warn('Cannot restore the replaced file', { reason: toBackendError(r).message }))
       throw e
-    })
+    }
     this.#tree.forget(source.path)
     this.#tree.forget(target.path)
     return this.#tree.item(renamed, dirname(target.path))

@@ -7,11 +7,11 @@ import { fileURLToPath } from 'node:url'
 import { sleep } from '../../../../src/core/util/async.ts'
 
 const root = new URL('../../../../', import.meta.url)
-const python = fileURLToPath(new URL('.venv-test/Scripts/python.exe', root))
+const python = ['.venv-test/Scripts/python.exe', '.venv-test/bin/python'].map(p => fileURLToPath(new URL(p, root))).find(existsSync)
 const temp = fileURLToPath(new URL('.tmp/smb', root))
 
 /** Why the servers cannot run here, or undefined. */
-export const unavailable: string | undefined = !existsSync(python) ? '.venv-test is missing'
+export const unavailable: string | undefined = !python ? '.venv-test is missing'
   : spawnSync(python, ['-c', 'import impacket.smbserver, smbprotocol, spnego, win32file'], { stdio: 'ignore' }).status !== 0 ? 'impacket, smbprotocol or pywin32 is not installed in .venv-test' : undefined
 
 export interface PythonProcess {
@@ -28,7 +28,7 @@ export interface PythonProcess {
 export function startPython(script: string, args: (folder: string) => string[]): PythonProcess {
   mkdirSync(temp, { recursive: true })
   const folder = mkdtempSync(join(temp, 'run-'))
-  const child = spawn(python, [fileURLToPath(new URL(script, import.meta.url)), ...args(folder)], { stdio: 'pipe', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', TMP: folder, TEMP: folder } })
+  const child = spawn(python!, [fileURLToPath(new URL(script, import.meta.url)), ...args(folder)], { stdio: 'pipe', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', TMP: folder, TEMP: folder } })
   const lines: string[] = []
   const waiting: { resolve: (line: string) => void; reject: (e: Error) => void }[] = []
   let rest = '', errors = '', ended = false

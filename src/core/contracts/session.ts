@@ -339,7 +339,10 @@ export interface ShareFeature {
   upload?: { supported(item: PathRef): boolean; create(item: PathRef, options?: ShareOptions): Promise<UrlEntry> }
   /** Password can be set on links. */
   readonly password: boolean
-  recipients?(item: PathRef, options?: OpOptions): Promise<Choice[]>
+  /** People, groups or audiences to share with. `query` narrows them down where the server can search. */
+  recipients?(item: PathRef, options?: OpOptions & { query?: string }): Promise<Choice[]>
+  /** The server lists recipients only for a search term; without one `recipients` returns nothing. */
+  readonly recipientSearch?: boolean
 }
 
 export type UrlKind = 'web' | 'provider' | 'cdn' | 'signed' | 'origin' | 'share' | 'torrent' | 'authenticated'

@@ -1,5 +1,5 @@
 import type { MessagePortMain, ParentPort } from 'electron'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { BackendError } from '../../../src/core/errors.ts'
 import type { EngineCommand, EngineReply, PlatformMethods } from '../../../src/engine/messages.ts'
 import type { EngineEvents, EngineMethods } from '../../../src/shared/api.ts'
@@ -39,12 +39,19 @@ const methods = (windowId: string) => ({
     else if (name === 'calls') return calls
     else if (name === 'execute') (await import('node:child_process')).execFileSync(args[0] as string, args[1] as string[])
     else if (name === 'init') return init
+    else if (name === 'cwd') return process.cwd()
+    else if (name === 'hang') setTimeout(() => { for (;;); }, 20)
+    else if (name === 'note') appendFileSync(`${init.paths.support}/notes.txt`, JSON.stringify(args) + '\n')
   },
   'host.parse': async (url: string) => host(new URL(url).hostname || decodeURIComponent(url.split('/').pop()!)),
   'oauth.callback': async (url: string) => { calls.push(['oauth.callback', url]) },
   'prefs.set': async (key: string, value?: string) => { for (const s of servers.values()) s.emit('prefs.changed', { key, ...(value !== undefined && { value }) }) },
   'bookmarks.list': async () => [],
-  'engine.shutdown': async () => { writeFileSync(`${init.paths.support}/shutdown.txt`, windowId) },
+  'engine.shutdown': async () => {
+    const slow = `${init.paths.support}/slow-shutdown.txt`
+    if (existsSync(slow)) { rmSync(slow); await new Promise(done => setTimeout(done, 4000)) }
+    writeFileSync(`${init.paths.support}/shutdown.txt`, windowId)
+  },
 }) as unknown as EngineMethods
 
 parentPort.on('message', ({ data, ports }) => {
@@ -52,11 +59,15 @@ parentPort.on('message', ({ data, ports }) => {
   if (command.type === 'init') {
     init = command
     platform = createRpcClient(portLike(ports[0]!))
+    appendFileSync(`${command.paths.support}/starts.txt`, `${process.ppid}\n`)
+    const crashes = `${command.paths.support}/crash-early.txt`
+    const left = existsSync(crashes) ? Number(readFileSync(crashes, 'utf8')) : 0
+    if (left > 0) { writeFileSync(crashes, String(left - 1)); process.exit(9) }
     const file = `${command.paths.support}/fail-once.txt`
     if (existsSync(file)) {
       rmSync(file)
       parentPort.postMessage({ type: 'failed', error: new BackendError('local-access-denied', 'Folder is locked').toJSON() } satisfies EngineReply)
-    }
+    } else parentPort.postMessage({ type: 'ready' } satisfies EngineReply)
   }
   if (command.type === 'connect-window') servers.set(command.windowId, serveRpc(portLike(ports[0]!), methods(command.windowId)))
 })

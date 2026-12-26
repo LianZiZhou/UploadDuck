@@ -44,7 +44,7 @@ const OPTION_INFO = {
   throttle: { value: 'bytes', text: 'Limit the bandwidth, in bytes per second' },
   retry: { short: 'r', value: 'count', implied: '1', text: 'Repeat requests that failed because of the network' },
   nokeychain: { text: 'Neither save passwords nor use saved ones' },
-  assumeyes: { short: 'y', text: 'Answer questions with yes. Never accepts a changed host key' },
+  assumeyes: { short: 'y', text: 'Answer questions with yes. Never accepts a changed host key or certificate' },
   quiet: { short: 'q', text: 'No progress messages' },
   verbose: { short: 'v', text: 'Print the protocol transcript' },
   debug: { text: 'Print what the program does; the variable logging=debug, info, warn or error sets another level' },

@@ -99,11 +99,13 @@ interface Visitor {
   value(keyword: string, args: string[]): void
 }
 
-async function walk(file: string, active: boolean, visitor: Visitor, depth = 0): Promise<void> {
+async function walk(file: string, active: boolean, visitor: Visitor, parents: string[] = []): Promise<void> {
+  // OpenSSH gives up as well. Going on would read files that include each other an exponential number of times.
+  if (parents.includes(file) || parents.length > MAX_INCLUDE_DEPTH) throw new BackendError('invalid-argument', `The SSH configuration file ${file} includes itself`)
   const text = await readFile(file, 'utf8').catch(() => '')
   let applies = active
   for (const line of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    const [, keyword, rest] = /^\s*([A-Za-z]\w*)\s*[\s=]\s*(.*?)\s*$/.exec(line) ?? []
+    const [, keyword, rest] = /^([A-Za-z]\w*)(?:\s*=\s*|\s+)(.*)$/.exec(line.trim()) ?? []
     if (keyword === undefined || rest === undefined) continue
     const key = keyword.toLowerCase()
     // The command is passed to the shell as written.
@@ -112,10 +114,10 @@ async function walk(file: string, active: boolean, visitor: Visitor, depth = 0):
     if (key === 'host') applies = active && visitor.host(args)
     else if (key === 'match') applies = active && visitor.match(args)
     else if (key !== 'include') { if (applies) visitor.value(key, args) }
-    else if (depth < MAX_INCLUDE_DEPTH) {
+    else {
       for (const pattern of args) {
         const path = expandHome(expandEnvironment(pattern))
-        for (const match of await expandGlob(isAbsolute(path) ? path : join(homedir(), '.ssh', path))) await walk(match, applies, visitor, depth + 1)
+        for (const match of await expandGlob(isAbsolute(path) ? path : join(homedir(), '.ssh', path))) await walk(match, applies, visitor, [...parents, file])
       }
     }
   }

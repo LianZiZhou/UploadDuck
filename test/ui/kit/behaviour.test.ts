@@ -223,6 +223,21 @@ describe.skipIf(headless)('list view', () => {
       return { ...out, log: await js('log'), checked: await js('bookmarks.checked'), selection: await js('bookmarks.selection'), wide: await js('document.querySelector(".bookmarks .k-row").offsetWidth === document.querySelector(".bookmarks .k-list-scroll").clientWidth') }`)
     expect(r).toEqual({ order: ['beta', 'alpha', 'gamma', 'delta'], log: ['reorder alpha gamma', 'stop beta'], checked: true, selection: ['alpha'], wide: true })
   })
+  test('right-to-left windows mirror rows, keys, menus and column borders', async () => {
+    const r = await run('page=browser', `
+      const out = {}
+      await js('(document.documentElement.dir = "rtl", 0)'); await wait(100)
+      out.aligned = await js('["name", "size"].map((id, i) => { const h = document.querySelector("[data-column=" + id + "]").getBoundingClientRect(), c = document.querySelector("[data-key=images] .k-cell:nth-child(" + (i + 1) + ")").getBoundingClientRect(); return Math.abs(h.right - c.right) < 1 && Math.abs(h.left - c.left) < 1 })')
+      await click('[data-key=images] .k-first > .k-cell-text')
+      const s = () => js('[state.selection.join(), state.closed.join()]')
+      await key('Right'); out.collapsed = await s(); await key('Left'); out.expanded = await s(); await key('Left'); out.inside = await s()
+      const e = await js('(() => { const b = document.querySelector("[data-column=name]").getBoundingClientRect(); return { x: Math.round(b.left) + 1, y: Math.round(b.top + 8), w: b.width } })()')
+      await drag([{ x: e.x, y: e.y }, { x: e.x - 20, y: e.y }, { x: e.x - 50, y: e.y }]); out.wider = Math.round((await js('state.columns'))[0][1] - e.w)
+      await key('f', ['alt']); await key('h'); out.submenu = await js('(() => { const [a, b] = [...document.querySelectorAll(".k-menu")].map(m => m.getBoundingClientRect()); return b.right <= a.left + 7 })()')
+      await key('Right'); out.back = await js('document.querySelectorAll(".k-menu").length'); await key('Left'); out.again = await js('document.querySelectorAll(".k-menu").length')
+      return out`)
+    expect(r).toEqual({ aligned: [true, true], collapsed: ['images', 'css,images'], expanded: ['images', 'css'], inside: ['thumbs', 'css'], wider: 50, submenu: true, back: 1, again: 2 })
+  })
   test('100 000 rows stay virtual and fast', async () => {
     const r = await run('page=huge', `
       const rows = () => js('document.querySelectorAll(".k-row").length')

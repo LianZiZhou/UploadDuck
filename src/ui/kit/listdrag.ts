@@ -1,5 +1,5 @@
 import type { DragEvent } from 'react'
-import { clamp } from './dom.ts'
+import { clamp, isRtl } from './dom.ts'
 
 export interface BandOptions {
   scroller: HTMLElement
@@ -8,7 +8,7 @@ export interface BandOptions {
   box: HTMLElement
   headerHeight: number
   rowHeight: number
-  /** A rectangle completely to the right of the rows touches none of them. */
+  /** A rectangle completely beside the rows touches none of them. */
   rowWidth: number
   onStart: () => void
   /** Rows covered by the rectangle; `last < first` = none. Called when the range changes. */
@@ -32,7 +32,8 @@ export function trackBand(e: { clientX: number; clientY: number }, o: BandOption
     const [left, right, top, bottom] = [Math.min(x, start.x), Math.max(x, start.x), Math.min(y, start.y), Math.max(y, start.y)]
     Object.assign(o.box.style, { display: 'block', left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px` })
     const first = Math.floor(top / o.rowHeight)
-    const last = left >= o.rowWidth ? -1 : Math.floor(bottom / o.rowHeight)
+    const beside = isRtl() ? right <= area.width - o.rowWidth : left >= o.rowWidth
+    const last = beside ? -1 : Math.floor(bottom / o.rowHeight)
     if (`${first}:${last}` !== shown) { shown = `${first}:${last}`; o.onRange(first, last) }
   }
   // Outside of the view the list scrolls, faster with more distance.

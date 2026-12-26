@@ -1,10 +1,11 @@
 import { build } from 'esbuild'
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { main } from '../../src/cli/main.ts'
+import { compile } from '../../build/cli/launcher.mjs'
 
 export const python = [resolve('.venv-test/Scripts/python.exe'), resolve('.venv-test/bin/python')].find(p => existsSync(p))
 if (!python) console.warn('Skipping tests of uduck against real servers: .venv-test is missing')
@@ -74,17 +75,37 @@ export function createHome(cli: string): Home {
   }
 }
 
+/**
+ * Installs the bundle like the packages for Windows and returns the path of uduck.exe: the launcher starts UploadDuck.exe, here
+ * the program that runs this test, with resources/app.asar/dist/cli.cjs.
+ */
+export function install(cli: string, name = 'app'): string {
+  const root = join(dirname(cli), name), launcher = join(root, 'resources', 'bin', 'uduck.exe')
+  if (existsSync(launcher)) return launcher
+  // Electron takes everything with this name for an archive. Here it is a folder.
+  process.noAsar = true
+  mkdirSync(join(root, 'resources', 'app.asar', 'dist'), { recursive: true })
+  const folder = dirname(process.execPath), program = basename(process.execPath)
+  // Electron needs the libraries next to it.
+  for (const file of process.versions.electron ? readdirSync(folder) : [program]) {
+    const from = join(folder, file), to = join(root, file === program ? 'UploadDuck.exe' : file)
+    if (!statSync(from).isFile()) continue
+    try { linkSync(from, to) } catch { copyFileSync(from, to) }
+  }
+  // Electron only looks for packages inside of the application.
+  writeFileSync(join(root, 'resources', 'app.asar', 'dist', 'cli.cjs'), `require(${JSON.stringify(cli)})`)
+  process.noAsar = false
+  compile(launcher)
+  return launcher
+}
+
 export interface Dialogue { output: string; code: number; /** Pattern that never appeared. */ missing: string | null }
 /** Runs uduck in a terminal. Every step waits for a pattern in the output and then types the text. The console of Windows omits spaces at the end. */
-export async function converse(home: Home, args: string[], steps: [pattern: string, input: string][], options: RunOptions & { timeout?: number } = {}): Promise<Dialogue> {
+export async function converse(home: Home, args: string[], steps: [pattern: string, input: string][], options: RunOptions & { timeout?: number; /** Always use uduck.exe. */ launcher?: boolean } = {}): Promise<Dialogue> {
   const env = { ...home.env, ...options.env }
-  let command = [process.execPath, home.cli, ...args]
-  if (process.versions.electron && process.platform === 'win32') {
-    // A program for windows joins the console of the program that starts it, like in build/cli/uduck.cmd.
-    const script = join(home.path, 'uduck.cmd')
-    writeFileSync(script, `@"${process.execPath}" "${home.cli}" %*\r\n`)
-    command = [process.env.ComSpec!, '/d', '/c', script, ...args]
-  }
+  // Electron is a program for windows and has no console of its own.
+  const launched = process.platform === 'win32' && (options.launcher || process.versions.electron !== undefined)
+  const command = [...(launched ? [install(home.cli)] : [process.execPath, home.cli]), ...args]
   const config = { command, cwd: options.cwd ?? home.file('.'), steps, timeout: options.timeout ?? 15 }
   const child = spawn(python!, [resolve('test/cli/terminal.py'), JSON.stringify(config)], { env: { ...env, TERM: 'xterm-256color', PYTHONUTF8: '1' }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   let output = '', errors = ''
@@ -138,5 +159,15 @@ export const startSftp = (config: Record<string, unknown> = {}) => startPython(r
 export const startFtp = (config: Record<string, unknown> = {}) => startPython(root => [resolve('test/protocols/ftp/server.py'), JSON.stringify({ root, ...config })], Number)
 /** wsgidav; user `tester`, password `s3cret:pass`. */
 export const startWebdav = () => startPython(root => [resolve('test/protocols/webdav/wsgidav_server.py'), root, 'basic'], Number)
+/** Amazon S3 without encryption, for moto. */
+export const PROFILE = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Protocol</key><string>s3</string><key>Vendor</key><string>moto</string><key>Description</key><string>Test server</string>
+<key>Scheme</key><string>http</string><key>Schemes</key><array><string>moto</string></array>
+<key>Default Hostname</key><string>127.0.0.1</string><key>Default Port</key><string>PORT</string>
+<key>Properties</key><dict><key>s3.bucket.virtualhost.disable</key><string>true</string></dict>
+</dict></plist>`
+
 /** moto; accepts every access key. */
 export const startS3 = () => startPython(() => ['-m', 'moto.server', '-H', '127.0.0.1', '-p', '0'], line => Number(/Running on http:\/\/127\.0\.0\.1:(\d+)/.exec(line)?.[1]) || undefined, 'stderr')

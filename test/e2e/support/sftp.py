@@ -1,5 +1,5 @@
 """SFTP server that can be cut off and started again: port and host key are given. Usage: sftp.py <JSON configuration>. Prints its port."""
-import asyncio, json, os, sys
+import asyncio, json, os, posixpath, sys
 import asyncssh
 
 config = json.loads(sys.argv[1])
@@ -48,21 +48,24 @@ class Files(asyncssh.SFTPServer):
         return super().write(file_obj, offset, data)
 
     def patch(self, path, attrs):
-        if os.name != 'nt' or path not in self.modes:
-            return attrs
-        attrs = asyncssh.SFTPAttrs.from_local(attrs)
-        attrs.permissions = attrs.permissions & ~0o7777 | self.modes[path]
+        if path in self.modes:
+            attrs.permissions = attrs.permissions & ~0o7777 | self.modes[path]
         return attrs
 
     def stat(self, path):
-        return self.patch(path, super().stat(path))
+        return self.patch(path, asyncssh.SFTPAttrs.from_local(super().stat(path)))
 
     def lstat(self, path):
-        return self.patch(path, super().lstat(path))
+        return self.patch(path, asyncssh.SFTPAttrs.from_local(super().lstat(path)))
+
+    async def scandir(self, path):
+        async for name in super().scandir(path):
+            self.patch(posixpath.join(path, name.filename), name.attrs)
+            yield name
 
     def setstat(self, path, attrs):
         super().setstat(path, attrs)
-        if attrs.permissions is not None:
+        if os.name == 'nt' and attrs.permissions is not None:
             self.modes[path] = attrs.permissions & 0o7777
 
 

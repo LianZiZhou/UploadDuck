@@ -9,12 +9,13 @@ import { createHasher } from '../util/checksum.ts'
 import { basename, dirname, joinPath, refOf } from '../util/paths.ts'
 import { hashFile, sameHash } from './checksum.ts'
 import { isMissing, localError } from './errors.ts'
-import { JsonFile } from './files.ts'
+import { JsonFile, statLocal } from './files.ts'
 import type { Facts, Unit } from './model.ts'
+import { sibling } from './model.ts'
 import { temporaryName } from './names.ts'
 import type { FileProgress } from './progress.ts'
 import type { Run } from './run.ts'
-import { RESUMABLE, attempt, uploadRecordPath } from './run.ts'
+import { RESUMABLE, attempt, sourceKey, uploadRecordPath } from './run.ts'
 import { defaultAttributes } from './settings.ts'
 import { meter } from './streams.ts'
 
@@ -29,6 +30,8 @@ export interface Origin {
 
 /** Persisted state of an unfinished upload. */
 interface UploadState extends Partial<ResumeRecord> {
+  /** The file that was read, see `sourceKey`. */
+  source: string
   size: number
   modified?: number
   /** Remote path that receives the data; differs from the target for temporary names. */
@@ -77,15 +80,38 @@ interface Job {
 
 /** Uploads one file: in parts when the server offers that, otherwise as one stream that is continued after failures. */
 export async function store(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<void> {
+  for (let again = false; ; again = true) {
+    try { return await storeVersion(run, unit, file, origin) } catch (e) {
+      const now = unit.way === 'up' && !run.signal.aborted ? await statLocal(unit.local!) : undefined
+      if (!now || (now.size === unit.source.size && now.modified === unit.source.modified)) throw e
+      if (again || now.folder) throw new BackendError('local-io', 'The file has changed during the upload', { path: unit.local!, cause: e })
+      unit.source = now
+      // What the first round has stored belongs to the old version.
+      if (unit.decision === 'append') unit.decision = 'replace'
+      file.reset()
+    }
+  }
+}
+
+async function storeVersion(run: Run, unit: Unit, file: FileProgress, origin: Origin): Promise<void> {
   const target = unit.target ?? unit.remote, { size, modified } = unit.source
-  const record = new JsonFile<UploadState>(uploadRecordPath(run, unit, target.path), run.deps.log)
-  const found = size !== undefined && size >= RESUMABLE ? await record.read() : undefined
-  const valid = found && !run.fresh && found.size === size && found.modified === modified
+  const record = new JsonFile<UploadState>(uploadRecordPath(run, target.path), run.deps.log)
+  const found = unit.decision === 'append' || (size !== undefined && size >= RESUMABLE) ? await record.read() : undefined
+  const own = found?.source === sourceKey(run, unit)
+  const valid = found && own && !run.fresh && found.size === size && found.modified === modified
+  // The file on the server is known to be the beginning of another version.
+  if (found && !valid && unit.decision === 'append') unit.decision = 'replace'
   const job: Job = { run, unit, file, origin, target, size, record, saved: valid ? found : undefined, written: undefined, archived: !!valid && (!found.before || !!found.archived), hash: undefined }
-  if (found?.upload && !valid) await abandon(job, found.upload)
-  const stored = await writeStream(job) ?? await writeParts(job)
-  await complete(job, stored)
-  if (size === undefined || size >= RESUMABLE) await forget(job)
+  if (found?.upload && own && !valid) await abandon(job, found.upload)
+  try {
+    const stored = await writeStream(job) ?? await writeParts(job)
+    await complete(job, stored)
+  } catch (e) {
+    // Small files are sent again as a whole, but a later transfer has to know that the one on the server is incomplete.
+    if (job.written && size !== undefined && size < RESUMABLE) await remember(job, {})
+    throw e
+  }
+  if (found || size === undefined || size >= RESUMABLE || run.uploads.has(localBasename(record.path))) await forget(job)
 }
 
 /** Upload states can contain signed addresses, so they do not stay longer than needed. */
@@ -107,14 +133,13 @@ function multipartFor(session: Session, { origin, size, target }: Job): Multipar
 }
 
 async function remember(job: Job, change: Partial<UploadState>): Promise<void> {
-  if (job.size === undefined || job.size < RESUMABLE) return
   if (!job.saved) {
     await mkdir(localDirname(job.record.path), { recursive: true })
     job.run.uploads.add(localBasename(job.record.path))
   }
   const { existing, source: { modified } } = job.unit
   const before = existing ? { size: existing.size, modified: existing.modified } : null
-  job.saved = { size: job.size, ...(modified !== undefined && { modified }), path: job.written!.path, before, ...job.saved, ...(job.archived && { archived: true }), ...change, savedAt: Date.now() }
+  job.saved = { source: sourceKey(job.run, job.unit), size: job.size!, ...(modified !== undefined && { modified }), path: job.written!.path, before, ...job.saved, ...(job.archived && { archived: true }), ...change, savedAt: Date.now() }
   await job.record.save(() => job.saved!)
 }
 
@@ -124,7 +149,7 @@ function destination(job: Job, session: Session, append: boolean): PathRef {
   const { run, target } = job, { move } = session.features
   if (append || run.bulk || !run.options.getBoolean('queue.upload.file.temporary', false)) return job.written = target
   const format = run.options.getString('queue.upload.file.temporary.format', '{0}-{1}')
-  const temporary: PathRef = { path: job.saved?.path ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, randomUUID())), type: 'file' }
+  const temporary = sibling(target, job.saved?.path ?? joinPath(dirname(target.path), temporaryName(basename(target.path), format, randomUUID())), 'file')
   return job.written = temporary.path !== target.path && move?.supported(temporary, target) ? temporary : target
 }
 
@@ -133,6 +158,7 @@ async function archive(job: Job, session: Session): Promise<void> {
   const { run, target, unit } = job
   if (!unit.existing || job.archived || !run.deps.versioning.enabled(session, target)) return
   await run.deps.versioning.save(session, target, run.signal)
+  unit.existing = null
   job.archived = true
 }
 
@@ -318,9 +344,9 @@ interface Parts { upload: ResumeRecord['upload']; parts: UploadedPart[]; partSiz
 
 /** Finds the unfinished upload of an earlier run and what the server has of it. */
 async function resumeParts(job: Job, feature: MultipartFeature): Promise<Parts | undefined> {
-  const { run, saved } = job, size = job.size!, o = { signal: run.signal }
+  const { run, saved } = job, size = job.size!, { modified } = job.unit.source, o = { signal: run.signal }
   // Uploads of other programs are only continued when the user wants to resume.
-  const upload = saved?.upload ?? (run.action === 'resume' && !run.fresh && job.written === job.target ? (await feature.pending?.(job.written, o))?.[0] : undefined)
+  const upload = saved?.upload ?? (run.action === 'resume' && !run.fresh && job.written === job.target ? (await feature.pending?.(job.written, { ...o, size, ...(modified !== undefined && { modified }) }))?.[0] : undefined)
   if (!upload) return undefined
   let parts = saved?.parts ?? []
   if (feature.listParts) {
@@ -345,7 +371,7 @@ async function resumeParts(job: Job, feature: MultipartFeature): Promise<Parts |
 async function sameParts({ run, origin, saved }: Job, parts: UploadedPart[], partSize: number): Promise<boolean> {
   for (const { number, size, checksum, etag } of parts) {
     const own = saved?.parts?.find(p => p.number === number && p.size === size)
-    if (own && (checksum && own.checksum ? sameHash(own.checksum, checksum) : own.etag === etag)) continue
+    if (own && (own.etag !== undefined && etag !== undefined ? own.etag === etag : !checksum || !own.checksum || sameHash(own.checksum, checksum))) continue
     // Only our own record or a checksum proves what a part contains.
     if (!checksum || !origin.local) return false
     if (!sameHash(await hashFile(origin.local, checksum.algorithm, run.signal, (number - 1) * partSize, size), checksum)) return false

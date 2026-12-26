@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
@@ -17,7 +18,10 @@ export interface KerberosConfig {
   domains: Map<string, string>
   dnsLookupKdc: boolean
   dnsLookupRealm: boolean
-  /** Replace the host name with the canonical one: always, never, or when the KDC does not know it as entered. */
+  /**
+   * Replace the host name with the one that DNS returns: always, never, or when the KDC does not know it as entered. Whoever controls
+   * the network can then choose the service, so that it has to be configured, unlike in MIT Kerberos.
+   */
   canonicalize: 'always' | 'never' | 'fallback'
   /** Canonical names come from the address of the host. */
   reverseLookup: boolean
@@ -35,10 +39,14 @@ const MAX_INCLUDES = 100
 export function configFiles(e: Environment): string[] {
   const v = e.variables, windows = e.platform === 'win32'
   if (v.KRB5_CONFIG) return v.KRB5_CONFIG.split(windows ? ';' : ':').filter(Boolean)
-  if (windows) return [v.APPDATA && win32.join(v.APPDATA, 'MIT/Kerberos5/krb5.ini'), v.ProgramData && win32.join(v.ProgramData, 'MIT/Kerberos5/krb5.ini'), v.SystemRoot && win32.join(v.SystemRoot, 'krb5.ini')].filter(f => !!f) as string[]
+  // Every user may create folders in ProgramData, so that only the one of an installed MIT Kerberos can be trusted.
+  if (windows) return [v.APPDATA && win32.join(v.APPDATA, 'MIT/Kerberos5/krb5.ini'), v.ProgramData && hasMitKerberos(e) && win32.join(v.ProgramData, 'MIT/Kerberos5/krb5.ini'), v.SystemRoot && win32.join(v.SystemRoot, 'krb5.ini')].filter(f => !!f) as string[]
   if (e.platform === 'darwin') return [posix.join(v.HOME ?? homedir(), 'Library/Preferences/edu.mit.Kerberos'), '/Library/Preferences/edu.mit.Kerberos', '/etc/krb5.conf']
   return ['/etc/krb5.conf', '/usr/local/etc/krb5.conf']
 }
+
+/** MIT Kerberos for Windows is installed. */
+export const hasMitKerberos = ({ variables: { ProgramFiles } }: Environment): boolean => !!ProgramFiles && existsSync(win32.join(ProgramFiles, 'MIT/Kerberos'))
 
 export async function loadConfig(e: Environment): Promise<KerberosConfig> {
   const root = newSection()
@@ -48,14 +56,13 @@ export async function loadConfig(e: Environment): Promise<KerberosConfig> {
   const value = (name: string) => defaults.values.get(name)?.[0]
   const flag = (name: string, fallback: boolean) => { const v = value(name); return v === undefined ? fallback : isTrue(v) }
   const defaultRealm = value('default_realm'), cacheName = value('default_ccache_name'), canonicalize = value('dns_canonicalize_hostname')
-  const permitted = enctypes(value('permitted_enctypes')), requested = enctypes(value('default_tgs_enctypes'))
+  const permitted = enctypes(value('permitted_enctypes')), requested = enctypes(value('default_tgs_enctypes') ?? value('permitted_enctypes'))
   return {
     ...(defaultRealm && { defaultRealm }), ...(cacheName && { cacheName: expandTokens(cacheName, e) }),
     kdcs: new Map([...root.sections.get('realms')?.sections ?? []].flatMap(([realm, s]) => { const kdcs = s.values.get('kdc'); return kdcs ? [[realm, kdcs]] : [] })),
     domains: new Map([...root.sections.get('domain_realm')?.values ?? []].map(([domain, [realm]]) => [domain.toLowerCase(), realm!])),
     dnsLookupKdc: flag('dns_lookup_kdc', flag('dns_fallback', true)), dnsLookupRealm: flag('dns_lookup_realm', flag('dns_fallback', false)),
-    // MIT Kerberos trusts DNS unless told otherwise. The entered name first is safer and finds the same services.
-    canonicalize: canonicalize === undefined || canonicalize.toLowerCase() === 'fallback' ? 'fallback' : isTrue(canonicalize) ? 'always' : 'never',
+    canonicalize: canonicalize === undefined ? 'never' : canonicalize.toLowerCase() === 'fallback' ? 'fallback' : isTrue(canonicalize) ? 'always' : 'never',
     reverseLookup: flag('rdns', true),
     enctypes: requested.filter(t => permitted.includes(t)),
     udpLimit: Number(value('udp_preference_limit') ?? 1465) || 0,

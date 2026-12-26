@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { Icon } from '../icons/index.tsx'
-import { cx, parseLabel, root } from './dom.ts'
+import { cx, logicalKey, parseLabel, root } from './dom.ts'
 import { LabelText } from './label.tsx'
 import type { TabsProps } from './types.ts'
 
@@ -49,7 +49,7 @@ export function Tabs(p: TabsProps) {
   }
   const focusTab = (tab: string | undefined) => { if (tab) requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>(`[data-tab="${CSS.escape(tab)}"]`)?.focus()) }
   const onStripKey = (e: KeyboardEvent) => {
-    const move = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key] as 1 | -1 | undefined
+    const move = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[logicalKey(e.key)] as 1 | -1 | undefined
     if (move) focusTab(select(current + move, move))
     else if (e.key === 'Home') focusTab(select(0, 1))
     else if (e.key === 'End') focusTab(select(p.tabs.length - 1, -1))

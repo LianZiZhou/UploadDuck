@@ -3,6 +3,7 @@ import type { UrlEntry } from '../../core/contracts/index.ts'
 import { toBackendError } from '../../core/errors.ts'
 import type { HttpResponse } from '../../core/net/http.ts'
 import type { TempUrlDigest } from './capabilities.ts'
+import { largeObjectKind } from './headers.ts'
 import type { ObjectPlace, Place, SwiftStore } from './store.ts'
 
 export interface TempUrl { method: 'GET' | 'PUT' | 'HEAD' | 'POST' | 'DELETE'; /** Unix seconds. */ expires: number; /** Decoded path from `/v1/` on. */ path: string; key: string | Buffer; digest: TempUrlDigest }
@@ -21,8 +22,8 @@ export function signUrl(url: string, options: Omit<TempUrl, 'path'>): string {
   return `${url}?temp_url_sig=${encodeURIComponent(signature)}&temp_url_expires=${options.expires}`
 }
 
-/** Secret from the account or the container. Segments of large objects are only covered by the one of the account. */
-async function secretKey(store: SwiftStore, place: Place & { container: string }, signal?: AbortSignal): Promise<Buffer | undefined> {
+/** Secret from the account or the container. The latter does not open the segments of large objects in another container. */
+async function secretKey(store: SwiftStore, place: ObjectPlace, signal?: AbortSignal): Promise<Buffer | undefined> {
   const read = async (target: Place, owner: string): Promise<Buffer | undefined> => {
     let headers: HttpResponse
     try { headers = await store.headers(target, signal) } catch (e) {
@@ -33,7 +34,11 @@ async function secretKey(store: SwiftStore, place: Place & { container: string }
     // The server signs with the bytes of the header.
     return value ? Buffer.from(value, 'latin1') : undefined
   }
-  return await read({ region: place.region }, 'account') ?? await read({ region: place.region, container: place.container }, 'container')
+  const account = await read({ region: place.region }, 'account')
+  const container = account ?? await read({ region: place.region, container: place.container }, 'container')
+  if (account || !container) return account
+  const object = await store.head(place, signal)
+  return object && largeObjectKind(object) ? undefined : container
 }
 
 const HOUR = 3600

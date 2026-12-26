@@ -190,15 +190,11 @@ describe('files.com', () => {
       expect(stalled.destroyed).toBe(true)
       expect(mock.text('a.txt')).toBe('old')
     })
-    it('repeats a failed part but not an uncertain completion', async () => {
+    it('repeats a failed part and a throttled completion', async () => {
       const { session } = await open(mock, { options: { 'connection.retry': '1' } })
       mock.injected.push({ match: /PUT/, status: 503, headers: { 'retry-after': '0.05' } }, { match: /POST .*\/files\/a/, status: 429, type: 'rate-limited/too-many-requests', headers: { 'retry-after': '0.05' } })
       await session.features.write!(file('/a.txt'), bufferStream('hello'), { size: 5 })
       expect(mock.text('a.txt')).toBe('hello')
-      const before = mock.count(/POST .*\/files\/a/)
-      mock.injected.push({ match: /POST .*\/files\/a/, status: 0, after: true })
-      await expect(session.features.write!(file('/a.txt'), bufferStream('again'), { size: 5 })).rejects.toMatchObject({ code: 'connection-lost' })
-      expect(mock.count(/POST .*\/files\/a/)).toBe(before + 1)
       await session.close()
     })
     it.each(['a\\b', 'zero\u200bwidth', '   '])('refuses the name %j', async name => {

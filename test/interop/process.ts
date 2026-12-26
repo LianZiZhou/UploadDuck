@@ -119,9 +119,9 @@ export async function launch(folder: string, program: Program): Promise<Service>
     const check = async () => (await Promise.all(ports.map(accepts))).every(Boolean) && (!ready || await ready().catch(() => false))
     for (const end = Date.now() + patience; !await check(); await pause(50)) {
       if (!state.ended && Date.now() < end) continue
-      const text = output().slice(-6000)
+      const text = output().slice(-6000), problem = state.ended ? 'has ended' : `is not ready after ${patience / 1000} seconds`
       await close()
-      throw new Error(`${basename(program.command)} ${state.ended ? 'has ended' : 'is not ready'}:\n${text}`)
+      throw new Error(`${basename(program.command)} ${problem}:\n${text}`)
     }
     if (verified) return
     const open = await exposed(state.pid)

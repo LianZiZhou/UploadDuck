@@ -2,10 +2,9 @@ import { useEffect, useState, type ComponentType } from 'react'
 import type { PathRef } from '../../../core/contracts/index.ts'
 import { basename } from '../../../core/util/paths.ts'
 import type { BrowserState, InfoTab, WindowParams } from '../../../shared/api.ts'
-import { t } from '../../../shared/i18n.ts'
+import { t, tn } from '../../../shared/i18n.ts'
 import { Button, DialogHost, ProgressBar, StatusBar, Tabs, WindowFrame } from '../../kit/index.ts'
 import { errorText } from '../shared/errors.ts'
-import { formatNumber } from '../shared/format.ts'
 import { AclTab } from './AclTab.tsx'
 import { CdnTab } from './CdnTab.tsx'
 import type { TabProps } from './controls.tsx'
@@ -55,7 +54,7 @@ export function InfoWindow({ params }: { id: string; params: WindowParams }) {
   // The chosen tab comes back as soon as a selection supports it again.
   const tab = tabs.includes(wanted) ? wanted : 'general'
   const info = useInfo(browser?.id, items, tab)
-  const name = items.length === 1 ? basename(items[0]!.path) : t('{0} items', formatNumber(items.length))
+  const name = items.length === 1 ? basename(items[0]!.path) : tn(items.length, '1 item', '{0} items')
   const caption = items.length ? t('Info - {0}', name) : t('Info')
   useEffect(() => {
     const refresh = (e: KeyboardEvent) => { if (e.key === 'F5' || (e.key.toLowerCase() === 'r' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); info.reload() } }

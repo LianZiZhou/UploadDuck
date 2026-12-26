@@ -18,6 +18,8 @@ interface ExecOptions { input?: Buffer; signal?: AbortSignal; onOutput(chunk: Bu
 
 const TOOLS = ['tar', 'gzip', 'bzip2', 'zip', 'unzip', 'cp', 'md5sum', 'sha1sum', 'sha256sum', 'sha384sum', 'sha512sum', 'shasum', 'md5', 'sha1', 'sha256', 'sha384', 'sha512', 'openssl']
 const PROBE_TIMEOUT = 5000
+/** The answer is much shorter, unless something else is running there. */
+const MAX_PROBE = 64 * 1024
 /** Servers limit the number of open channels, usually to 10. */
 const MAX_SCRIPTS = 4
 
@@ -29,10 +31,11 @@ export async function probeShell(transport: Transport, signal?: AbortSignal): Pr
   const marker = randomUUID()
   // The login shell may be any program. It only has to start `sh`, which reads the script from its input.
   const script = `{ echo posix; cd && pwd -P; echo "$(locale -a 2>/dev/null | grep -iE '^(C|en_US)\\.utf-?8$' | head -n 1)"; for t in ${TOOLS.join(' ')}; do command -v $t >/dev/null 2>&1 && echo +$t; done; exit 0; } </dev/null\n`
-  const timeout = AbortSignal.timeout(PROBE_TIMEOUT)
+  const enough = new AbortController()
+  const limits = [AbortSignal.timeout(PROBE_TIMEOUT), enough.signal, ...signal ? [signal] : []]
   let output = ''
   try {
-    await exec(transport, `echo ${marker}; sh`, { input: Buffer.from(script), signal: signal ? AbortSignal.any([signal, timeout]) : timeout, onOutput: (chunk, stderr) => { if (!stderr) output += chunk.toString('latin1') } })
+    await exec(transport, `echo ${marker}; sh`, { input: Buffer.from(script), signal: AbortSignal.any(limits), onOutput: (chunk, stderr) => { if (!stderr) output += chunk.toString('latin1'); if (output.length > MAX_PROBE) enough.abort() } })
   } catch (e) {
     if (signal?.aborted || transport.failure) throw e
   }
@@ -46,9 +49,9 @@ export async function probeShell(transport: Transport, signal?: AbortSignal): Pr
 }
 
 /** Runs a command until it ends. Resolves with the exit status, or the name of the signal that ended it. */
-async function exec(transport: Transport, command: string, options: ExecOptions): Promise<number | string | undefined> {
+async function exec(transport: Transport, command: string | Buffer, options: ExecOptions): Promise<number | string | undefined> {
   const { input, signal, onOutput } = options
-  const channel = await openChannel(transport, (client, callback) => client.exec(command, callback), signal)
+  const channel = await openChannel(transport, (client, callback) => client.exec(command as string, callback), signal) // passes bytes on unchanged
   return new Promise((resolve, reject) => {
     let status: number | string | undefined
     const onAbort = () => {
@@ -118,7 +121,7 @@ export class Shell {
   async command(command: string, onOutput: (line: string) => void, options: { signal?: AbortSignal; cwd?: PathRef } = {}): Promise<void> {
     const { signal, cwd } = options
     const streams = [new LineSplitter(onOutput), new LineSplitter(onOutput)] as const
-    const line = cwd && this.sharesFiles ? `cd ${quote(cwd.path)} && ${command}` : command
+    const line = cwd && this.sharesFiles ? Buffer.concat([Buffer.from(`cd ${this.quote(cwd.path)} && `, 'latin1'), Buffer.from(command)]) : command
     const status = await exec(this.#transport, line, { ...(signal && { signal }), onOutput: (chunk, stderr) => streams[stderr ? 1 : 0].write(chunk) })
     for (const s of streams) s.end()
     if (status !== 0 && status !== undefined) onOutput(typeof status === 'number' ? `Exit status ${status}` : `Ended by signal ${status}`)
@@ -158,12 +161,12 @@ export class Shell {
         if (!items.length) throw new BackendError('invalid-argument', 'No files to archive')
         const base = commonParent(items.map(i => i.path))
         const skip = base === '/' ? 1 : base.length + 1
-        // Names that start with a dash would be taken for options.
-        const names = items.map(i => i.path.slice(skip) || '.').map(n => this.quote(n.startsWith('-') ? './' + n : n)).join(' ')
-        const file = this.quote(target.path)
-        // `zip` would add to an existing archive.
-        const command = format === 'zip' ? `rm -f ${file} && zip -qry ${file} ${names}` : `tar -c${COMPRESSION[format]}f ${file} ${names}`
-        await this.run(`cd ${this.quote(base)} && ${command}`, { ...options, path: target.path })
+        // Names that start with a dash would be taken for options, and `tar` of BSD and macOS reads `@name` as an archive.
+        const names = items.map(i => i.path.slice(skip) || '.').map(n => this.quote(/^[-@]/.test(n) ? './' + n : n)).join(' ')
+        const [file, part] = [target.path, `${target.path}.${randomUUID().slice(0, 8)}.tmp`].map(p => this.quote(p))
+        // An incomplete archive must not look like a complete one, nor cost the previous one.
+        const command = `${format === 'zip' ? 'zip -qry' : `tar -c${COMPRESSION[format]}f`} ${part} ${names}`
+        await this.run(`cd ${this.quote(base)} && ${command} && mv -f ${part} ${file} || { rm -f ${part}; exit 1; }`, { ...options, path: target.path })
       },
       expand: async (archive, options = {}) => {
         const format = formatOf(archive.path)
@@ -181,7 +184,8 @@ export class Shell {
 const DIGESTS = { sha256: 64, sha512: 128, sha384: 96, sha1: 40, md5: 32 } as const
 const COMPRESSION = { tar: '', 'tar.gz': 'z', 'tar.bz2': 'j' } as const
 
-export const quote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`
+/** Backslashes stay outside of the quotes as well, because fish gives them a meaning there. */
+export const quote = (text: string): string => `'${text.replace(/['\\]/g, `'\\$&'`)}'`
 
 function formatOf(path: string): ArchiveFormat | undefined {
   const extension = /\.(tar|tar\.gz|tgz|tar\.bz2|tbz2?|zip)$/i.exec(path)?.[1]?.toLowerCase()

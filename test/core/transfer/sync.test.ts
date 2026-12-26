@@ -1,3 +1,4 @@
+import { lstatSync, symlinkSync } from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { SyncAction, TransferPromptItem } from '../../../src/core/contracts/index.ts'
 import { directionOf } from '../../../src/core/transfer/sync.ts'
@@ -82,6 +83,49 @@ describe('synchronisation', () => {
     expect((await h.run(request(h))).files.done).toBe(1)
     expect(items.filter(i => i.warning).map(i => [i.name, i.direction])).toEqual([['differs', 'none'], ['mixed', 'none']])
     expect(items.some(i => i.name === 'equal')).toBe(false)
+  })
+
+  it('leaves names alone that are a link on one side', async t => {
+    const unresolved: TransferPromptItem[] = []
+    const h = start({ deps: { unresolved: (_t, items) => { unresolved.push(...items) } } })
+    const link = (path: string) => h.server.nodes.set(path, { type: 'symlink', data: Buffer.alloc(0), attributes: {}, target: '/elsewhere' })
+    h.server.put('/elsewhere/precious', 'p')
+    link('/data/remote-link'); put(h.local('data', 'remote-link', 'x.txt'), 'local', recent); link('/data/file-link'); put(h.local('data', 'file-link'), 'local', recent)
+    h.server.put('/data/local-link/y.txt', 'remote'); put(h.local('outside', 'z'), 'z')
+    link('/data/only-here')
+    try { symlinkSync(h.local('outside'), h.local('data', 'local-link'), 'junction') } catch { return t.skip() }
+    const before = remoteTree(h.server), operations: string[] = []
+    h.server.before = op => { operations.push(op) }
+    for (const sync of ['mirror', 'upload', 'download'] as const) expect((await h.run(request(h, { sync }))).files.total).toBe(0)
+    expect(operations.filter(o => ['write', 'mkdir', 'symlink', 'read', 'delete'].includes(o))).toEqual([])
+    expect(remoteTree(h.server)).toEqual(before)
+    expect(lstatSync(h.local('data', 'local-link')).isSymbolicLink()).toBe(true)
+    expect(unresolved.slice(0, 3).map(i => [i.name, i.warning])).toEqual(['file-link', 'local-link', 'remote-link'].map(n => [n, 'One side is a symbolic link']))
+  })
+
+  it('tells what it could not synchronise', async () => {
+    for (const sync of ['mirror', undefined] as const) {
+      const unresolved: [string, TransferPromptItem[]][] = []
+      const h = start({ deps: { unresolved: (t, items) => { unresolved.push([t.id, items]) } } })
+      h.server.put('/data/differs', 'longer', { modified: old }); put(h.local('data', 'differs'), 'short', old)
+      h.server.put('/data/mixed', 'file'); put(h.local('data', 'mixed', 'x'), '')
+      const t = await h.run(request(h, sync && { sync }))
+      expect(t).toMatchObject({ state: 'complete', message: 'Some files still differ and could not be synchronized', files: { total: 0 } })
+      expect(unresolved.map(([id, items]) => [id, items.map(i => [i.name, i.direction, !!i.warning])])).toEqual([[t.id, [['differs', 'none', true], ['mixed', 'none', true]]]])
+      expect(h.prompts).toHaveLength(sync ? 0 : 1)
+    }
+  })
+
+  it('asks the server for a checksum only when size and dates cannot decide', async () => {
+    const asked: string[] = []
+    const h = start({ features: f => ({ ...f, checksum: async p => { asked.push(p.path); return { algorithm: 'md5', hash: '8d777f385d3dfec8815d20f7496026dc' } } }) })
+    for (const [name, text, modified] of [['equal', 'data', recent], ['same-date', 'data', old], ['other-size', 'other', recent], ['changed', 'DATA', recent]] as const) { h.server.put('/data/' + name, text === 'DATA' ? 'data' : text, { modified }); put(h.local('data', name), text === 'DATA' ? 'DATA' : 'data', old) }
+    expect((await h.run(request(h, { sync: 'mirror' }))).files.done).toBe(2)
+    expect(asked.sort()).toEqual(['/data/changed', '/data/equal'])
+    asked.length = 0
+    h.server.put('/data/equal', 'data', { modified: recent + 86_400_000 })
+    expect((await h.run({ kind: 'download', exists: 'compare', roots: request(h).roots })).files).toMatchObject({ done: 0, skipped: 4 })
+    expect(asked).toEqual(['/data/equal'])
   })
 
   it('decides directions like documented', () => {

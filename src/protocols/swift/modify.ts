@@ -1,9 +1,9 @@
 import type { DeleteFeature, OpOptions, PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
 import { mapLimit, sleep, throwIfAborted } from '../../core/util/async.ts'
-import { isDescendant, isRoot, keyOf, makeItem } from '../../core/util/paths.ts'
+import { isDescendant, isRoot, keyOf, makeItem, volumeOf } from '../../core/util/paths.ts'
 import { hasChildren } from './browse.ts'
-import { archiveContainer, cleansSegments, createSegmentsContainer, discardSegments, existingRows, hasSegments, inspectObject, ownSegments, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, serverCopy, uncertain, versioningOf } from './segments.ts'
+import { archiveContainer, cleansSegments, createSegmentsContainer, discardSegments, existingRows, hasSegments, inspectObject, ownSegments, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, serverCopy, staleSegments, uncertain, versioningOf } from './segments.ts'
 import type { Leftovers, ObjectInfo } from './segments.ts'
 import type { ObjectPlace, Place, SwiftStore } from './store.ts'
 import { deleteVersion } from './versions.ts'
@@ -15,7 +15,7 @@ export async function remove(store: SwiftStore, items: PathRef[], options: Param
   throwIfAborted(signal)
   const files = items.filter(i => i.versionId === undefined && i.type !== 'directory' && keyOf(i.path))
   if (files.length) {
-    const places = await mapLimit(files, PARALLEL, f => store.locate(f, signal))
+    const places = await mapLimit(files, PARALLEL, f => store.locate(f, signal, true))
     const failures = await removeFiles(store, places, signal)
     const failed = new Set(failures.map(f => f.place))
     files.forEach((file, i) => { if (!failed.has(places[i]!)) onDeleted?.(file) })
@@ -24,15 +24,15 @@ export async function remove(store: SwiftStore, items: PathRef[], options: Param
   for (const item of items.filter(i => !files.includes(i))) {
     if (isRoot(item)) throw new BackendError('invalid-argument', 'The account cannot be deleted', { path: '/' })
     if (item.versionId !== undefined) await deleteVersion(store, item, signal)
-    else if (keyOf(item.path)) await removeFolder(store, await store.locate(item, signal), signal)
-    else await removeContainer(store, await store.locate(item, signal), signal)
+    else if (keyOf(item.path)) await removeFolder(store, await store.locate(item, signal, true), signal)
+    else await removeContainer(store, await store.locate(item, signal, true), signal)
     onDeleted?.(item)
   }
 }
 
 /** Deletes files, and the segments of those that are large objects unless `keepSegments`. */
 async function removeFiles(store: SwiftStore, places: ObjectPlace[], signal?: AbortSignal, keepSegments = false) {
-  const leftovers = keepSegments ? [] : await mapLimit(places, PARALLEL, async p => await hasSegments(store, p.region, signal) ? ownSegments(store, p, await inspectObject(store, p, signal), signal) : [])
+  const leftovers = keepSegments ? [] : await mapLimit(places, PARALLEL, p => staleSegments(store, p, signal))
   const failures = await removeObjects(store, places, signal)
   const failed = new Set(failures.map(f => f.place))
   await discardSegments(store, leftovers.filter((_, i) => !failed.has(places[i]!)).flat(), signal)
@@ -104,14 +104,20 @@ async function hasRows(store: SwiftStore, place: Place, signal?: AbortSignal): P
 
 type TransferOptions = OpOptions & { overwrite?: boolean }
 
+/** A new name in the same container is in the same region. */
+function targetOf(source: PathRef, target: PathRef): PathRef {
+  const region = target.region ?? (volumeOf(source.path) === volumeOf(target.path) ? source.region : undefined)
+  return { path: target.path, type: target.type, ...(region !== undefined && { region }) }
+}
+
 export function transferSupported(store: SwiftStore, source: PathRef, target: PathRef): boolean {
   const region = store.peek(source)
-  return region !== undefined && region === store.peek(target) && !!keyOf(source.path) && !!keyOf(target.path)
+  return region !== undefined && region === store.peek(targetOf(source, target)) && !!keyOf(source.path) && !!keyOf(target.path)
 }
 
 export async function transfer(store: SwiftStore, source: PathRef, target: PathRef, move: boolean, { overwrite = false, signal }: TransferOptions = {}): Promise<RemoteItem> {
   throwIfAborted(signal)
-  const from = await store.locate(source, signal), to = await store.locate({ path: target.path, type: target.type, ...(target.region !== undefined && { region: target.region }) }, signal)
+  const from = await store.locate(source, signal, move), to = await store.locate(targetOf(source, target), signal, true)
   if (!from.key || !to.key) throw new BackendError('unsupported', 'Containers cannot be copied or renamed', { path: source.path })
   if (from.region !== to.region) throw new BackendError('unsupported', 'The server cannot copy files between regions', { path: source.path })
   if (move && source.versionId !== undefined) throw new BackendError('unsupported', 'Previous versions cannot be moved', { path: source.path })
@@ -139,7 +145,7 @@ export async function transfer(store: SwiftStore, source: PathRef, target: PathR
 /** Copies one object. Returns the segments that become obsolete once the source of a move is deleted. */
 async function transferObject(store: SwiftStore, from: ObjectPlace, to: ObjectPlace, info: ObjectInfo, move: boolean, signal?: AbortSignal): Promise<Leftovers[]> {
   const options = signal ? { signal } : {}
-  if (move && info.link) { await serverCopy(store, from, to, { link: true, ...options }); return [] }
+  if (move && info.link) { await serverCopy(store, { ...from, ...(info.version !== undefined && { version: info.version }) }, to, { link: true, ...options }); return [] }
   // Renaming keeps the segments. Not so in another container with its own readers, nor with versioning, where the old
   // manifest stays and would lose its segments together with the new one.
   if (move && info.large && from.container === to.container && !await versioningOf(store, from, signal)) { await serverCopy(store, from, to, { manifest: true, ...options }); return [] }
@@ -178,12 +184,12 @@ async function transferFolder(store: SwiftStore, from: ObjectPlace, to: ObjectPl
   for await (const rows of store.rows({ region, container: from.container }, { prefix: from.key + '/' }, signal)) {
     found = true
     const places: ObjectPlace[] = []
-    const obsolete = await mapLimit(rows, PARALLEL, async ({ name = '', bytes: size = 0, symlink_path }, i) => {
+    const obsolete = await mapLimit(rows, PARALLEL, async ({ name = '', bytes: size = 0, symlink_path, version_symlink }, i) => {
       const place = places[i] = { region, container: from.container, key: name }
       const target = { region, container: to.container, key: to.key + name.slice(from.key.length) }
-      const info = segmented || size > region.capabilities.maxFileSize ? await inspectObject(store, place, signal) : undefined
-      const stale = segmented ? await ownSegments(store, target, await inspectObject(store, target, signal), signal) : []
-      return [...stale, ...await transferObject(store, place, target, info ?? { large: undefined, size, directory: false, link: symlink_path !== undefined, headers: {} }, move, signal)]
+      const info = segmented || size > region.capabilities.maxFileSize || version_symlink && !size ? await inspectObject(store, place, signal) : undefined
+      const stale = await staleSegments(store, target, signal)
+      return [...stale, ...await transferObject(store, place, target, info ?? { large: undefined, size, directory: false, link: symlink_path !== undefined && !version_symlink, headers: {} }, move, signal)]
     })
     if (move) {
       const [failure] = await removeObjects(store, places, signal)

@@ -36,7 +36,7 @@ sudo systemctl stop ssh.socket ssh.service || true
 bash "$data/restart.sh" || true
 
 for port in 2201 2202 2203 2204; do wait_for port_open 127.0.0.1 $port; done
-restart="bash $data/restart.sh"
+restart=$(restart_command "bash $data/restart.sh")
 target openssh-password PROTOCOL=sftp PORT=2201 USER=$user PASSWORD=$password PATH=/home/$user/openssh-password "RESTART=$restart"
 target openssh-key PROTOCOL=sftp PORT=2202 USER=$user "KEY=$data/key" PATH=/home/$user/openssh-key "RESTART=$restart"
 target openssh-cert PROTOCOL=sftp PORT=2203 USER=$user "KEY=$data/certified" PATH=/home/$user/openssh-cert "RESTART=$restart"

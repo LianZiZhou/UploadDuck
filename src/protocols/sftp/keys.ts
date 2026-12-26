@@ -1,5 +1,6 @@
 import { createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, sign as cryptoSign, timingSafeEqual } from 'node:crypto'
 import type { JsonWebKeyInput, KeyObject } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js'
 import ssh2 from 'ssh2'
 import { BackendError } from '../../core/errors.ts'
@@ -63,6 +64,9 @@ export function signatureAlgorithms(blob: Buffer, supported: string[] | undefine
 }
 /** The algorithm that names the signature itself, which differs for certificates. */
 export const plainAlgorithm = (algorithm: string): string => algorithm.replace(CERTIFICATE, '')
+
+/** Undefined when the file does not contain a private key. One character per byte: the MAC of PuTTY covers the comment, whatever its encoding is. */
+export const readKeyFile = async (path: string): Promise<KeyFile | undefined> => parsePrivateKey(await readFile(path, 'latin1'))
 
 /** Detects the format of a private key file: OpenSSH, PEM (PKCS#1, SEC 1, PKCS#8, DSA) or PuTTY. */
 export function parsePrivateKey(text: string): KeyFile | undefined {
@@ -165,7 +169,7 @@ function puttyKey(text: string): KeyFile {
       plain = Buffer.concat([decipher.update(stored), decipher.final()])
     }
     const mac = createHmac(version === 3 ? 'sha256' : 'sha1', secrets.mac)
-      .update(Buffer.concat([string(type), string(cipher), string(Buffer.from(fields.Comment ?? '', 'utf8')), string(publicKey), string(plain)])).digest()
+      .update(Buffer.concat([string(type), string(cipher), string(Buffer.from(fields.Comment ?? '', 'latin1')), string(publicKey), string(plain)])).digest()
     const expected = Buffer.from(fields['Private-MAC']!, 'hex')
     if (expected.length !== mac.length || !timingSafeEqual(mac, expected)) throw encrypted ? wrongPassphrase() : invalid('The PuTTY key file is damaged')
     return signer(puttyKeyObject(type, publicKey, plain), publicKey)

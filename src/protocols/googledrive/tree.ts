@@ -29,6 +29,11 @@ export function placeOf(path: string): { area: Area; depth: number } {
 /** The root and the folders in it exist only in this client. */
 export const isFixed = (path: string): boolean => path.split('/').length <= 2
 export const isSharedDrive = (path: string): boolean => path.startsWith(SHARED_DRIVES + '/') && path.split('/').length === 3
+/** Id of the folder that `file` is in at `path`. The collections of this client have none, although their items have parents elsewhere. */
+export function parentIdOf(path: string, file: DriveFile): string | undefined {
+  const parent = dirname(path)
+  return isFixed(parent) && parent !== MY_DRIVE ? undefined : file.parents?.[0]
+}
 export const inTrash = (path: string): boolean => path.startsWith(TRASH + '/')
 
 type Corpus = Record<string, string | boolean>
@@ -45,6 +50,9 @@ export interface Scope { q: string; corpus: Corpus; ids?: string[]; accept?(file
 export const DRIVE_FIELDS = 'id,name,createdTime,hidden,capabilities(canAddChildren,canListChildren)'
 
 const RESERVED_IDS = 100
+
+/** The folder in which `ref` is or will be. Without `parentId` only its path is known, which several folders may have. */
+const folderOf = ({ path, parentId }: PathRef): PathRef => ({ path: dirname(path), type: 'directory', ...(parentId !== undefined && { fileId: parentId }) })
 
 /** Maps paths to Drive ids. */
 export class DriveTree {
@@ -70,14 +78,14 @@ export class DriveTree {
   }
 
   /**
-   * Id for a new file or folder at `path`. The server creates it only once, however often the request is sent. Should its outcome
+   * Id for a new file or folder at `path` in the folder with the id `parent`. The server creates it only once, however often the request is sent. Should its outcome
    * stay unknown, the next attempt finds the file by this id, even while lists do not contain it.
    */
-  async reserve(path: string | undefined, signal?: AbortSignal): Promise<string> {
+  async reserve(path: string | undefined, parent: string, signal?: AbortSignal): Promise<string> {
     const { ids } = this.cache
     if (!ids.length) ids.push(...(await this.api.json<{ ids: string[] }>({ url: `${FILES}/generateIds`, query: { count: RESERVED_IDS, fields: 'ids' }, ...(signal && { signal }) })).ids)
     const id = ids.pop()!
-    if (path !== undefined) this.cache.remember(path, id)
+    if (path !== undefined) this.cache.remember(path, id, parent)
     return id
   }
   /** Sends the request that creates the file with the reserved `id`. */
@@ -93,11 +101,14 @@ export class DriveTree {
     let started = false
     try {
       for await (const page of this.#pages(scope, signal)) { started = true; yield page }
+      return
     } catch (e) {
       // Only members can search a shared drive, but others may have access to single folders in it.
       if (started || !(isNotFound(e) || reasonOf(e) === 'teamDriveMembershipRequired')) throw e
-      yield* this.#pages({ ...scope, corpus: corpusOf({}) }, signal)
-      foreignDrives.add(drive)
+    }
+    for await (const page of this.#pages({ ...scope, corpus: corpusOf({}) }, signal)) {
+      if (page.length) foreignDrives.add(drive)
+      yield page
     }
   }
 
@@ -113,14 +124,14 @@ export class DriveTree {
 
   /** Pages of files in the folder at `ref`, optionally only those that match `condition`. */
   async *children(ref: PathRef, signal?: AbortSignal, condition?: string): AsyncGenerator<DriveFile[]> {
-    const remembered = ref.fileId === undefined && this.cache.recent(ref.path) !== undefined
+    const remembered = ref.fileId === undefined && this.cache.recent(ref.path, ref.parentId) !== undefined
     let started = false
     try {
       for await (const page of this.#children(ref, signal, condition)) { started = true; yield page }
     } catch (e) {
       // Somebody else has replaced the folder since its id was looked up.
       if (started || !remembered || !isNotFound(e)) throw e
-      this.cache.forget(ref.path)
+      this.cache.forget(ref.path, ref.parentId)
       yield* this.#children(ref, signal, condition)
     }
   }
@@ -162,14 +173,29 @@ export class DriveTree {
     return this.#choose(ref, found)
   }
 
-  /** Items named like the last segment of `ref`; Drive allows several in one folder. */
+  /** The item that is to be changed. Unlike `find` this does not guess when several items have the path. */
+  async select(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> {
+    if (ref.fileId !== undefined || isFixed(ref.path)) return this.find(ref, signal)
+    let found: { id: string }[]
+    if (isSharedDrive(ref.path)) found = (await this.drives(signal)).filter(d => toSegment(d.name) === basename(ref.path))
+    else {
+      const files = await this.lookup(ref, signal)
+      const best = Math.max(...files.map(f => this.#fit(ref, f)))
+      found = files.filter(f => this.#fit(ref, f) === best)
+    }
+    if (found.length > 1) throw new BackendError('conflict', 'Several items have this name. Select the one you mean in its folder', { path: ref.path })
+    if (!found.length) throw new BackendError('not-found', undefined, { path: ref.path })
+    return this.find({ ...ref, fileId: found[0]!.id }, signal)
+  }
+
+  /** Items named like the last segment of `ref` in its folder; Drive allows several. */
   async lookup(ref: PathRef, signal?: AbortSignal): Promise<DriveFile[]> {
     const segment = basename(ref.path)
     const wanted = segment.normalize('NFC')
     // Stored names are compared again, because the `=` operator ignores case.
     const names = storedNames(segment, this.#extensions).map(name => `name = ${quote(name)}`).join(' or ')
     const found: DriveFile[] = []
-    for await (const page of this.children({ path: dirname(ref.path), type: 'directory' }, signal, names)) found.push(...page.filter(f => this.segment(f).normalize('NFC') === wanted))
+    for await (const page of this.children(folderOf(ref), signal, names)) found.push(...page.filter(f => this.segment(f).normalize('NFC') === wanted))
     if (!found.length) {
       const file = await this.#lagging(ref, signal)
       if (file) found.push(file)
@@ -179,12 +205,14 @@ export class DriveTree {
 
   /** Lists can be a little behind. A file that was just stored here is still available by its id. */
   async #lagging(ref: PathRef, signal?: AbortSignal): Promise<DriveFile | undefined> {
-    const id = this.cache.last(ref.path)
-    const parent = dirname(ref.path)
-    if (id === undefined || (isFixed(parent) && parent !== MY_DRIVE)) return undefined
+    const directory = dirname(ref.path)
+    if (isFixed(directory) && directory !== MY_DRIVE) return undefined
+    const parent = await this.parent(ref, signal)
+    const id = this.cache.last(ref.path, parent.id)
+    if (id === undefined) return undefined
     const file = await this.get(id, signal).catch((e: unknown) => { if (isNotFound(e)) return undefined; throw e })
     if (!file || Boolean(file.trashed) !== inTrash(ref.path) || this.segment(file) !== basename(ref.path)) return undefined
-    return file.parents?.[0] === (await this.folder({ path: parent, type: 'directory' }, signal)).id ? file : undefined
+    return file.parents?.[0] === parent.id ? file : undefined
   }
 
   /**
@@ -207,17 +235,27 @@ export class DriveTree {
     }
   }
 
+  /** `file` was stored at `path`. Its folder may have been trashed since it was looked up, and Drive stores it there nevertheless. */
+  checkStored(file: DriveFile, path: string): void {
+    if (!file.trashed) return
+    this.cache.forget(dirname(path))
+    for (const id of file.parents ?? []) this.cache.drop(id)
+    throw new BackendError('not-found', 'The folder is in the trash', { path })
+  }
+
   /** Folder that contains or will contain `ref`. */
-  parent(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> { return this.folder({ path: dirname(ref.path), type: 'directory' }, signal) }
+  parent(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> { return this.folder(folderOf(ref), signal) }
 
   /** Folder at `ref` with shortcuts followed; cached. */
   async folder(ref: PathRef, signal?: AbortSignal): Promise<DriveFile> {
-    const recent = ref.fileId === undefined ? this.cache.recent(ref.path) : undefined
+    const recent = ref.fileId === undefined ? this.cache.recent(ref.path, ref.parentId) : undefined
     // A file with the same name may have been used in the meantime.
     const found = recent?.mimeType === FOLDER || recent?.mimeType === SHORTCUT ? recent : await this.find(ref, signal, true)
     const folder = await this.follow(found, signal)
     if (folder.mimeType !== FOLDER) throw new BackendError('not-found', 'This is not a folder', { path: ref.path })
-    this.cache.remember(ref.path, found.id)
+    if (folder.trashed && !inTrash(ref.path)) throw new BackendError('not-found', 'The folder is in the trash', { path: ref.path })
+    // Work in a folder named by its id does not change which one the path stands for.
+    if (ref.fileId === undefined) this.cache.remember(ref.path, found.id, parentIdOf(ref.path, found))
     return folder
   }
 
@@ -269,11 +307,15 @@ export class DriveTree {
     return folder
   }
 
-  /** Among files with the same name the requested type, then the one used last, then the newest. */
+  /** How well a file with the wanted name matches: the exact spelling first, then the type. */
+  #fit({ path, type }: PathRef, f: DriveFile): number {
+    const sameType = type === 'file' ? f.mimeType !== FOLDER : f.mimeType === (type === 'symlink' ? SHORTCUT : FOLDER)
+    return (this.segment(f) === basename(path) ? 4 : 0) + (sameType ? 2 : 0)
+  }
+  /** Among files that match equally the one used last, then the newest. */
   #choose(ref: PathRef, files: DriveFile[]): DriveFile {
-    const last = this.cache.last(ref.path)
-    const exact = basename(ref.path)
-    const rank = (f: DriveFile): number => (this.segment(f) === exact ? 4 : 0) + ((f.mimeType === FOLDER) === (ref.type !== 'file') ? 2 : 0) + (f.id === last ? 1 : 0)
+    const last = this.cache.last(ref.path, parentIdOf(ref.path, files[0]!))
+    const rank = (f: DriveFile): number => this.#fit(ref, f) + (f.id === last ? 1 : 0)
     return files.reduce((best, f) => rank(f) > rank(best) || (rank(f) === rank(best) && (f.modifiedTime ?? '') > (best.modifiedTime ?? '')) ? f : best)
   }
 

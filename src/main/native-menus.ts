@@ -6,6 +6,7 @@ import { LINKS } from '../shared/links.ts'
 import { macMenu } from './menu.ts'
 import type { MenuState } from './menu.ts'
 import { openLink } from './platform.ts'
+import { NEW_WINDOW } from './windows.ts'
 import type { WindowManager } from './windows.ts'
 
 /** Command line switch of the jump list entry. */
@@ -32,7 +33,7 @@ function installMacMenus({ engine, windows, supportLog }: MenusOptions): void {
   const hosts: MenuState['hosts'] = { bookmarks: [], history: [], bonjour: [] }
   /** Commands that work without a browser window. The others go to the most recent one. */
   const commands: Record<string, () => void> = {
-    'file.newBrowser': () => { windows.open('browser') },
+    'file.newBrowser': () => { windows.open('browser', NEW_WINDOW) },
     'file.close': () => BrowserWindow.getFocusedWindow()?.close(),
     'app.quit': () => app.quit(),
     'edit.preferences': () => { windows.open('preferences') },
@@ -63,7 +64,7 @@ function installMacMenus({ engine, windows, supportLog }: MenusOptions): void {
   const rebuild = () => {
     scheduled ??= setTimeout(() => {
       scheduled = undefined
-      const entries = windows.list().map(w => ({ title: w.win.getTitle(), focused: w.win.isFocused(), focus: () => w.win.show() }))
+      const entries = windows.list().map(w => ({ title: w.win.getTitle(), focused: w.win.isFocused(), focus: () => windows.reveal(w) }))
       Menu.setApplicationMenu(Menu.buildFromTemplate(macMenu({ hosts, windows: entries }, { run, connect: host => { windows.open('browser', { host }) } })))
     }, 50)
   }
@@ -73,6 +74,6 @@ function installMacMenus({ engine, windows, supportLog }: MenusOptions): void {
   windows.onChange(rebuild)
   rebuild()
   app.dock?.setMenu(Menu.buildFromTemplate([
-    { label: t('New Browser'), click: () => { windows.open('browser') } }, { label: t('Transfers'), click: () => { windows.open('transfers') } },
+    { label: t('New Browser'), click: () => { windows.open('browser', NEW_WINDOW) } }, { label: t('Transfers'), click: () => { windows.open('transfers') } },
   ]))
 }

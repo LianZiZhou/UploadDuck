@@ -128,8 +128,19 @@ export function isSameService(e: S3Endpoint, hostname: string): boolean {
   // Everybody can get other host names below amazonaws.com, for example for a virtual machine.
   if (e.aws) return e.derivable && PUBLIC.exec(hostname)?.[4] === e.dnsSuffix
   if (hostname === e.hostname || isIP(e.hostname)) return hostname === e.hostname
-  const parent = e.hostname.slice(e.hostname.indexOf('.') + 1)
-  // `example.com` is one provider, `co.uk` is not.
-  const shared = parent.includes('.') && !/^[a-z]{2,3}\.[a-z]{2}$/.test(parent)
-  return hostname.endsWith('.' + e.hostname) || (shared && hostname.endsWith('.' + parent))
+  const labels = e.hostname.split('.')
+  // `example.com` belongs to one provider, `co.uk` does not.
+  const domain = labels.slice(/^[a-z]{2,3}\.[a-z]{2}$/.test(labels.slice(-2).join('.')) ? -3 : -2).join('.')
+  return hostname.endsWith('.' + (domain.includes('.') ? domain : e.hostname))
+}
+
+/**
+ * The same resource at the host that a redirect names. Its path and query are not taken over: without the query, a request that
+ * changes the ACL of a file would replace the file.
+ */
+export function relocate(e: S3Endpoint, target: URL, bucket: string | undefined, key: string | undefined): Location {
+  const { hostname } = target, secure = target.protocol === 'https:'
+  const inHost = bucket !== undefined && hostname.startsWith(bucket + '.')
+  const there: S3Endpoint = { ...e, derivable: false, hostname, secure, port: Number(target.port) || (secure ? 443 : 80), bucket: inHost ? bucket : undefined }
+  return locate(there, bucket, key, { region: '', pathStyle: true, dualstack: false, accelerate: false })
 }

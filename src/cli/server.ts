@@ -27,8 +27,7 @@ export interface Server {
   look(path: string): Promise<RemoteItem | undefined>
   /** Unlocks the vault that is about to receive something at `path`. */
   prepare(path: string): Promise<void>
-  /** A vault was unlocked. */
-  readonly unlocked: boolean
+  readonly vaults: VaultAccess
   /** Whether a listing shows that the folder is a vault, which is unlocked then. */
   detected(folder: PathRef, items: RemoteItem[]): Promise<boolean>
   /** Files and folders that match a pattern, sorted by path. */
@@ -53,8 +52,6 @@ export function createServer(context: Context, { target, credentials, transcript
   const options = preferences.forHost(host, descriptor)
   const vaults = new VaultAccess({
     service: createVaultService({ preferences: { ...options, set: preferences.set }, log }), secrets: context.credentials, options, log, account: path => hostToUrl(host, descriptor, path),
-    // One command does one thing at a time.
-    held: () => false,
   })
   const vaultPrompts = createVaultPrompts(prompts, terminal, context.env.UDUCK_VAULT_PASSPHRASE)
   const factory = sessions.scoped({ prompts, transcript, ...(credentials && { initial: { host, credentials } }) })
@@ -119,8 +116,15 @@ export function createServer(context: Context, { target, credentials, transcript
     await unlock(folder)
     return true
   }
-  /** The clear-text path does not exist on the server, but the folder of the vault above it does. */
-  async function enterAbove(path: string): Promise<boolean> {
+  /**
+   * Vaults keep their contents in a folder `d` (and `m`). A folder with this name in a path may be that one, or one of the
+   * user in the vault. Only the latter makes sense, and what is stored in the former would not be encrypted.
+   */
+  async function enterStorage(path: string): Promise<void> {
+    if (!searching) return
+    for (const { index } of path.matchAll(/\/[dm](?=\/|$)/g)) if (await enter(ref(path.slice(0, index) || '/', 'directory'))) return
+  }
+  /** The clear-text path does not exist on the server, but the folder of the vault above it does. */  async function enterAbove(path: string): Promise<boolean> {
     if (!searching) return false
     for (let folder = path; ; folder = dirname(folder)) {
       const found = folder === '/' ? makeItem('/', 'directory') : await optional(ref(folder, 'directory'))
@@ -129,10 +133,11 @@ export function createServer(context: Context, { target, credentials, transcript
   }
 
   const server: Server = {
-    pool, remote, ref, get unlocked() { return vaults.service.list().some(v => v.unlocked) }, path: t => absolute(t.path ?? host.defaultPath),
+    pool, remote, vaults, ref, path: t => absolute(t.path ?? host.defaultPath),
 
     async find(path, { folder, inside = false }) {
       await unlockGiven(path)
+      await enterStorage(path)
       let item: RemoteItem
       try { item = await read(path, folder) } catch (e) {
         if (!isAbsent(e) || path === '/' || !await enterAbove(dirname(path))) throw e
@@ -152,6 +157,7 @@ export function createServer(context: Context, { target, credentials, transcript
 
     async prepare(path) {
       await unlockGiven(path)
+      await enterStorage(path)
       if (path !== '/') await enterAbove(dirname(path))
     },
 

@@ -19,9 +19,13 @@ export interface Smb3Config {
   credits?: number
   /** Bytes per request. */
   max_size?: number
+  /** Limit per request in the answer to NEGOTIATE, instead of the real one. */
+  announced_size?: number | null
   capacity?: number
   /** Answers compounded requests one by one. */
   split_replies?: boolean
+  /** Fails everything in a chain after the first error, as [MS-SMB2] 3.3.5.2.7.2 recommends. */
+  strict_chains?: boolean
   list_shares?: boolean
   share_padding?: number
   copy_limits?: [chunks: number, chunkSize: number, total: number]
@@ -33,11 +37,27 @@ export interface Smb3Config {
   oplocks?: boolean
   /** Accepts requests without answering them; takes effect at once. */
   stalled?: boolean
+  /** The write request with this offset fails. */
+  fail_write?: number | null
+  /** The write request with this offset is lost together with the connection, while later ones are executed. */
+  lose_write?: number | null
+  /** Whether the server confirms the negotiation of 3.0: false does not know the request, null refuses it. */
+  validates?: boolean | null
+  /** The session expires once, after the first command of this kind that is part of a chain. */
+  expire_after?: string | null
+  /** An expired session cannot even close files. */
+  strict_expiry?: boolean
+  /** The write request with this offset takes half a second, while later ones are executed. */
+  slow_write?: number | null
+  /** Whether clients can see permissions, and change them unless they are `fixed`. */
+  permissions?: boolean | 'fixed'
+  /** Refuses every login from now on. */
+  reject_logins?: boolean
   /** Domain-based DFS roots. */
   namespaces?: Record<string, string[]>
   shares?: Record<string, { comment?: string; encrypt?: boolean; readonly?: boolean; denied?: boolean; dfs?: boolean; special?: boolean; unlisted?: boolean }>
 }
-export interface Smb3File { name: string; size: number; attributes: number; sha256: string; written: number; created: number; opens: number }
+export interface Smb3File { name: string; size: number; attributes: number; sha256: string; written: number; created: number; opens: number; security: string }
 export interface Smb3Report {
   /** What a client must not do. */
   violations: string[]
@@ -70,8 +90,12 @@ export class Smb3Server {
   /** Interrupts all clients: closes the connections, or makes the server forget their sessions, trees or login. */
   interrupt(how: 'disconnect' | 'expire' | 'forget_trees' | 'delete_sessions'): Promise<unknown> { return this.#command({ cmd: how }) }
   /** Creates a file, folder, link or DFS link, bypassing the protocol. */
-  put(share: string, path: string, node: { text?: string; directory?: boolean; attributes?: number; link?: string; relative?: boolean; referral?: string[]; written?: number } = {}): Promise<unknown> { return this.#command({ cmd: 'put', share, path, ...node }) }
+  put(share: string, path: string, node: { text?: string; directory?: boolean; attributes?: number; link?: string; relative?: boolean; referral?: string[]; written?: number; security?: string; /** Bytes of zeros. */ hole?: number } = {}): Promise<unknown> { return this.#command({ cmd: 'put', share, path, ...node }) }
   get(share: string, path: string): Promise<Smb3File | null> { return this.#command({ cmd: 'get', share, path }) }
+  /** Names in a folder. */
+  names(share: string, path: string): Promise<string[]> { return this.#command({ cmd: 'names', share, path }) }
+  /** Cuts a file that others may have open. */
+  resize(share: string, path: string, size: number): Promise<unknown> { return this.#command({ cmd: 'resize', share, path, size }) }
   /** Preserves the current state of the share under the given time. */
   snapshot(share: string, time: number): Promise<unknown> { return this.#command({ cmd: 'snapshot', share, time }) }
   /** Output of the server for diagnosis. */

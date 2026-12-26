@@ -79,11 +79,17 @@ describe('credentials stay with the service they are meant for', () => {
     const path = folder({ credentials: `[default]\naws_access_key_id = ${KEYS.username}\naws_secret_access_key = ${KEYS.password}\n` })
     const { descriptor, context } = authEnv(path)
     const login = (hostname: string) => awsLogin(testHost(descriptor, { hostname }), descriptor, context)
-    for (const hostname of ['s3.amazonaws.com', 'bucket.s3.eu-west-1.amazonaws.com', 's3.cn-north-1.amazonaws.com.cn', '']) {
+    const amazon = [
+      's3.amazonaws.com', 'S3.Amazonaws.com', 'bucket.s3.eu-west-1.amazonaws.com', 's3.cn-north-1.amazonaws.com.cn', 's3.eusc-de-east-1.amazonaws.eu', '',
+      'bucket.vpce-1a2b3c4d-5e6f.s3.us-east-1.vpce.amazonaws.com', 'reports-123456789012.s3-accesspoint.us-west-2.amazonaws.com', 'cloudfront.amazonaws.com',
+    ]
+    for (const hostname of amazon) {
       expect(login(hostname).prompt.fields.username!.value, hostname).toBe(KEYS.username)
       expect(login(hostname).complete({ username: 'default' }), hostname).toBe(true)
     }
-    for (const hostname of ['s3.example.org', 'amazonaws.com.example.org', 'evilamazonaws.com']) {
+    // Everybody can rent a machine or a load balancer with such a name.
+    const customers = ['ec2-192-0-2-1.compute-1.amazonaws.com', 'ec2-192-0-2-1.eu-west-1.compute.amazonaws.com', 'x-1234.us-east-1.elb.amazonaws.com', 'abc.execute-api.us-east-1.amazonaws.com', 'x.cloudfront.amazonaws.com']
+    for (const hostname of ['s3.example.org', 'amazonaws.com.example.org', 'evilamazonaws.com', ...customers]) {
       expect(login(hostname).prompt.fields.username!.value, hostname).toBeUndefined()
       for (const username of ['default', KEYS.username]) expect(login(hostname).complete({ username }), hostname).toBe(false)
     }
@@ -95,6 +101,25 @@ describe('credentials stay with the service they are meant for', () => {
     const { host, descriptor, context } = authEnv(folder(), { options: { 's3.sts.endpoint': sts.url, role_arn: ROLE } }, variant('aws-role'))
     await expect(awsLogin(host, descriptor, context).provider({ ...KEYS, sessionToken: 'SECRETTOKEN' })!.get()).rejects.toMatchObject({ code: 'login-failure', message: 'The request signature we calculated does not match the signature you provided.' })
   })
+})
+
+test('a provider that refreshes without a new ID token leads to a new sign-in', async () => {
+  const jwt = (seconds: number) => `e30.${Buffer.from(JSON.stringify({ sub: 'x', exp: Math.floor(Date.now() / 1000) + seconds })).toString('base64url')}.c2ln`
+  const [old, fresh] = [jwt(-60), jwt(3600)]
+  const sts = await serve((seen, res) => {
+    if (new URLSearchParams(seen.body).get('WebIdentityToken') !== fresh) res.writeHead(400).end(fault('ExpiredTokenException', 'Token expired'))
+    else res.end(grant('ASIAX').replaceAll('AssumeRoleRe', 'AssumeRoleWithWebIdentityRe'))
+  })
+  const forced: unknown[] = []
+  const { host, descriptor, context } = authEnv(folder(), {
+    options: { 's3.sts.endpoint': sts.url, role_arn: ROLE },
+    oauth: {
+      authorize: async (_h, _d, _c, options) => { forced.push(options?.force); return { accessToken: 'a', refreshToken: 'r', idToken: options?.force ? fresh : old } },
+      refresh: async (_h, _d, _c, tokens) => ({ ...tokens, accessToken: 'b' }),
+    },
+  }, defineProtocol({ ...S3, vendor: 'corp', oauth: { authorizationUrl: 'https://idp.example/auth', tokenUrl: 'https://idp.example/token', scopes: ['openid'], redirectUri: 'x:y' } }))
+  expect((await awsLogin(host, descriptor, context).provider({})!.get()).accessKeyId).toBe('ASIAX')
+  expect(forced).toEqual([undefined, true])
 })
 
 describe('a wrong clock', () => {

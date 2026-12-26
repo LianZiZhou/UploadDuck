@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { join } from 'node:path'
@@ -75,9 +75,16 @@ describe.skipIf(!available || !sshKeygen)('SFTP authentication', () => {
     })
     it('changes an expired password', async () => {
       const server = await serve({ expired: 'fresh' })
-      const { session, context } = await connect(server.port, undefined, { answers: [{ password: 'fresh', save: true }] })
+      const { session, context } = await connect(server.port, undefined, { answers: [{ password: 'fresh' }, { password: 'typo' }, {}, { password: 'fresh' }, { password: 'fresh', save: true }] })
       expect(context.prompts[0]).toMatchObject({ title: 'The password has expired', reason: 'Your password has expired' })
+      expect(context.prompts.map(p => p.reason.split('\n')[0]).slice(2)).toEqual(['The passwords are different. Enter the new password again.', 'Enter a new password.', 'Enter a new password.'])
       expect(context.saved[0]).toMatchObject({ password: 'fresh', save: true })
+      await session.close()
+    })
+    it('goes on with other methods after the password was changed', async () => {
+      const server = await serve({ expired: 'fresh', steps: [['password'], ['keyboard-interactive']], rounds: [{ prompts: [['Code: ', false]], answers: ['7'] }] })
+      const { session, context } = await connect(server.port, undefined, { answers: [{ password: 'fresh' }, { password: 'fresh' }, { password: '7' }] })
+      expect(context.saved[0]).toMatchObject({ password: 'fresh' })
       await session.close()
     })
     it('needs no credentials for an open server', async () => {
@@ -98,8 +105,8 @@ describe.skipIf(!available || !sshKeygen)('SFTP authentication', () => {
       const server = await serve({ steps: [['keyboard-interactive']], rounds: [{ prompts: [['Password: ', false]], answers: ['secret'] }, otp, { prompts: [], answers: [] }] })
       const { session, context } = await connect(server.port, undefined, { answers: [{ password: '123456' }, { password: 'phone' }] })
       expect(context.prompts).toEqual([
-        { title: 'Two factor', reason: 'Look at your phone', fields: { password: { label: 'Verification code', secret: true } } },
-        { title: 'Two factor', reason: 'Look at your phone', fields: { password: { label: 'Device', secret: false } } },
+        { title: 'Log in to 127.0.0.1 as user', reason: 'Two factor\nLook at your phone', fields: { password: { label: 'Verification code', secret: true } } },
+        { title: 'Log in to 127.0.0.1 as user', reason: 'Two factor\nLook at your phone', fields: { password: { label: 'Device', secret: false } } },
       ])
       expect(context.saved[0]).toMatchObject({ username: 'user', password: 'secret' })
       await session.close()
@@ -155,6 +162,32 @@ describe.skipIf(!available || !sshKeygen)('SFTP authentication', () => {
       expect(second.context.prompts).toEqual([])
       expect(refusing.events.filter(e => ['key', 'password'].includes(e.event)).map(e => e.event)).toEqual(['key', 'password'])
       await Promise.all([first.session.close(), second.session.close()])
+    })
+    it('asks before it signs with SHA-1', async () => {
+      const key = generate('sha1', '-t', 'rsa', '-b', '2048', '-N', '')
+      const server = await serve({ steps: [['publickey']], keys: [key.line], options: { signature_algs: ['ssh-rsa'] } })
+      const declined = sftpContext({ credentials: { username: 'user', identityFile: key.file }, confirm: false })
+      await expect(sftpSession(server.port, declined).connect()).rejects.toMatchObject({ code: 'login-canceled' })
+      expect(declined.prompts[0]!.reason).toContain('SHA-1')
+      const { session, context } = await connect(server.port, { username: 'user', identityFile: key.file })
+      expect(context.confirms).toHaveLength(1)
+      await session.close()
+    })
+    it('uses the default keys only by option', async () => {
+      const home = path('home')
+      mkdirSync(join(home, '.ssh'), { recursive: true })
+      copyFileSync(ed25519.file, join(home, '.ssh', 'id_ed25519'))
+      const variable = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+      const before = process.env[variable]
+      process.env[variable] = home
+      try {
+        const server = await serve({ steps: [['publickey']], keys: [ed25519.line] })
+        const without = sftpContext({ credentials: { username: 'user' } })
+        await expect(sftpSession(server.port, without).connect()).rejects.toMatchObject({ code: 'login-canceled' })
+        expect(server.count('key')).toBe(0)
+        await (await connect(server.port, { username: 'user' }, { options: { 'ssh.authentication.publickey.default.enable': 'true' } })).session.close()
+        expect(server.count('key')).toBe(2)
+      } finally { process.env[variable] = before }
     })
     it('explains missing keys', async () => {
       const server = await serve({ steps: [['publickey', 'password']] })

@@ -88,6 +88,52 @@ describe('certificate exceptions', () => {
     expect((await fs.stat(file)).isDirectory()).toBe(true)
     expect(log.text()).toContain('Cannot save the certificate exception')
   })
+  const always = () => testPrompts({ certificate: () => ({ accept: true, always: true }) })
+  const questions = (p: ReturnType<typeof testPrompts>) => p.asked as PromptQuestion<'certificate'>[]
+  it('loses no exception when several processes save at the same time', async () => {
+    const leaf = await der('server.pem')
+    const names = Array.from({ length: 8 }, (_, i) => `host${i}.test`)
+    await Promise.all(names.map(name => createCertificateExceptions({ file, log: testLogger() }).decide(always(), name, [leaf], 'SELF_SIGNED')))
+    expect((JSON.parse(await fs.readFile(file, 'utf8')) as { host: string }[]).map(e => e.host).sort()).toEqual(names)
+  })
+  it('does not take a file that cannot be read for an empty one', async () => {
+    const leaf = await der('server.pem')
+    await createCertificateExceptions({ file, log: testLogger() }).decide(always(), 'a.test', [leaf], 'SELF_SIGNED')
+    const read = vi.spyOn(fs, 'readFile').mockRejectedValue(Object.assign(new Error('busy'), { code: 'EBUSY' }))
+    const log = testLogger()
+    try { expect(await createCertificateExceptions({ file, log }).decide(always(), 'b.test', [leaf], 'SELF_SIGNED')).toBe(true) } finally { read.mockRestore() }
+    expect(log.text()).toContain('Cannot save the certificate exception')
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject([{ host: 'a.test' }])
+  })
+  it('warns when a server shows another certificate than the one accepted for good', async () => {
+    const [first, second] = [await der('server.pem'), await der('expired.pem')]
+    const decide = async (leaf: Uint8Array, port: number | undefined, prompts = always(), host = 'files.test') => { await createCertificateExceptions({ file, log: testLogger() }).decide(prompts, host, [leaf], 'SELF_SIGNED', port); return questions(prompts)[0] }
+    expect((await decide(first, 990))!.changed).toBe(false)
+    // Another service of the same machine, and another machine.
+    expect((await decide(second, 443, testPrompts({ certificate: () => ({ accept: true, always: false }) })))!.changed).toBe(false)
+    expect((await decide(second, 990, testPrompts({ certificate: () => ({ accept: false, always: false }) }), 'other.test'))!.changed).toBe(false)
+    const refused = await decide(second, 990, testPrompts({ certificate: () => ({ accept: false, always: false }) }))
+    expect(refused).toMatchObject({ changed: true, reason: expect.stringContaining('another certificate than the one you have accepted') })
+    // Without a port it could be the same service.
+    expect((await decide(second, undefined, testPrompts({ certificate: () => ({ accept: false, always: false }) })))!.changed).toBe(true)
+    // The accepted one is still good, on every port, because only the server has its key.
+    expect(await decide(first, 443)).toBeUndefined()
+    // The new one takes its place.
+    expect((await decide(second, 990))!.changed).toBe(true)
+    expect(await decide(second, 990)).toBeUndefined()
+    expect((await decide(first, 990))!.changed).toBe(true)
+  })
+  it('does not call a certificate changed that was accepted for this run only, or that got a new problem', async () => {
+    const [first, second] = [await der('server.pem'), await der('expired.pem')]
+    const once = testPrompts({ certificate: () => ({ accept: true, always: false }) })
+    const exceptions = createCertificateExceptions({ file, log: testLogger() })
+    await exceptions.decide(once, 'files.test', [first], 'SELF_SIGNED', 990)
+    await exceptions.decide(once, 'files.test', [second], 'SELF_SIGNED', 990)
+    const permanent = always()
+    await exceptions.decide(permanent, 'b.test', [first], 'SELF_SIGNED', 990)
+    await exceptions.decide(permanent, 'b.test', [first], 'CERT_REVOKED', 990)
+    expect([...questions(once), ...questions(permanent)].map(q => q.changed)).toEqual([false, false, false, false])
+  })
   it('ignores a damaged file', async () => {
     await fs.mkdir(path.dirname(file), { recursive: true })
     await fs.writeFile(file, '{oops')

@@ -13,7 +13,7 @@ import { listPages, prefixExists } from './listing.ts'
 import { completeUpload, discardUpload, startUpload } from './multipart.ts'
 import { encryptionFrom, encryptionHeaders, LONG_TIMEOUT, metadataFrom, metadataHeaders, objectOf, storageClassHeaders, versionQuery } from './objects.ts'
 import type { ObjectId } from './objects.ts'
-import { deleteKeys } from './remove.ts'
+import { deleteFolders, deleteKeys, isPlaceholder } from './remove.ts'
 import type { S3Session } from './session.ts'
 
 /** What a copy changes; everything else is taken over from the source. */
@@ -36,15 +36,20 @@ export async function copyObject(s: S3Session, from: ObjectId, to: ObjectId, opt
     ...encryptionHeaders(changes.encryption ?? await transferableEncryption(s, source, from, to, signal)),
   }
   // A rewritten object is a new version, which has to be as protected as the old one.
-  if (from.bucket === to.bucket && from.key === to.key && !version) for (const name of LOCK_HEADERS) { const value = source.header(name); if (value) fixed[name] = value }
+  if (from.bucket === to.bucket && from.key === to.key && !version) for (const name of LOCK_HEADERS) { const value = source.header(name); if (value && value !== 'OFF') fixed[name] = value }
   const grants = await grantsOf(s, from, version, signal)
-  const size = Number(source.header('content-length') ?? 0)
+  const size = Number(source.header('content-length') ?? NaN)
+  if (!Number.isFinite(size)) throw new BackendError('interoperability', 'The server does not tell the size of the file', { path: `/${from.bucket}/${from.key}` })
   const run = async (acl: Record<string, string>): Promise<void> => {
     if (size > s.options.getNumber('s3.copy.multipart.threshold', MAX_PUT_SIZE)) return copyParts(s, copySource, from, to, size, { ...metadata, ...fixed, ...acl }, source, version, signal)
     // The redirect location is not part of the metadata that S3 copies itself.
     const replace = changes.metadata !== undefined || metadata['x-amz-website-redirect-location'] !== undefined
     const headers = { 'x-amz-copy-source': copySource, 'x-amz-metadata-directive': replace ? 'REPLACE' : 'COPY', ...(replace && metadata), ...fixed, ...acl }
-    await s.xml({ method: 'PUT', ...to, headers, timeout: LONG_TIMEOUT, ...abort })
+    try { await s.xml({ method: 'PUT', ...to, headers, timeout: LONG_TIMEOUT, ...abort }) } catch (e) {
+      // SeaweedFS shows placeholders of folders, but cannot copy them. They have no content that could get lost.
+      if (size || !isPlaceholder(from.key) || !hasCode(e, 'NoSuchKey')) throw e
+      await s.send({ method: 'PUT', ...to, headers: { ...metadata, ...fixed, ...acl }, body: new Uint8Array(0), ...abort })
+    }
   }
   try { await run(grants) } catch (e) {
     // The target bucket has ACLs disabled, or the store has none.
@@ -157,13 +162,21 @@ async function transfer(s: S3Session, source: PathRef, target: PathRef, move: bo
     if (move) await deleteKeys(s, from.bucket, [{ key: from.key, ...versionQuery(source) }], options)
   } else {
     let found = false
+    const folders: string[] = []
+    const copy = (keys: string[]) => mapLimit(keys, PARALLEL, key => copyObject(s, { bucket: from.bucket, key }, { bucket: to.bucket, key: to.key + key.slice(from.key.length) }, options))
     for await (const page of listPages(s, { bucket: from.bucket, prefix: from.key, ...(signal && { signal }) })) {
       const keys = page.objects.map(o => o.key)
       found ||= keys.length > 0
-      await mapLimit(keys, PARALLEL, key => copyObject(s, { bucket: from.bucket, key }, { bucket: to.bucket, key: to.key + key.slice(from.key.length) }, options))
-      if (move) await deleteKeys(s, from.bucket, keys.map(key => ({ key })), options)
+      const files = keys.filter(key => !isPlaceholder(key))
+      // Stores that keep files in real folders need these before their contents, and can delete them only afterwards.
+      const levels = Map.groupBy(keys.filter(isPlaceholder), key => key.split('/').length)
+      for (const depth of [...levels.keys()].sort((a, b) => a - b)) await copy(levels.get(depth)!)
+      await copy(files)
+      if (move) await deleteKeys(s, from.bucket, files.map(key => ({ key })), options)
+      folders.push(...keys.filter(isPlaceholder))
     }
     if (!found) throw new BackendError('not-found', undefined, { path: source.path })
+    if (move) await deleteFolders(s, from.bucket, from.key, folders, options)
   }
   return stat(s, place, options)
 }

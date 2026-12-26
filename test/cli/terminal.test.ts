@@ -78,11 +78,9 @@ describe.skipIf(!python)('uduck in a terminal', () => {
     const content = Buffer.alloc(8 * 1024 * 1024, 'x')
     writeFileSync(join(server.root, 'big.bin'), content)
     const args = ['--download', url('/big.bin'), './']
-    // After Ctrl+C, cmd.exe asks whether to end the start script as well, and has an exit code of its own.
-    const script = process.platform === 'win32' && process.versions.electron !== undefined
-    const { code, output, missing } = await converse(home, [...args, '--throttle', '1500000'], [['[2-9]\\d% +\\d\\.\\d MB of 8\\.0 MB  [^\\r\\n]*big\\.bin', '\x03'], ...(script ? [['\\(\\w/N\\)', 'y\r'] as [string, string]] : [])], { env })
+    const { code, output, missing } = await converse(home, [...args, '--throttle', '1500000'], [['[2-9]\\d% +\\d\\.\\d MB of 8\\.0 MB  [^\\r\\n]*big\\.bin', '\x03']], { env })
     expect(missing).toBeNull()
-    if (!script) expect(code).toBe(130)
+    expect(code).toBe(130)
     expect(output).not.toContain('Downloaded')
     expect(existsSync(home.file('big.bin'))).toBe(false)
     const part = home.file('big.bin.duckpart'), data = readFileSync(part)

@@ -15,7 +15,7 @@ import type { CdnProvider } from '../protocols/cdn/index.ts'
 import type { BrowserId } from '../shared/api.ts'
 import type { Task } from './activities.ts'
 import { ListingCache } from './cache.ts'
-import { readOnly } from './capabilities.ts'
+import { readOnly, withSystemTrash } from './capabilities.ts'
 import type { EngineContext } from './context.ts'
 import type { Remote } from './tree.ts'
 import { VaultAccess } from './vaults.ts'
@@ -26,6 +26,8 @@ export interface ConnectionOptions {
   browser?: BrowserId
   transcript: TranscriptListener
   credentials?: Credentials
+  /** An FTP connection was switched to TLS. */
+  onSecured: (host: Host) => void
   /** Whether transfers on this connection need the vault to stay locked. */
   vaultHeld: (connection: Connection, vault: string) => boolean
 }
@@ -81,14 +83,16 @@ export class Connection {
     this.prompts = { ask: (question, signal) => prompts.ask(question, signal ?? operation.getStore()) }
     this.#sessions = context.sessions.scoped({ prompts: this.prompts, transcript: o.transcript, ...(o.credentials && { initial: { host: o.host, credentials: o.credentials } }) })
     this.#factory = async (host, overrides) => {
-      const session = await this.#sessions(host, overrides)
-      const connect = session.connect.bind(session)
-      session.connect = async signal => {
-        try { await (signal ? operation.run(signal, () => connect(signal)) : connect()); this.#refused = undefined; this.secure = session.encrypted ?? o.descriptor.secure } catch (e) {
+      const { trash } = context.platform, plain = await this.#sessions(host, overrides)
+      const session = trash && host.protocol === 'file' ? withSystemTrash(plain, path => trash(path)) : plain
+      const connect = plain.connect.bind(plain)
+      plain.connect = async signal => {
+        try { await (signal ? operation.run(signal, () => connect(signal)) : connect()); this.#refused = undefined; this.secure = plain.encrypted ?? o.descriptor.secure } catch (e) {
           const err = toBackendError(e)
           if (NEEDS_USER.has(err.code)) this.#refused = err
           throw err
         }
+        if (host.protocol === 'ftp' && this.secure) o.onSecured(host)
       }
       return this.vaults.service.wrap(host.readOnly ? readOnly(session) : session)
     }
@@ -174,6 +178,6 @@ export class Connection {
     await pool?.close()
     await this.#cdn?.then(c => c.close(), () => undefined)
     this.vaults.service.lockAll()
-    await this.removePreviews(this.vaults.service.list().map(v => v.directory.path))
+    await this.removePreviews([...this.previews.values()].flatMap(p => p.vaults))
   }
 }

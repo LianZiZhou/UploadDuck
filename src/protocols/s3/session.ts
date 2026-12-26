@@ -11,7 +11,7 @@ import { encodePath, keyOf, volumeOf } from '../../core/util/paths.ts'
 import { createCloudFrontCdn } from '../cdn/index.ts'
 import { awsLogin } from './auth/index.ts'
 import { STORAGE_CLASSES } from './choices.ts'
-import { homeRegion, isSameService, locate, parseEndpoint, regionFromHost, regionInHost } from './endpoints.ts'
+import { homeRegion, isSameService, locate, parseEndpoint, regionFromHost, regionInHost, relocate } from './endpoints.ts'
 import type { Location, S3Endpoint } from './endpoints.ts'
 import { hasCode, s3Error } from './errors.ts'
 import type { S3Error } from './errors.ts'
@@ -36,6 +36,8 @@ interface Progress {
   /** `url` belongs to somebody else, who must not see credentials. */
   foreign?: boolean
   renewed: boolean
+  /** Changed to path style because the host name of the bucket did not resolve. */
+  fellBack?: boolean
   /** Part of a stream body was sent, so the request cannot be repeated. */
   consumed: boolean
 }
@@ -217,19 +219,22 @@ export class S3Session extends BaseSession implements S3Access {
       const pathStyle = this.#pathStyle
       let response: HttpResponse
       try {
-        response = await this.#exchange(request, region, credentials, progress.url)
+        response = await this.#exchange(request, region, credentials, progress)
       } catch (e) {
         const err = toBackendError(e)
+        // Without a network no name resolves, which says nothing about the server.
+        if (err.code === 'resolve-failed' && progress.fellBack) this.#pathStyle = false
         // Servers without wildcard DNS entry do not support virtual-host style.
         if (err.code !== 'resolve-failed' || this.aws || pathStyle || request.bucket === undefined || progress.consumed) throw err
         this.context.log.info('Bucket host name does not resolve, continue with path style requests')
-        this.#pathStyle = true
+        this.#pathStyle = progress.fellBack = true
         continue
       }
       if (response.ok || request.allow?.includes(response.status)) return response
       let error = await failure(response, request)
       if (request.method === 'HEAD' && !progress.foreign && (response.status === 400 || response.status === 403)) error = await this.#diagnose(request, region, credentials, error)
-      if (n >= MAX_CORRECTIONS || progress.consumed || !this.#correct(error, request, region, credentials, progress, response.url)) throw error
+      // The next attempt of the caller profits from the correction when this one cannot be repeated.
+      if (n >= MAX_CORRECTIONS || !this.#correct(error, request, region, credentials, progress, response.url) || progress.consumed) throw error
     }
   }
 
@@ -285,15 +290,13 @@ export class S3Session extends BaseSession implements S3Access {
   }
 
   /** One signed request and its answer, whatever the status is. */
-  async #exchange(request: S3Request, region: string, credentials: AwsCredentials | undefined, redirected?: URL): Promise<HttpResponse> {
+  async #exchange(request: S3Request, region: string, credentials: AwsCredentials | undefined, { url: redirected, foreign }: Pick<Progress, 'url' | 'foreign'> = {}): Promise<HttpResponse> {
     const http = this.#http
     if (!http) throw new BackendError('connection-lost', 'Not connected')
     const { bucket, key, signal, trailer } = request
     const accelerate = !!request.accelerate && !redirected && bucket !== undefined && await this.accelerated(bucket, signal)
-    const location = this.locate(bucket, key, region, accelerate)
-    const url = redirected ? new URL(redirected) : location.url
-    if (!redirected) url.search = queryString(request.query)
-    const bucketInHost = redirected && bucket ? url.hostname.startsWith(bucket + '.') : location.bucketInHost
+    const { url, bucketInHost } = !redirected ? this.locate(bucket, key, region, accelerate) : foreign ? { url: new URL(redirected), bucketInHost: false } : relocate(this.#endpoint, redirected, bucket, key)
+    if (!foreign) url.search = queryString(request.query)
     const method = request.method ?? 'GET'
     const headers: Record<string, string | string[]> = {}
     for (const [k, v] of Object.entries(request.headers ?? {})) if (v !== undefined) headers[k.toLowerCase()] = typeof v === 'number' ? String(v) : v

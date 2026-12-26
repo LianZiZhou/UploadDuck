@@ -60,6 +60,16 @@ describe('trust', () => {
     expect(await setup(['y'], { assumeYes: true }).prompts.ask({ ...key, changed: true })).toEqual({ accept: false, always: false })
     expect(await setup(['replace'], { assumeYes: true }).prompts.ask({ ...key, changed: true })).toEqual({ accept: true, always: true })
   })
+  it('treats a certificate that has replaced an accepted one like a changed host key', async () => {
+    const changed = { ...certificate, changed: true }
+    for (const assumeYes of [false, true]) {
+      const t = setup('nobody', { assumeYes })
+      expect(await t.prompts.ask(changed)).toEqual({ accept: false, always: false })
+      expect(t.messages.join('\n')).toMatch(/HAS CHANGED[\s\S]*has expired[\s\S]*refused/)
+    }
+    expect(await setup(['y'], { assumeYes: true }).prompts.ask(changed)).toEqual({ accept: false, always: false })
+    expect(await setup(['replace']).prompts.ask(changed)).toEqual({ accept: true, always: true })
+  })
   it('accepts for this run or for good', async () => {
     expect(await setup(['o']).prompts.ask(key)).toEqual({ accept: true, always: false })
     expect(await setup(['what', 'y']).prompts.ask(certificate)).toEqual({ accept: true, always: true })
@@ -83,16 +93,24 @@ it('agrees to other questions only when told to', async () => {
 
 it('leaves cautious questions to people', async () => {
   const question = { kind: 'confirm' as const, title: 'Send key', message: 'Send it?', ok: 'Send', cancel: 'Cancel', cautious: true }
-  for (const assumeYes of [false, true]) await expect(setup('nobody', { assumeYes }).prompts.ask(question)).rejects.toMatchObject({ code: 'login-canceled' })
+  for (const assumeYes of [false, true]) await expect(setup('nobody', { assumeYes }).prompts.ask(question)).rejects.toMatchObject({ code: 'canceled' })
   expect(await setup([''], { assumeYes: true }).prompts.ask(question)).toEqual({ ok: false })
   expect(await setup(['y'], { assumeYes: true }).prompts.ask(question)).toEqual({ ok: true })
 })
 
 it('offers a third answer', async () => {
-  const question = { kind: 'confirm' as const, title: 'T', message: 'M', ok: 'Replace', cancel: 'Cancel', other: 'Keep both' }
+  const question = { kind: 'confirm' as const, title: 'T', message: 'M', ok: 'Keep Encrypted', cancel: 'Cancel', other: 'Store Decrypted' }
   expect(await setup(['1']).prompts.ask(question)).toEqual({ ok: true })
   expect(await setup(['2']).prompts.ask(question)).toEqual({ ok: false, other: true })
-  expect(await setup(['']).prompts.ask(question)).toEqual({ ok: false })
+  expect(await setup(['3']).prompts.ask(question)).toEqual({ ok: false })
+  // The first answer is the safe one: for Enter, for --assumeyes and when nobody can be asked.
+  expect(await setup(['']).prompts.ask(question)).toEqual({ ok: true })
+  for (const assumeYes of [false, true]) {
+    const t = setup('nobody', { assumeYes })
+    expect(await t.prompts.ask(question)).toEqual({ ok: true })
+    expect(t.messages.join()).toContain('Chosen: Keep Encrypted')
+  }
+  expect(await setup(['']).prompts.ask({ ...question, cautious: true })).toEqual({ ok: false })
 })
 
 it('repeats a passphrase that has to be confirmed', async () => {

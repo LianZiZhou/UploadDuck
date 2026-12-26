@@ -9,12 +9,14 @@ export async function printHtml(html: string, parent: BrowserWindow): Promise<vo
   try {
     await win.loadURL(url)
     await new Promise<void>((resolve, reject) => {
+      // Together with its parent; the dialog does not answer then.
+      win.once('closed', resolve)
       win.webContents.print({ printBackground: false }, (printed, reason) => {
         if (printed || /cancel/i.test(reason)) resolve(); else reject(new BackendError('local-io', `Printing failed: ${reason}`))
       })
     })
   } finally {
     release()
-    win.destroy()
+    if (!win.isDestroyed()) win.destroy()
   }
 }

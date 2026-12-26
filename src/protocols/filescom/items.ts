@@ -35,6 +35,12 @@ export function checksumOf(entry: FilesEntry, algorithm?: FilesAlgorithm): Check
   return hash ? { algorithm: found, hash: hash.toLowerCase().padStart(found === 'crc32' ? 8 : 0, '0') } : undefined
 }
 
+/** Only proven by a checksum that both files have. */
+export function sameContent(a: FilesEntry, b: FilesEntry): boolean {
+  const known = ALGORITHMS.filter(algorithm => a[algorithm] && b[algorithm])
+  return a.type === 'file' && b.type === 'file' && a.size === b.size && known.length > 0 && known.every(algorithm => a[algorithm] === b[algorithm])
+}
+
 export function metadataOf(entry: FilesEntry): Record<string, string> {
   return Object.fromEntries(Object.entries(entry.custom_metadata ?? {}).map(([key, value]) => [key, value ?? '']))
 }

@@ -231,10 +231,8 @@ export class DriveApi {
     return calls.map((_, i) => replies.get(i) ?? { error: new BackendError('interoperability', 'Incomplete reply to a batch request') })
   }
 
-  /** Export links lead to other Google hosts; the token must not go anywhere else. */
-  #trusted(url: URL): boolean {
-    return url.origin === this.#origin || (url.protocol === 'https:' && /(^|\.)(google|googleapis|googleusercontent)\.com$/.test(url.hostname))
-  }
+  /** Export links lead to the editors. Other hosts in Google's domains can belong to anybody, for example virtual machines. */
+  #trusted(url: URL): boolean { return url.origin === this.#origin || /^https:\/\/(docs|script)\.google\.com$/.test(url.origin) }
 
   #authorize(): Promise<OAuthTokens> { return this.#context.oauth.authorize(this.#host, this.#descriptor, this.#oauth, { signal: this.#closing.signal }) }
 

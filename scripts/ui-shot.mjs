@@ -5,6 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 const { ELECTRON_RUN_AS_NODE: _, ...env } = process.env
+// Without it Windows writes its caches into a folder `%SystemDrive%` in the current one.
+if (process.platform === 'win32') env.SystemDrive ??= (env.SystemRoot ?? 'C:\\Windows').slice(0, 2)
 // Own profile: several screenshots at a time would fight over the shared cache.
 mkdirSync('.tmp', { recursive: true })
 const profile = mkdtempSync('.tmp/shot-')

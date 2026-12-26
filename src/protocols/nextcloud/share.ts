@@ -1,4 +1,4 @@
-import type { Choice, OpOptions, PathRef, ShareFeature, ShareOptions, UrlEntry } from '../../core/contracts/index.ts'
+import type { Choice, PathRef, ShareFeature, ShareOptions, UrlEntry } from '../../core/contracts/index.ts'
 import { BackendError } from '../../core/errors.ts'
 import { isFolder } from '../../core/util/paths.ts'
 import type { Capabilities, Ocs } from './ocs.ts'
@@ -25,8 +25,10 @@ export interface ShareTarget {
   publicLink(token: string): string
 }
 
-/** `searchable`: the server lists accounts without a search term, which Infinite Scale does not. */
-export function shareFeature(ocs: Ocs, capabilities: Capabilities, target: ShareTarget, searchable: boolean): ShareFeature {
+/** `listsAll`: the server lists accounts without a search term, which Infinite Scale does not. */
+export function shareFeature(ocs: Ocs, capabilities: Capabilities, target: ShareTarget, listsAll: boolean): ShareFeature {
+  const { search_min_length: shortest = 1, user_enumeration: enumeration } = capabilities.files_sharing ?? {}
+  const recipientSearch = !listsAll || enumeration?.enabled === false
   const create = async (item: PathRef, permissions: number, o: ShareOptions): Promise<Share> => {
     const recipient = o.recipient === undefined ? undefined : parseRecipient(o.recipient)
     const shareType = recipient?.type ?? LINK
@@ -75,12 +77,12 @@ export function shareFeature(ocs: Ocs, capabilities: Capabilities, target: Share
         },
       },
     }),
-    ...(searchable && {
-      recipients: async (item: PathRef, o: OpOptions = {}) => {
-        const query = { search: '', itemType: isFolder(item) ? 'folder' : 'file', perPage: 200, page: 1 }
-        return recipientsOf(await ocs.request<Sharees>('apps/files_sharing/api/v1/sharees', { query, signal: o.signal }))
-      },
-    }),
+    recipientSearch,
+    recipients: async (item, { query = '', signal } = {}) => {
+      const search = query.trim()
+      if (recipientSearch && search.length < Math.max(1, shortest)) return []
+      return recipientsOf(await ocs.request<Sharees>('apps/files_sharing/api/v1/sharees', { query: { search, itemType: isFolder(item) ? 'folder' : 'file', perPage: 200, page: 1 }, signal }))
+    },
   }
 }
 

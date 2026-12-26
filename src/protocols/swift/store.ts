@@ -25,6 +25,8 @@ export interface Row {
   is_latest?: boolean
   storage_policy?: string
   symlink_path?: string
+  /** The link only leads to the newest version. */
+  version_symlink?: boolean
 }
 
 const CACHE_MS = 60_000
@@ -36,7 +38,8 @@ export class SwiftStore {
   readonly regions: Region[]
   readonly options: OptionReader
   readonly log: Logger
-  readonly #regionOf = new Map<string, Region>()
+  /** Regions that have a container of this name, only when all have been asked. */
+  readonly #regionsOf = new Map<string, Region[]>()
   readonly #heads = new Map<string, { until: number; response: HttpResponse }>()
 
   constructor(http: HttpClient, regions: Region[]) {
@@ -50,38 +53,43 @@ export class SwiftStore {
   peek(ref: PathRef): Region | undefined {
     if (this.regions.length === 1) return this.regions[0]
     const container = volumeOf(ref.path)
-    return (ref.region === undefined ? undefined : this.regions.find(r => r.region === ref.region)) ?? (container === undefined ? undefined : this.#regionOf.get(container))
+    return (ref.region === undefined ? undefined : this.regions.find(r => r.region === ref.region)) ?? (container === undefined ? undefined : this.#regionsOf.get(container)?.[0])
   }
 
-  /** The first region wins when several have a container with this name; listings pass the region along. */
-  remember(container: string, region: Region): void { if (!this.#regionOf.has(container)) this.#regionOf.set(container, region) }
+  remember(container: string, regions: Region[]): void { this.#regionsOf.set(container, regions) }
+  /** After a container has been created or deleted. */
   forget(place: Place & { container: string }): void {
-    if (this.#regionOf.get(place.container) === place.region) this.#regionOf.delete(place.container)
+    this.#regionsOf.delete(place.container)
     this.touch(place)
   }
   /** Drops cached headers after a change. Without a container those of the account. */
   touch(place: Place): void { this.#heads.delete(this.url({ region: place.region, ...(place.container !== undefined && { container: place.container }) })) }
 
-  /** Resolves a path to region, container and key. Versions of the legacy mode live in an archive container. */
-  async locate(ref: PathRef, signal?: AbortSignal): Promise<ObjectPlace> {
+  /**
+   * Resolves a path to region, container and key. Versions of the legacy mode live in an archive container. Listings pass
+   * the region along; without it the first one with this container is read, but `change` does not touch any of several.
+   */
+  async locate(ref: PathRef, signal?: AbortSignal, change = false): Promise<ObjectPlace> {
     throwIfAborted(signal)
     const container = volumeOf(ref.path)
     if (container === undefined) throw new BackendError('invalid-argument', 'Files can only be stored in a container', { path: ref.path })
-    const region = this.peek(ref) ?? await this.#find(container, ref, signal)
+    const named = this.regions.length === 1 || this.regions.some(r => r.region === ref.region) ? this.peek(ref) : undefined
+    const found = named ? [named] : this.#regionsOf.get(container) ?? await this.#find(container, ref, signal), region = found[0]!
+    if (change && found.length > 1) throw new BackendError('invalid-argument', `The container ${container} exists in several regions: ${found.map(r => r.region).join(', ')}. Choose one of them in the bookmark.`, { path: ref.path })
     const archived = ref.versionId?.indexOf('/') ?? -1
     if (archived > 0) return { region, container: ref.versionId!.slice(0, archived), key: ref.versionId!.slice(archived + 1) }
     return { region, container, key: keyOf(ref.path), ...(ref.versionId !== undefined && { version: ref.versionId }) }
   }
 
-  async #find(container: string, ref: PathRef, signal?: AbortSignal): Promise<Region> {
+  async #find(container: string, ref: PathRef, signal?: AbortSignal): Promise<Region[]> {
     const found = await Promise.all(this.regions.map(async region => {
       const response = await this.send({ region, container }, { method: 'HEAD', allow: [403, 404], ...(signal && { signal }) })
       return response.ok
     }))
-    const region = this.regions[found.indexOf(true)]
-    if (!region) throw new BackendError('not-found', `The container ${container} does not exist in any region`, { path: ref.path, status: 404 })
-    this.remember(container, region)
-    return region
+    const regions = this.regions.filter((_, i) => found[i])
+    if (!regions.length) throw new BackendError('not-found', `The container ${container} does not exist in any region`, { path: ref.path, status: 404 })
+    this.remember(container, regions)
+    return regions
   }
 
   url({ region, container, key }: Place): string {

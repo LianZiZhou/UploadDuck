@@ -8,6 +8,11 @@ export function patchHost(host: Host, change: { [K in keyof Host]?: Host[K] | un
   return next as unknown as Host
 }
 
+/** Defaults of a protocol. Known at once, so that nothing the user types meanwhile gets lost or mixed up. */
+export function blankHost(d: ProtocolDescriptor, username = ''): Host {
+  return patchHost({ uuid: '', protocol: d.id, hostname: d.defaultHostname ?? '', port: d.defaultPort }, { vendor: d.vendor, defaultPath: d.defaultPath, username: d.usernameConfigurable ? username : undefined })
+}
+
 /** Keeps what the user entered as far as the new protocol lets it be edited. `blank` is a new host of the new protocol. */
 export function switchProtocol(host: Host, from: ProtocolDescriptor | undefined, to: ProtocolDescriptor, blank: Host): Host {
   const ownHostname = to.hostnameConfigurable && host.hostname !== '' && host.hostname !== from?.defaultHostname

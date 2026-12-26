@@ -42,7 +42,8 @@ describe('info window', () => {
     const value = { 'Content-Type': 'text/html', 'x-amz-meta-a': '1' }
     expect(toMetadata(toRows(value))).toEqual(value)
     expect(toMetadata([{ name: '', value: 'x' }, { name: 'content-type', value: 'a' }, { name: ' Content-Type ', value: 'b' }])).toEqual({ 'Content-Type': 'b' })
-    expect(defaultHeaderValue('Expires', 0)).toBe('Fri, 01 Jan 1971 00:00:00 GMT')
+    expect(defaultHeaderValue('Expires', 60, 0)).toBe('Fri, 01 Jan 1971 00:00:00 GMT')
+    expect(defaultHeaderValue('Cache-Control', 60)).toBe('public,max-age=60')
   })
   it('holds back incomplete access control entries', () => {
     expect(completeEntries([{ kind: 'email', identifier: ' ', role: 'READ' }, { kind: 'email', identifier: 'a@b.c', role: 'READ' }])).toHaveLength(1)

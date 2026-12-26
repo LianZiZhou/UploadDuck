@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { dirname, isFolder, isRoot, refOf } from '../../../core/util/paths.ts'
-import { t } from '../../../shared/i18n.ts'
+import { t, tn } from '../../../shared/i18n.ts'
 import { Button, Field, Icon, Separator, TextBox, visibleText } from '../../kit/index.ts'
 import { showError } from '../shared/errors.ts'
-import { formatDateLong, formatKind, formatNumber, formatSizeExact, itemIcon, UNKNOWN } from '../shared/format.ts'
+import { formatDateLong, formatKind, formatSizeExact, itemIcon, UNKNOWN } from '../shared/format.ts'
 import { formatPermissions } from '../shared/permissions.ts'
 import { CommitBox, LABEL, UrlRow, type TabProps } from './controls.tsx'
 import { common, countItems, editableDate, knownSize, parseDate } from './model.ts'
@@ -20,8 +20,8 @@ export function GeneralTab({ browser, items: refs, data, info, onItems }: TabPro
 
   const { files, folders } = countItems(items)
   const several = [
-    files && (files === 1 ? t('1 file') : t('{0} files', formatNumber(files))),
-    folders && (folders === 1 ? t('1 folder') : t('{0} folders', formatNumber(folders))),
+    files && tn(files, '1 file', '{0} files'),
+    folders && tn(folders, '1 folder', '{0} folders'),
   ].filter(Boolean).join(', ')
   const kinds = [...new Set(items.map(formatKind))]
   const folder = common(items, i => dirname(i.path))
@@ -31,7 +31,7 @@ export function GeneralTab({ browser, items: refs, data, info, onItems }: TabPro
   const modified = common(items, i => i.attributes.modified)
   const mixed = (value: string | undefined, key: 'owner' | 'group' | 'modified' | 'mode') =>
     value ?? (items.some(i => i.attributes[key] !== undefined) ? t('(Multiple values)') : UNKNOWN)
-  const size = calculated ? formatSizeExact(calculated.size) + ', ' + (calculated.files === 1 ? t('1 file') : t('{0} files', formatNumber(calculated.files))) : formatSizeExact(knownSize(items))
+  const size = calculated ? formatSizeExact(calculated.size) + ', ' + tn(calculated.files, '1 file', '{0} files') : formatSizeExact(knownSize(items))
   const checksum = item && (data.checksum ?? item.attributes.checksum)
   const web = item && data.urls?.find(u => u.kind === 'web')
 

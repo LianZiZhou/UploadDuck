@@ -55,15 +55,24 @@ function Dismissable({ signal, onDismiss, children }: { signal: AbortSignal; onD
 export function usePrompts(browserId?: string): void {
   useEffect(() => {
     const { engine } = window.duck
-    const queue = createPromptQueue(
+    const create = () => createPromptQueue(
       (request, signal) => showDialog<PromptAnswer | undefined>(close => (
         <Dismissable signal={signal} onDismiss={() => close(undefined)}><Unexpected><PromptDialog request={request} onAnswer={close} /></Unexpected></Dismissable>
       )),
       // The prompt may have been withdrawn in the meantime; there is nothing left to do then.
       (id, answer) => { engine.call('prompt.respond', id, answer).catch(() => {}) },
     )
-    const off = [engine.on('prompt', request => queue.add(request)), engine.on('prompt.closed', ({ id }) => queue.close(id))]
-    engine.call('prompt.pending', browserId).then(pending => pending.forEach(p => queue.add(p)), () => {})
+    let queue = create()
+    const load = () => {
+      const mine = queue
+      engine.call('prompt.pending', browserId).then(pending => { if (mine === queue) pending.forEach(p => mine.add(p)) }, () => {})
+    }
+    const off = [
+      engine.on('prompt', request => queue.add(request)), engine.on('prompt.closed', ({ id }) => queue.close(id)),
+      // Nobody waits for the answers to the old questions, and the new process may use their ids again.
+      engine.on('engine.restarted', () => { queue.dispose(); queue = create(); load() }),
+    ]
+    load()
     return () => { off.forEach(f => f()); queue.dispose() }
   }, [browserId])
 }

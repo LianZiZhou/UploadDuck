@@ -66,6 +66,10 @@ export interface Capabilities {
   files_sharing?: {
     api_enabled?: boolean
     public?: { enabled?: boolean; upload?: boolean }
+    /** Shortest search term for accounts (ownCloud, Infinite Scale). */
+    search_min_length?: number
+    /** Disabled when accounts are only found by their complete name or address (ownCloud). */
+    user_enumeration?: { enabled?: boolean }
   }
   checksums?: { supportedTypes?: string[]; preferredUploadType?: string }
   spaces?: { enabled?: boolean; version?: string }

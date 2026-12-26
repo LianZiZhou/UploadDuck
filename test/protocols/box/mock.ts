@@ -45,10 +45,16 @@ export class BoxMock {
   pageSize = 1000
   partSize = 8 * 1024 * 1024
   unlimited = false
+  /** Companies can switch the trash off; whatever is deleted is gone then. */
+  finalDelete = false
+  /** Folders with this many items inside may only be moved by a request that changes nothing else. */
+  largeFolder = Infinity
   /** Accounts that may purge the trash. */
   mayPurge = true
   /** Answers waiting to replace the next matching ones. */
   readonly injected: { match: RegExp; status: number; headers?: Record<string, string>; code?: string; after?: boolean }[] = []
+  /** Refuses matching requests after the first `after` ones. */
+  refuse: { match: RegExp; after: number; status: number; code: string } | undefined
   /** Bytes flipped on their way into the storage. */
   corrupt = false
   readonly #tickets = new Map<string, Version>()
@@ -103,6 +109,7 @@ export class BoxMock {
     const fault = injected < 0 ? undefined : this.injected.splice(injected, 1)[0]!
     try {
       if (fault && !fault.after) throw new ApiError(fault.status, fault.code ?? 'injected', fault.code, undefined, fault.headers)
+      if (this.refuse?.match.test(line) && this.refuse.after-- <= 0) throw new ApiError(this.refuse.status, this.refuse.code)
       reply = host === 'dl.boxcloud.com' ? this.#download(request, url) : this.#dispatch(request, url, host, body)
       // The operation succeeds but the client never learns about it.
       if (fault?.after) return void request.socket.destroy()
@@ -314,10 +321,11 @@ export class BoxMock {
       const node = this.#node(c.ids[0]!, type)
       this.#unlocked(node)
       if (type === 'folder' && this.#children(node.id).length && c.query.get('recursive') !== 'true') throw new ApiError(400, 'folder_not_empty', 'Cannot delete - folder not empty')
-      node.trashed = true
+      if (this.finalDelete) this.#drop(node); else node.trashed = true
       return { status: 204 }
     }
   }
+  #drop(node: Node): void { for (const child of [...this.nodes.values()].filter(n => n.parent === node.id)) this.#drop(child); this.nodes.delete(node.id) }
   #restore(type: Node['type']) {
     return (c: Call): Reply => {
       const node = this.nodes.get(c.ids[0]!)
@@ -334,6 +342,7 @@ export class BoxMock {
       this.#matches(node, c)
       if (!('lock' in c.json)) this.#unlocked(node)
       const target = parent ? this.#node(parent.id, 'folder') : this.#node(node.parent, 'folder')
+      if (type === 'folder' && parent && Object.keys(c.json).length > 1 && this.#children(node.id).length >= this.largeFolder) throw new ApiError(403, 'operation_limit_exceeded', 'Too many actions in the request body')
       if (target === node || this.#ancestors(target).includes(node)) throw new ApiError(400, 'cyclical_folder_structure', 'Folder move creates cyclical folder structure')
       this.#free(target.id, name, node)
       if (name !== node.name || parent) { node.name = name; node.parent = target.id; node.etag++ }

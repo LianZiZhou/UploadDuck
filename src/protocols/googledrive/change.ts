@@ -7,7 +7,7 @@ import { DRIVES, FILES, isNotFound, located, quote } from './api.ts'
 import type { BatchCall } from './api.ts'
 import { driveItem, toItem, toItems } from './items.ts'
 import { toName } from './names.ts'
-import { corpusOf, DRIVE_FIELDS, inTrash, isFixed, isSharedDrive, SHARED_DRIVES, SHARED_WITH_ME } from './tree.ts'
+import { corpusOf, DRIVE_FIELDS, inTrash, isFixed, isSharedDrive, parentIdOf, SHARED_DRIVES, SHARED_WITH_ME } from './tree.ts'
 import type { DriveTree } from './tree.ts'
 import { FILE_FIELDS, FOLDER, GOOGLE_TYPE } from './types.ts'
 import type { DriveFile, SharedDrive } from './types.ts'
@@ -30,16 +30,20 @@ export async function mkdir(tree: DriveTree, ref: PathRef, options: MkdirOptions
     throwIfAborted(signal)
     if (isSharedDrive(path)) return await createDrive(tree, basename(path), signal)
     tree.checkWritable(ref)
-    if (await tree.occupant({ path, type: 'directory' }, signal)) throw new BackendError('conflict', 'A file or folder with the same name already exists')
-    const folder = await createFolder(tree, toName(basename(path)), await tree.parent(ref, signal), signal, path)
-    return toItem(tree, path, folder)
+    return await tree.cache.exclusive(path, async () => {
+      const { fileId: _, ...place } = ref
+      if (await tree.occupant({ ...place, type: 'directory' }, signal)) throw new BackendError('conflict', 'A file or folder with the same name already exists')
+      const folder = await createFolder(tree, toName(basename(path)), await tree.parent(ref, signal), signal, path)
+      tree.checkStored(folder, path)
+      return toItem(tree, path, folder)
+    }, signal)
   } catch (e) {
     throw located(e, path, signal)
   }
 }
 
 async function createFolder(tree: DriveTree, name: string, parent: DriveFile, signal?: AbortSignal, path?: string): Promise<DriveFile> {
-  const id = await tree.reserve(path, signal)
+  const id = await tree.reserve(path, parent.id, signal)
   const folder = await tree.create(id, () => tree.api.json<DriveFile>({
     method: 'POST', url: FILES, query: RESULT, json: { id, name, mimeType: FOLDER, parents: [parent.id] }, ids: [parent.id], repeat: 'throttled', ...(signal && { signal }),
   }), signal)
@@ -72,8 +76,16 @@ async function discard(tree: DriveTree, file: DriveFile, signal?: AbortSignal): 
   }
 }
 
-async function replaced(tree: DriveTree, target: PathRef, source: DriveFile, options: Relocation, self?: string): Promise<DriveFile | undefined> {
-  const existing = await tree.occupant(target.fileId === source.id ? { path: target.path, type: target.type } : target, options.signal, self)
+/** The target with the id of its folder, as far as it is known. Ids that were only taken over from the source do not count. */
+function placeFor(file: DriveFile, source: PathRef, { fileId, parentId, ...target }: PathRef): PathRef {
+  const stays = sameFolder(source, target)
+  // An item that stays in its folder tells which one that is, should several folders have the same path.
+  const folder = parentId === undefined || (parentId === source.parentId && !stays) ? stays ? file.parents?.[0] : undefined : parentId
+  return { ...target, ...(fileId !== undefined && fileId !== file.id && { fileId }), ...(folder !== undefined && { parentId: folder }) }
+}
+
+async function replaced(tree: DriveTree, place: PathRef, options: Relocation, self?: string): Promise<DriveFile | undefined> {
+  const existing = await tree.occupant(place, options.signal, self)
   if (existing && !options.overwrite) throw new BackendError('conflict', 'A file or folder with the same name already exists')
   return existing
 }
@@ -109,7 +121,7 @@ export function moving(tree: DriveTree): MoveFeature {
 }
 
 async function renameDrive(tree: DriveTree, source: PathRef, segment: string, signal?: AbortSignal): Promise<RemoteItem> {
-  const { id } = await tree.find(source, signal)
+  const { id } = await tree.select(source, signal)
   const name = toName(segment)
   if ((await tree.drives(signal)).some(d => d.name === name && d.id !== id)) throw new BackendError('conflict', 'A shared drive with the same name already exists')
   const drive = await tree.api.json<SharedDrive>({ method: 'PATCH', url: `${DRIVES}/${encodeURIComponent(id)}`, query: { fields: DRIVE_FIELDS }, json: { name }, ...(signal && { signal }) })
@@ -119,11 +131,13 @@ async function renameDrive(tree: DriveTree, source: PathRef, segment: string, si
 
 async function move(tree: DriveTree, source: PathRef, target: PathRef, options: Relocation): Promise<RemoteItem> {
   const { signal } = options
-  const file = await tree.find(source, signal)
+  const file = await tree.select(source, signal)
   if (file.trashed && !inTrash(source.path)) throw new BackendError('not-found')
-  const existing = await replaced(tree, target, file, options, file.id)
-  const parent = sameFolder(source, target) ? undefined : await tree.parent(target, signal)
+  const place = placeFor(file, source, target)
+  const existing = await replaced(tree, place, options, file.id)
   const old = file.parents ?? []
+  // Two folders with the same path are still two folders.
+  const parent = sameFolder(source, target) && place.parentId === old[0] ? undefined : await tree.parent(place, signal)
   const relocated = parent !== undefined && !old.includes(parent.id)
   const name = tree.nameFor(file, basename(target.path))
   const moved = await tree.api.once(() => tree.api.json<DriveFile>({
@@ -140,10 +154,11 @@ async function move(tree: DriveTree, source: PathRef, target: PathRef, options: 
     const now = await tree.get(file.id, signal)
     return now.name === name && !now.trashed && (parent === undefined || now.parents?.includes(parent.id)) ? now : undefined
   }, signal)
+  tree.checkStored(moved, target.path)
   tree.cache.keep(moved)
-  tree.cache.forget(source.path)
+  tree.cache.forget(source.path, old[0])
   tree.cache.forget(target.path)
-  tree.cache.remember(target.path, moved.id)
+  tree.cache.remember(target.path, moved.id, parentIdOf(target.path, moved))
   if (existing) await discard(tree, existing, signal)
   return (await toItems(tree, dirname(target.path), [moved], signal))[0]!
 }
@@ -158,17 +173,19 @@ export function copying(tree: DriveTree): CopyFeature {
         if (!canCopy(source, target)) throw new BackendError('unsupported', 'Google Drive cannot copy this item to the selected folder')
         const file = await tree.find(source, signal)
         if (file.trashed && !inTrash(source.path)) throw new BackendError('not-found')
-        const existing = await replaced(tree, target, file, options)
+        const place = placeFor(file, source, target)
+        const existing = await replaced(tree, place, options)
         // A copy in its own place would only lose the versions and permissions.
         if (existing?.id === file.id) return (await toItems(tree, dirname(target.path), [file], signal))[0]!
-        const parent = await tree.parent(target, signal)
+        const parent = await tree.parent(place, signal)
         const name = tree.nameFor(file, basename(target.path))
         const path = existing ? undefined : target.path
         const copy = file.mimeType === FOLDER ? await copyFolder(tree, file, parent, name, signal, path) : await copyFile(tree, file, parent, name, signal, path)
+        tree.checkStored(copy, target.path)
         if (existing) await discard(tree, existing, signal)
         tree.cache.keep(copy)
         tree.cache.forget(target.path)
-        tree.cache.remember(target.path, copy.id)
+        tree.cache.remember(target.path, copy.id, parentIdOf(target.path, copy))
         return (await toItems(tree, dirname(target.path), [copy], signal))[0]!
       } catch (e) {
         throw located(e, source.path, signal)
@@ -184,7 +201,7 @@ async function copyFile(tree: DriveTree, file: DriveFile, parent: DriveFile, nam
   })
   // Google documents and shortcuts do not accept reserved ids.
   if (file.mimeType.startsWith(GOOGLE_TYPE)) return send()
-  const id = await tree.reserve(path, signal)
+  const id = await tree.reserve(path, parent.id, signal)
   return tree.create(id, () => send(id), signal)
 }
 
@@ -242,7 +259,7 @@ async function remove(tree: DriveTree, items: PathRef[], trash: boolean, options
     const found = await mapLimit(group, PARALLEL_COPIES, async ref => {
       try {
         if (ref.fileId !== undefined && !nested.has(ref)) return { ref, id: ref.fileId }
-        const file = await tree.find(ref, signal)
+        const file = await tree.select(ref, signal)
         // In the trash already, together with its folder.
         return { ref, id: file.trashed && !inTrash(ref.path) ? undefined : file.id }
       } catch (e) {
@@ -258,7 +275,7 @@ async function remove(tree: DriveTree, items: PathRef[], trash: boolean, options
       const { ref } = present[i]!
       // Items that are gone are fine: the reply to an earlier attempt may have been lost.
       if (error && !isNotFound(error)) { failure ??= located(error, ref.path, signal); continue }
-      if (ref.versionId === undefined) tree.cache.forget(ref.path)
+      if (ref.versionId === undefined) tree.cache.forget(ref.path, ref.parentId)
       onDeleted?.(ref)
     }
     if (failure) throw failure

@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AppUpdater } from 'electron-updater'
@@ -9,7 +9,7 @@ import { BackendError, toBackendError } from '../core/errors.ts'
 export interface UpdateInfo { available: boolean; version?: string; notes?: string }
 export interface Updates {
   check(): Promise<UpdateInfo>
-  /** Downloads the update found by `check`, then ends the application and installs it. */
+  /** Downloads the update found by `check`, then quits like the user would and installs it. */
   install(onProgress: (fraction: number | undefined) => void): Promise<void>
   /** Checks at the interval chosen in the preferences. */
   schedule(onAvailable: (version: string) => void): void
@@ -19,14 +19,18 @@ const HOUR = 3_600_000
 /** Start-up has priority over looking for updates. */
 const FIRST_CHECK = 20_000
 
-export function createUpdates(prefs: OptionReader, support: string, log: Logger): Updates {
+/** `endWith` quits and calls its argument when everything is saved. */
+export function createUpdates(prefs: OptionReader, support: string, log: Logger, endWith: (run: () => boolean) => void): Updates {
   const stamp = join(support, 'update-check.json')
   let updater: AppUpdater | undefined
 
   /** Why this copy cannot update itself. */
   function obstacle(): string | undefined {
     // electron-builder writes this file from the `publish` setting in electron-builder.yml.
-    if (!app.isPackaged || !existsSync(join(process.resourcesPath, 'app-update.yml'))) return 'No update server is configured in this version.'
+    const config = app.isPackaged && read(join(process.resourcesPath, 'app-update.yml'))
+    if (!config) return 'No update server is configured in this version.'
+    // Checksums come from the same server, so they do not replace the encryption.
+    if (/^\s*url:\s*["']?http:(?!\/\/(127\.0\.0\.1|localhost)[:/])/im.test(config)) return 'The update server does not use an encrypted connection.'
     if (process.env.PORTABLE_EXECUTABLE_DIR) return 'The portable version cannot update itself. Please download the new version.'
     return undefined
   }
@@ -69,7 +73,12 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger)
       const progress = ({ percent }: { percent: number }) => onProgress(percent / 100)
       instance.on('download-progress', progress)
       try { await instance.downloadUpdate() } catch (e) { throw failure(e) } finally { instance.off('download-progress', progress); onProgress(undefined) }
-      instance.quitAndInstall()
+      // The installer ends whatever is still running, so transfers and edited files come first.
+      endWith(() => {
+        instance.once('error', () => app.exit(1))
+        instance.quitAndInstall()
+        return true
+      })
     },
     schedule(onAvailable) {
       if (obstacle()) return
@@ -83,8 +92,13 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger)
   }
 }
 
+function read(file: string): string | undefined { try { return readFileSync(file, 'utf8') } catch { return undefined } }
+
 function lastCheck(stamp: string): number {
-  try { return Number((JSON.parse(readFileSync(stamp, 'utf8')) as { checked: number }).checked) || 0 } catch { return 0 }
+  let checked = 0
+  try { checked = Number((JSON.parse(readFileSync(stamp, 'utf8')) as { checked: number }).checked) || 0 } catch { /* never checked */ }
+  // The clock may have been wrong then.
+  return checked > Date.now() ? 0 : checked
 }
 
 /** The library reports whole HTTP responses; the first line says enough. */

@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { cx, mnemonicKey, parseLabel, root } from './dom.ts'
+import { cx, logicalKey, mnemonicKey, parseLabel, root } from './dom.ts'
 import { LabelText } from './label.tsx'
 import { MenuTree } from './menu.tsx'
 import type { Anchor } from './menu.tsx'
@@ -27,7 +27,7 @@ export function MenuBar(p: MenuBarProps) {
   const waiting = mode !== undefined && !mode.open
   const onKey = useEffectEvent((e: KeyboardEvent) => {
     const { at } = mode!
-    switch (e.key) {
+    switch (logicalKey(e.key)) {
       case 'ArrowRight': setMode({ at: (at + 1) % count }); return
       case 'ArrowLeft': setMode({ at: (at - 1 + count) % count }); return
       case 'ArrowDown': case 'ArrowUp': case 'Enter': open(at, true); return

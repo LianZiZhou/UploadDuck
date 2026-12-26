@@ -80,7 +80,15 @@ describe('KeyCDN', () => {
     const purge = async (files: PathRef[]) => { purges = []; await cdn.purge!(root, 'custom', files); return purges }
     // Cached under the host name of the zone, which is not known.
     expect(await purge([file])).toEqual(['all'])
-    expect(context.lines).toContainEqual({ kind: 'info', line: 'KeyCDN clears the cache of the whole zone, because single files cannot be addressed' })
+    expect(context.confirms).toEqual(['KeyCDN cannot remove single files from the cache of the zone examplesiteorg. Clear the cache of the whole zone?'])
+    const agree = context.login.confirm
+    context.login.confirm = async () => false
+    purges = []
+    await expect(cdn.purge!(root, 'custom', [file])).rejects.toMatchObject({ code: 'canceled' })
+    expect(purges).toEqual([])
+    // Asked for by the user.
+    expect(await purge([root])).toEqual(['all'])
+    context.login.confirm = agree
     zone.cachekeyhost = 'enabled'
     expect(await purge([file])).toEqual([['cdn.example.org/shop/img/a%20b.png']])
     expect(await purge([root])).toEqual(['all'])

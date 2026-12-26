@@ -3,6 +3,8 @@ import { slice } from './wire.ts'
 
 /** Kinds of reparse points that are links ([MS-FSCC] 2.1.2.1). Others, such as cloud or DFS placeholders, act like ordinary files. */
 const ReparseTag = { MOUNT_POINT: 0xa0000003, SYMLINK: 0xa000000c, WSL_SYMLINK: 0xa000001d } as const
+/** The folder is a DFS link: its contents are on another share. */
+export const DFS_LINK = 0x8000000a
 export const isLink = (tag: number): boolean => (Object.values(ReparseTag) as number[]).includes(tag)
 const RELATIVE = 1
 

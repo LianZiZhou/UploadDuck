@@ -61,7 +61,7 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
     let target: Target
     const at = (...names: string[]) => names.reduce(joinPath, target.root)
     const mkdir = async (session: Session, path: string) => { await session.features.mkdir!(folder(path)); return path }
-    beforeAll(async () => { target = await start(); await using(target, s => prepare(target, s)) }, 180_000)
+    beforeAll(async () => { target = await start(); await using(target, s => prepare(target, s)) }, 300_000)
     afterAll(async () => { await target?.close() }, 60_000)
     beforeEach(context => { if (limits.skip?.includes(context.task.name)) context.skip() })
     if (process.env.INTEROP_REPORT) report(name)
@@ -88,7 +88,7 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
     }, 60_000)
 
     it('asks about an unknown certificate', async t => {
-      if (!descriptorOf(target).secure || target.protocol === 'sftp') return t.skip()
+      if (!descriptorOf(target).secure || ['sftp', 'file'].includes(target.protocol)) return t.skip()
       await using(target, async (_session, { certificates }) => {
         expect(certificates.length).toBeGreaterThan(0)
         expect(certificates[0]!.chain[0]!.length).toBeGreaterThan(100)

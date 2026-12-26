@@ -26,11 +26,16 @@ export function rejectPending(ref: PathRef): void {
 }
 
 /** HEAD request of an object, a version or a placeholder. */
-export function head(s: S3Session, id: ObjectId, options: { version?: PathRef; checksums?: boolean; allow?: number[]; signal?: AbortSignal } = {}): Promise<HttpResponse> {
-  return s.send({
-    method: 'HEAD', ...id, ...(options.version && { query: versionQuery(options.version) }), ...(options.checksums && { headers: checksumMode(s) }),
-    ...(options.allow && { allow: options.allow }), ...(options.signal && { signal: options.signal }),
+export async function head(s: S3Session, id: ObjectId, options: { version?: PathRef; checksums?: boolean; allow?: number[]; signal?: AbortSignal } = {}): Promise<HttpResponse> {
+  const mode = options.checksums ? checksumMode(s) : {}
+  const look = (headers: Record<string, string>) => s.send({
+    method: 'HEAD', ...id, headers, ...(options.version && { query: versionQuery(options.version) }), ...(options.allow && { allow: options.allow }), ...(options.signal && { signal: options.signal }),
   })
+  try { return await look(mode) } catch (e) {
+    // The checksum of a file encrypted with KMS is only for those who may use the key; everything else about it is not.
+    if (!Object.keys(mode).length || !(e instanceof S3Error) || e.status !== 403) throw e
+    return look({})
+  }
 }
 
 export async function stat(s: S3Session, ref: PathRef, options: OpOptions = {}): Promise<RemoteItem> {
@@ -45,9 +50,7 @@ export async function stat(s: S3Session, ref: PathRef, options: OpOptions = {}):
   }
   rejectPending(ref)
   const extra = ref.versionId === undefined ? {} : { versionId: ref.versionId }
-  const look = (checksums: boolean) => head(s, objectOf(ref), { version: ref, checksums, allow: [404, 405], ...(signal && { signal }) })
-  // The checksum of a file encrypted with KMS is only for those who may use the key; everything else about it is not.
-  const response = await look(true).catch(e => { if (!s.aws || !(e instanceof S3Error) || e.status !== 403) throw e; return look(false) })
+  const response = await head(s, objectOf(ref), { version: ref, checksums: true, allow: [404, 405], ...(signal && { signal }) })
   if (response.status === 405 && response.header('x-amz-delete-marker') === 'true') {
     const modified = Date.parse(response.header('last-modified') ?? '')
     return makeItem(ref.path, ref.type, { previousVersion: true, deleteMarker: true, ...(Number.isFinite(modified) && { modified }) }, extra)
@@ -143,7 +146,8 @@ export function memoryBody(s: S3Session, data: Buffer, options: { checksum?: Che
   const sent = usableChecksum(options) ?? checksumOf(options.required ?? storedChecksum(s) ?? 'md5', data)
   // Compatible stores may know no other checksum.
   const md5 = sent.algorithm === 'md5' ? sent : s.aws ? undefined : checksumOf('md5', data)
-  return { request: { body: data, headers: { ...(md5 && checksumHeader(md5)), ...((s.aws || options.required) && checksumHeader(sent)) } }, sent: () => sent, md5: () => md5 }
+  const headers = { ...(md5 && checksumHeader(md5)), ...((s.aws || options.required) && checksumHeader(sent)) }
+  return { request: { body: data, headers, ...(sent.algorithm === 'sha256' && { payloadHash: sent.hash }) }, sent: () => sent, md5: () => md5 }
 }
 
 /** Request fields that send `size` bytes of `source` so that the server detects damaged content. `required` names the algorithm the upload was created with. */

@@ -46,8 +46,10 @@ export interface ServerConfig {
   tools?: string
   /** Character set of file names, for the server of asyncssh. */
   charset?: string
-  /** Announced by asyncssh instead of its own; `copy-file` is implemented as well. */
+  /** Announced by asyncssh instead of its own; `copy-file` and `space-available` are implemented as well. */
   extensions?: string[]
+  /** Reply of `space-available`: total and free bytes of the device, then of the user. */
+  space?: number[]
   /** Bytes that one read returns at most. */
   longestRead?: number
   /** Names may consist of any bytes; those above 0x7f are stored as `=E4`. */
@@ -59,6 +61,8 @@ export interface ServerConfig {
   /** Offset at which one write fails. Those after it succeed. */
   failWrite?: number
   forward?: boolean
+  /** Accepts the login service and asks for a password before the client has sent NEWKEYS. */
+  hasty?: boolean
   /** Arguments of `asyncssh.create_server`. */
   options?: Record<string, unknown>
 }

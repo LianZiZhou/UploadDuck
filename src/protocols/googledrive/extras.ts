@@ -83,7 +83,7 @@ export function share(tree: DriveTree): ShareFeature {
         // Ignoring these would publish the file with less protection than asked for.
         if (options.password !== undefined) throw new BackendError('unsupported', 'Google Drive links cannot be protected with a password')
         if (options.expires !== undefined) throw new BackendError('unsupported', 'Google Drive links do not expire')
-        const { id } = await tree.follow(await tree.find(item, signal), signal)
+        const { id } = await tree.follow(await tree.select(item, signal), signal)
         const permissions = { url: `${FILES}/${encodeURIComponent(id)}/permissions`, ids: [id], ...(signal && { signal }) }
         let shared = false
         for await (const page of tree.api.pages<{ type: string }>('permissions', 'type', { ...permissions, query: { supportsAllDrives: true, pageSize: 100 } })) shared ||= page.some(p => p.type === 'anyone')

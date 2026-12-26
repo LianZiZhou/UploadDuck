@@ -114,7 +114,7 @@ function overTcp(kdc: Kdc, message: Buffer, signal: AbortSignal): Promise<Buffer
     const socket = net.connect({ host: kdc.host, port: kdc.port, autoSelectFamily: true, signal })
     const fail = (e: Error) => { socket.destroy(); reject(e) }
     const chunks: Buffer[] = []
-    let received = 0
+    let received = 0, expected = 4
     socket.on('error', fail)
     socket.on('close', () => reject(new BackendError('connection-lost', 'The connection was closed')))
     socket.on('connect', () => {
@@ -125,13 +125,14 @@ function overTcp(kdc: Kdc, message: Buffer, signal: AbortSignal): Promise<Buffer
     socket.on('data', (chunk: Buffer) => {
       chunks.push(chunk)
       received += chunk.length
-      if (received < 4) return
+      if (received < expected) return
       const data = Buffer.concat(chunks)
       const length = data.readUInt32BE(0)
       if (length > MAX_REPLY) return fail(new BackendError('interoperability', 'The answer is too long'))
-      if (received < 4 + length) return
+      expected = 4 + length
+      if (received < expected) return
       socket.destroy()
-      resolve(data.subarray(4, 4 + length))
+      resolve(data.subarray(4, expected))
     })
   })
 }

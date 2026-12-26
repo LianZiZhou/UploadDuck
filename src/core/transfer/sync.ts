@@ -9,10 +9,10 @@ import { compareFiles } from './compare.ts'
 import { isMissing } from './errors.ts'
 import { listLocal, statLocal } from './files.ts'
 import type { Facts, Unit } from './model.ts'
-import { covered, factsOf, parentId } from './model.ts'
+import { covered, factsOf, inFolder, parentId } from './model.ts'
 import type { Run } from './run.ts'
 import { guard } from './run.ts'
-import { LocalNames, findRemote, listRemote, remoteName } from './walk.ts'
+import { LocalNames, findRemote, listRemote, remoteName, storedChecksum } from './walk.ts'
 import { Workers } from './workers.ts'
 
 type Direction = 'up' | 'down' | 'none'
@@ -29,14 +29,16 @@ interface Entry {
   comparison?: Comparison
   /** A file on one side and a folder on the other. */
   mismatch?: boolean
+  /** A symbolic link on one side. Writing there would change what the link leads to. */
+  link?: boolean
   /** Entries of this folder on the server whose names cannot be decrypted. */
   unreadable?: number
 }
 
 interface Pair { id: string; name: string; parent?: Pair; remote: PathRef; local: string; remoteFacts?: Facts; localFacts?: Facts }
 
-export function directionOf(entry: Pick<Entry, 'folder' | 'remoteFacts' | 'localFacts' | 'comparison' | 'mismatch'>, action: SyncAction): Direction {
-  if (entry.mismatch || action === 'cancel') return 'none'
+export function directionOf(entry: Pick<Entry, 'folder' | 'remoteFacts' | 'localFacts' | 'comparison' | 'mismatch' | 'link'>, action: SyncAction): Direction {
+  if (entry.mismatch || entry.link || action === 'cancel') return 'none'
   const only: Direction | undefined = !entry.localFacts ? 'down' : !entry.remoteFacts ? 'up' : undefined
   const wanted = action === 'download' ? 'down' : action === 'upload' ? 'up' : undefined
   if (only) return !wanted || wanted === only ? only : 'none'
@@ -77,7 +79,7 @@ export class SyncPlan {
     return this.entries.map(e => {
       const direction = directionOf(e, action), parent = parentId(e.id), remote = side(e.remoteFacts), local = side(e.localFacts)
       const undecided = !e.folder && e.comparison && direction === 'none' && action === 'mirror'
-      const warning = e.unreadable ? `${e.unreadable} files on the server cannot be read. Files that exist only on this computer are left out.` : e.mismatch ? 'A file on one side is a folder on the other' : undecided ? 'The files differ but have the same modification date' : undefined
+      const warning = e.unreadable ? `${e.unreadable} files on the server cannot be read. Files that exist only on this computer are left out.` : e.link ? 'One side is a symbolic link' : e.mismatch ? 'A file on one side is a folder on the other' : undecided ? 'The files differ but have the same modification date' : undefined
       return {
         id: e.id, ...(parent !== undefined && { parentId: parent }), name: e.name, folder: e.folder, ...(remote && { remote }), ...(local && { local }),
         direction, create: direction !== 'none' && (!e.remoteFacts || !e.localFacts), ...(warning && { warning }),
@@ -103,6 +105,11 @@ export class SyncPlan {
     this.#entries.set(pair.id, { ...entry, folder: true })
   }
 
+  #leaveOut({ parent, ...entry }: Pair): void {
+    this.#include(parent)
+    this.#entries.set(entry.id, { ...entry, folder: false, link: true })
+  }
+
   async #add(pair: Pair, action: SyncAction | undefined, workers: Workers<Pair>): Promise<void> {
     const { remoteFacts, localFacts, parent, ...rest } = pair
     if (!remoteFacts && !localFacts) return
@@ -117,7 +124,7 @@ export class SyncPlan {
       if (one) this.#include(pair)
       workers.addFolder(pair)
     } else {
-      const comparison = one ? undefined : await compareFiles({ facts: remoteFacts }, { facts: localFacts, hash: algorithm => hashFile(pair.local, algorithm, this.#run.signal) })
+      const comparison = one ? undefined : await compareFiles({ facts: remoteFacts, stored: storedChecksum(this.#run, this.#run.source, pair.remote) }, { facts: localFacts, hash: algorithm => hashFile(pair.local, algorithm, this.#run.signal) })
       if (comparison?.same) return
       this.#include(parent)
       this.#entries.set(pair.id, { ...rest, ...facts, folder: false, ...(comparison && { comparison }) })
@@ -126,16 +133,16 @@ export class SyncPlan {
 
   async #compare(pair: Pair, action: SyncAction | undefined, workers: Workers<Pair>): Promise<void> {
     const run = this.#run
-    const pairs = new Map<string, Pair>()
+    const pairs = new Map<string, Pair>(), links = new Map<string, Pair>()
     let unreadable = 0
     // The repetition of a failed step starts over.
     if (pair.remoteFacts) {
       const names = new LocalNames()
       try {
         await listRemote(run, run.source, pair.remote, (item, key) => {
-          if (!run.down.accept(item.name, isFolder(item)) || item.type === 'symlink') return
+          if (!run.down.accept(item.name, isFolder(item))) return
           const name = names.choose(item.name)
-          pairs.set(LocalNames.key(name), { id: `${pair.id}/${key}`, name: item.name, parent: pair, remote: refOf(item), local: join(pair.local, name), remoteFacts: factsOf(item) })
+          ;(item.type === 'symlink' ? links : pairs).set(LocalNames.key(name), { id: `${pair.id}/${key}`, name: item.name, parent: pair, remote: refOf(item), local: join(pair.local, name), remoteFacts: factsOf(item) })
         }, () => { unreadable++ })
       } catch (e) { if (!isMissing(e)) throw e }
     }
@@ -149,14 +156,20 @@ export class SyncPlan {
       for await (const batch of listLocal(pair.local)) {
         for (const entry of batch) {
           const name = remoteName(entry.name)
-          if (entry.link || !run.up.accept(name, entry.facts.folder)) continue
-          const other = pairs.get(LocalNames.key(entry.name))
+          if (!run.up.accept(name, entry.facts.folder)) continue
+          const key = LocalNames.key(entry.name), other = pairs.get(key), link = links.get(key)
+          if (entry.link || link) {
+            const counterpart = entry.link ? other : link
+            pairs.delete(key)
+            if (counterpart) this.#leaveOut({ ...counterpart, localFacts: entry.facts })
+            continue
+          }
           // One of the unreadable entries may be this very file.
           if (!other && unreadable) continue
           if (other) { other.localFacts = entry.facts; other.local = entry.path } else {
             pairs.set('/' + entry.name, {
               id: `${pair.id}/${entry.name}`, name: entry.name, parent: pair, local: entry.path, localFacts: entry.facts,
-              remote: { path: joinPath(pair.remote.path, name), type: entry.facts.folder ? 'directory' : 'file' },
+              remote: inFolder(pair.remote, { path: joinPath(pair.remote.path, name), type: entry.facts.folder ? 'directory' : 'file' }),
             })
           }
         }

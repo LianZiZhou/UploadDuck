@@ -177,11 +177,12 @@ export class GoogleStorage {
   #batch({ headers, body }: Logged, s: http.ServerResponse): void {
     const boundary = /^multipart\/mixed; boundary="?([^"]+)"?$/.exec(headers['content-type'] ?? '')?.[1]
     if (!boundary) throw new Violation('A batch needs multipart/mixed')
-    const parts = body.toString().split(`--${boundary}`)
+    // RFC 2046, section 5.1.1: the line break before a delimiter belongs to the delimiter, not to the part.
+    const parts = `\r\n${body.toString()}`.split(`\r\n--${boundary}`)
     if (parts.shift() !== '' || !/^--\r\n$/.test(parts.pop() ?? '')) throw new Violation('Invalid multipart body')
     if (parts.length > 100) throw new Violation('More than 100 calls in a batch')
     const out = parts.map(part => {
-      const match = /^\r\nContent-Type: application\/http\r\n(?:Content-Transfer-Encoding: binary\r\n)?Content-ID: <([^>]+)>\r\n\r\n(\w+) (\/storage\/v1\/\S+) HTTP\/1\.1\r\n((?:[\w-]+: [^\r]+\r\n)*)\r\n(?:\r\n)?([^]*?)$/.exec(part)
+      const match = /^\r\nContent-Type: application\/http\r\n(?:Content-Transfer-Encoding: binary\r\n)?Content-ID: <([^>]+)>\r\n\r\n(\w+) (\/storage\/v1\/\S+) HTTP\/1\.1\r\n((?:[\w-]+: [^\r]+\r\n)*)\r\n([^]*)$/.exec(part)
       if (!match) throw new Violation(`Invalid call in a batch: ${JSON.stringify(part)}`)
       const [, id, method, url, , inner] = match as unknown as [string, string, string, string, string, string]
       const at = url.indexOf('?')

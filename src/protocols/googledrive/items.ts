@@ -1,6 +1,7 @@
 import type { ItemAttributes, PathRef, RemoteItem } from '../../core/contracts/index.ts'
 import { joinPath, makeItem } from '../../core/util/paths.ts'
 import { toSegment } from './names.ts'
+import { parentIdOf } from './tree.ts'
 import type { DriveTree } from './tree.ts'
 import { FOLDER, SHORTCUT } from './types.ts'
 import type { DriveFile, Revision, SharedDrive } from './types.ts'
@@ -10,7 +11,8 @@ export function toItem(tree: DriveTree, path: string, file: DriveFile, target?: 
   const shortcut = file.mimeType === SHORTCUT
   const content = shortcut && target ? target : file
   const targetType = target === undefined ? file.shortcutDetails?.targetMimeType : target?.mimeType
-  const item = makeItem(path, shortcut ? 'symlink' : file.mimeType === FOLDER ? 'directory' : 'file', attributesOf(tree, content), { fileId: file.id })
+  const parentId = parentIdOf(path, file)
+  const item = makeItem(path, shortcut ? 'symlink' : file.mimeType === FOLDER ? 'directory' : 'file', attributesOf(tree, content), { fileId: file.id, ...(parentId !== undefined && { parentId }) })
   // Names with characters that a path cannot contain.
   const title = tree.title(file)
   if (title !== item.name) item.attributes.displayName = title
@@ -66,5 +68,5 @@ export function revisionItem(file: PathRef, id: string, revision: Revision): Rem
     previousVersion: true, revision: revision.id,
     ...(size !== undefined && { size: Number(size) }), ...(modifiedTime && { modified: Date.parse(modifiedTime) }),
     ...(md5Checksum && { checksum: { algorithm: 'md5', hash: md5Checksum.toLowerCase() } }), ...(person && { owner: person }),
-  }, { fileId: id, versionId: revision.id })
+  }, { fileId: id, ...(file.parentId !== undefined && { parentId: file.parentId }), versionId: revision.id })
 }

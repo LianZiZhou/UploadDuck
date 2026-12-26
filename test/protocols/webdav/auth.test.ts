@@ -144,6 +144,30 @@ describe('digest server variants', () => {
     expect(server.requests.some(r => r.headers.authorization)).toBe(false)
     await server.stop()
   })
+  for (const scheme of ['Basic', 'Digest']) it(`logs in for parallel uploads when only writing needs ${scheme}`, async () => {
+    const stored: string[] = []
+    const accepted = (req: MockRequest) => scheme === 'Basic' ? req.headers.authorization === 'Basic ' + Buffer.from('user:secret').toString('base64') : valid(req, { qop: 'auth', nonce: 'n' })
+    let waiting: (() => void)[] = []
+    const server = await startMock(async (req, res) => {
+      if (req.method !== 'PUT') return multistatus(res, [{ href: '/', folder: true }])
+      if (accepted(req)) { stored.push(req.url); return void res.writeHead(201) }
+      // All of them are on their way before the first one is refused.
+      if (waiting.length < 3) await new Promise<void>(done => { waiting.push(done); if (waiting.length === 3) for (const go of waiting) go() })
+      res.writeHead(401, { 'www-authenticate': scheme === 'Basic' ? 'Basic realm="realm"' : 'Digest realm="realm", nonce="n", qop="auth"' })
+    })
+    const { session } = await openSession(server.port, { credentials: { username: 'user', password: 'secret' } })
+    await Promise.all(['/a', '/b', '/c'].map(path => session.features.write!(file(path), bufferStream('x'), { size: 1 })))
+    expect(stored.sort()).toEqual(['/a', '/b', '/c'])
+    waiting = []
+    await session.close(); await server.stop()
+  })
+  it('gives up after one repetition when the password is refused', async () => {
+    const server = await startMock((req, res) => req.method === 'PUT' ? void res.writeHead(401, { 'www-authenticate': 'Basic realm="r"' }) : multistatus(res, [{ href: '/', folder: true }]))
+    const { session } = await openSession(server.port, { credentials: { username: 'user', password: 'wrong' } })
+    await expect(session.features.write!(file('/a'), bufferStream('x'), { size: 1 })).rejects.toMatchObject({ code: 'access-denied' })
+    expect(server.requests.filter(r => r.method === 'PUT').length).toBeLessThanOrEqual(2)
+    await session.close(); await server.stop()
+  })
   it('never offers a password in the clear to a Digest server', async () => {
     const server = await startMock((req, res) => valid(req, { qop: 'auth', nonce: 'n' }) ? multistatus(res, [{ href: '/', folder: true }]) : void res.writeHead(401, { 'www-authenticate': ['Basic realm="realm"', 'Digest realm="realm", nonce="n", qop="auth"'] }))
     const { session, context } = await openSession(server.port, { credentials: { username: 'user', password: 'secret' } })

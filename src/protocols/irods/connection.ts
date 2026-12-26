@@ -181,7 +181,7 @@ export class IrodsConnection {
 
   /** TLS handshake, followed by the parameters and the key that encrypt server-to-client ports (which are not used). */
   async #secure(context: SessionContext, target: Target, { encryption }: Config): Promise<void> {
-    await this.#wire.upgrade(socket => context.connector.upgrade(socket, target.host, {}))
+    await this.#wire.upgrade(socket => context.connector.upgrade(socket, target.host, { port: target.port }))
     await this.#wire.write(header(encryption.algorithm, encryption.keySize, encryption.saltSize, encryption.hashRounds, 0))
     await this.#wire.write(Buffer.concat([header('SHARED_SECRET', encryption.keySize, 0, 0, 0), randomBytes(encryption.keySize)]))
   }

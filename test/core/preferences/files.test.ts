@@ -1,11 +1,11 @@
 import { execFileSync, fork, spawn } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { jsonFile, readSmallFile, writeFileAtomic } from '../../../src/core/preferences/files.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { jsonFile, locked, readSmallFile, writeFileAtomic } from '../../../src/core/preferences/files.ts'
 
 let dir: string
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'uduck-files-')) })
@@ -94,6 +94,72 @@ describe('readSmallFile', () => {
     const unlock = await lockFile(path, 200)
     try { expect((await readSmallFile(path)).toString()).toBe('x') } finally { unlock() }
   })
+})
+
+describe('locked', () => {
+  /** Puts the lock of another owner in place without a moment in which there is none. */
+  const replaceLock = (lock: string, time: Date) => { writeFileSync(lock + '.next', ''); utimesSync(lock + '.next', time, time); renameSync(lock + '.next', lock) }
+
+  it('waits for busy owners, however long it takes', async () => {
+    const path = join(dir, 'file')
+    const lock = path + '.lock'
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const start = Date.now()
+      replaceLock(lock, new Date(start))
+      const run = vi.fn(async () => {})
+      const waiting = locked(path, run)
+      for (let i = 1; i <= 30; i++) {
+        await new Promise(done => setTimeout(done, 20))
+        // Every second the lock belongs to somebody else.
+        vi.setSystemTime(start + i * 1000)
+        replaceLock(lock, new Date(start + i * 1000))
+      }
+      expect(run).not.toHaveBeenCalled()
+      rmSync(lock)
+      await waiting
+      expect(run).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it('leaves the lock of a successor alone', async () => {
+    const path = join(dir, 'file')
+    await locked(path, async () => { replaceLock(path + '.lock', new Date()) })
+    expect(existsSync(path + '.lock')).toBe(true)
+  })
+  it('takes over a lock whose time stamp is of no use', async () => {
+    const path = join(dir, 'file')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      replaceLock(path + '.lock', new Date(Date.now() + 3_600_000))
+      const waiting = locked(path, async () => 'done')
+      await new Promise(done => setTimeout(done, 100))
+      vi.setSystemTime(Date.now() + 11_000)
+      expect(await waiting).toBe('done')
+    } finally { vi.useRealTimers() }
+    expect(readdirSync(dir)).toEqual([])
+  })
+  it('reports a folder that cannot be used', async () => {
+    writeFileSync(join(dir, 'file'), '')
+    await expect(locked(join(dir, 'file', 'x'), async () => {})).rejects.toMatchObject({ name: 'BackendError' })
+  })
+  it('releases the lock after a failure', async () => {
+    const path = join(dir, 'file')
+    await expect(locked(path, async () => { throw new Error('x') })).rejects.toThrow('x')
+    expect(await locked(path, async () => 'free')).toBe('free')
+    expect(readdirSync(dir)).toEqual([])
+  })
+  it('is taken over by one process only', async () => {
+    const path = join(dir, 'count')
+    writeFileSync(path, '0')
+    writeFileSync(path + '.lock', '')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(path + '.lock', old, old)
+    const add = `import { readFileSync, writeFileSync } from 'node:fs'; import { locked } from ${JSON.stringify(MODULE)}
+      const p = ${JSON.stringify(path)}; for (let i = 0; i < 10; i++) await locked(p, async () => { const n = Number(readFileSync(p, 'utf8')); await new Promise(r => setTimeout(r, 2)); writeFileSync(p, String(n + 1)) })`
+    await Promise.all(Array.from({ length: 6 }, () => inChild(add)))
+    expect(readFileSync(path, 'utf8')).toBe('60')
+    expect(readdirSync(dir)).toEqual(['count'])
+  }, 60_000)
 })
 
 describe('jsonFile', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, KeyboardEvent, MouseEvent } from 'react'
 import { flushSync } from 'react-dom'
-import { clamp, cx, isMac, root } from './dom.ts'
+import { clamp, cx, isMac, isRtl, logicalKey, root } from './dom.ts'
 import { setDragImage, trackBand } from './listdrag.ts'
 import { ListHeader } from './listheader.tsx'
 import { Row } from './listrow.tsx'
@@ -165,7 +165,8 @@ export function ListView<R>(p: ListViewProps<R>) {
     const top = Math.ceil(el.scrollTop / h)
     const toggleKey = isMac() ? e.metaKey : e.ctrlKey
     if (e.metaKey && !isMac()) return
-    switch (e.key) {
+    // Without a tree the arrows scroll and keep their direction.
+    switch (tree ? logicalKey(e.key) : e.key) {
       case 'ArrowDown': moveTo(at + 1, e); break
       case 'ArrowUp': moveTo(at < 0 ? 0 : at - 1, e); break
       case 'Home': moveTo(0, e); break
@@ -217,7 +218,7 @@ export function ListView<R>(p: ListViewProps<R>) {
   const rowFrom = (target: EventTarget | null) => { const el = (target as Element | null)?.closest?.<HTMLElement>('[data-row]'); return el && canvas.current!.contains(el) ? el : undefined }
   const indexFrom = (target: EventTarget | null) => Number(rowFrom(target)?.dataset.row ?? -1)
   const canDrag = !!(p.onDragStart || p.reorderable)
-  const onScrollBar = (e: MouseEvent) => { const el = scroller.current!; const b = el.getBoundingClientRect(); return e.clientX >= b.left + el.clientWidth || e.clientY >= b.top + el.clientHeight }
+  const onScrollBar = (e: MouseEvent) => { const el = scroller.current!; const b = el.getBoundingClientRect(); return (isRtl() ? e.clientX < b.right - el.clientWidth : e.clientX >= b.left + el.clientWidth) || e.clientY >= b.top + el.clientHeight }
   const onMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     clearTimeout(rename.current)
     const target = e.target as Element
@@ -342,7 +343,7 @@ export function ListView<R>(p: ListViewProps<R>) {
       showDrop({ insert: clamp(Math.round(at), 0, rows.length) })
       return
     }
-    const inside = p.headerHidden || e.clientX - area.left + el.scrollLeft < total
+    const inside = p.headerHidden || (isRtl() ? area.right - e.clientX - el.scrollLeft : e.clientX - area.left + el.scrollLeft) < total
     const row = inside && at >= 0 ? rows[Math.floor(at)] : undefined
     const key = row && rowKey(row)
     if (spring.current.key !== key) {

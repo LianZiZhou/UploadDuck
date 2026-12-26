@@ -16,7 +16,9 @@ export function createActivityStore(engine: Pick<DuckBridge['engine'], 'call' | 
   const listeners = new Set<() => void>()
   /** Finished before the initial list arrived, which may still contain them. */
   const gone = new Set<string>()
-  let loading = true
+  let loading = false
+  /** Every process of the engine has its own; answers of earlier ones do not count. */
+  let round = 0
   let published: ActivityInfo[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   const publish = () => {
@@ -24,19 +26,27 @@ export function createActivityStore(engine: Pick<DuckBridge['engine'], 'call' | 
     published = sortActivities(items.values())
     for (const l of [...listeners]) l()
   }
-  const changed = () => { timer ??= setTimeout(publish, interval) }
+  const changed = () => { if (!loading) timer ??= setTimeout(publish, interval) }
   const off = [
     engine.on('activity.changed', a => { items.set(a.id, a); changed() }),
     engine.on('activity.removed', ({ id }) => { if (loading) gone.add(id); if (items.delete(id)) changed() }),
+    // The application reports the crash itself.
+    engine.on('engine.restarted', () => { items.clear(); load(() => {}) }),
   ]
-  engine.call('activities.list').then(list => {
-    for (const a of list) if (!gone.has(a.id) && !items.has(a.id)) items.set(a.id, a)
+  function load(failed: (e: unknown) => void): void {
+    const mine = ++round
+    loading = true
+    gone.clear()
     clearTimeout(timer)
-    publish()
-  }).catch(onError).finally(() => { loading = false; gone.clear() })
+    timer = undefined
+    engine.call('activities.list')
+      .then(list => { if (mine === round) for (const a of list) if (!gone.has(a.id) && !items.has(a.id)) items.set(a.id, a) }, e => { if (mine === round) failed(e) })
+      .finally(() => { if (mine === round) { loading = false; gone.clear(); publish() } })
+  }
+  load(onError)
   return {
     list: () => published,
     subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
-    close() { clearTimeout(timer); listeners.clear(); for (const f of off) f() },
+    close() { round++; clearTimeout(timer); listeners.clear(); for (const f of off) f() },
   }
 }

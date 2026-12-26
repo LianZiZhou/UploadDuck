@@ -1,5 +1,9 @@
 import type { PathRef, RemoteItem } from '../contracts/item.ts'
-import type { ListOptions, MultipartFeature, MultipartUpload, OpOptions, Session, SessionFeatures } from '../contracts/session.ts'
+import type {
+  AclFeature, ArchiveFeature, CdnFeature, CopyFeature, DeleteFeature, EncryptionFeature, ListOptions, LockFeature, MetadataFeature, MoveFeature,
+  MultipartFeature, MultipartUpload, OpOptions, PermissionFeature, RestoreFeature, Session, SessionFeatures, ShareFeature, StorageClassFeature,
+  TimestampFeature, VersioningFeature,
+} from '../contracts/session.ts'
 import { BackendError } from '../errors.ts'
 import { globToRegExp } from '../util/glob.ts'
 import { isDescendant, isFolder, joinPath } from '../util/paths.ts'
@@ -20,7 +24,10 @@ export interface Registry {
   removed(path: string): void
 }
 
-/** All keys have to be listed, so that additions to the contract cannot bypass the encryption unnoticed. */
+/**
+ * All keys have to be listed, optional ones as well: additions to the contract can neither bypass the encryption nor get
+ * lost unnoticed. Conditional spreads would hide a missing key from the compiler.
+ */
 type Complete<T> = { [K in keyof Required<T>]: T[K] }
 
 export function wrapSession(session: Session, registry: Registry): Session {
@@ -29,11 +36,12 @@ export function wrapSession(session: Session, registry: Registry): Session {
     get descriptor() { return session.descriptor },
     get connected() { return session.connected },
     get concurrent() { return session.concurrent },
+    get encrypted() { return session.encrypted },
     get features() { return wrapFeatures({ features: session.features, concurrent: session.concurrent }, registry) },
     connect: signal => session.connect(signal),
     close: () => session.close(),
-    ...(session.ping && { ping: signal => session.ping!(signal) }),
-  }
+    ping: session.ping && (signal => session.ping!(signal)),
+  } satisfies Complete<Session>
 }
 
 function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
@@ -119,8 +127,8 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         registry.removed(source.path)
         return item
       },
-    } : undefined,
-    copy: f.copy && {
+    } satisfies Complete<MoveFeature> : undefined,
+    copy: f.copy && ({
       recursive: f.copy.recursive,
       supported(source, target) {
         const vault = inside(source)
@@ -135,84 +143,91 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         registry.guard(target.path)
         return f.copy!.run(source, target, options)
       },
-    },
-    delete: f.delete && {
+    } satisfies Complete<CopyFeature>),
+    delete: f.delete && ({
       recursive: f.delete.recursive,
       run: (items, options) => remove(items, 'run', options),
-      ...(f.delete.trash && { trash: (items: PathRef[], options?: RemoveOptions) => remove(items, 'trash', options) }),
-    },
+      trash: f.delete.trash && ((items, options) => remove(items, 'trash', options)),
+    } satisfies Complete<DeleteFeature>),
     multipart: f.multipart && wrapMultipart(f.multipart),
 
-    permissions: f.permissions && {
+    permissions: f.permissions && ({
       set: (ref, mode, options) => each(ref, options, raw => f.permissions!.set(raw, mode, options)),
-      ...(f.permissions.setOwner && { setOwner: (ref: PathRef, owner: string, options?: OpOptions) => each(ref, options, raw => f.permissions!.setOwner!(raw, owner, options)) }),
-      ...(f.permissions.setGroup && { setGroup: (ref: PathRef, group: string, options?: OpOptions) => each(ref, options, raw => f.permissions!.setGroup!(raw, group, options)) }),
-    },
-    timestamps: f.timestamps && { set: (ref, times, options) => each(ref, options, raw => f.timestamps!.set(raw, times, options)) },
-    acl: f.acl && {
+      setOwner: f.permissions.setOwner && ((ref, owner, options) => each(ref, options, raw => f.permissions!.setOwner!(raw, owner, options))),
+      setGroup: f.permissions.setGroup && ((ref, group, options) => each(ref, options, raw => f.permissions!.setGroup!(raw, group, options))),
+    } satisfies Complete<PermissionFeature>),
+    timestamps: f.timestamps && ({ set: (ref, times, options) => each(ref, options, raw => f.timestamps!.set(raw, times, options)) } satisfies Complete<TimestampFeature>),
+    acl: f.acl && ({
       get: async (ref, options) => f.acl!.get(await carrier(ref, options), options),
       set: (ref, acl, options) => each(ref, options, raw => f.acl!.set(raw, acl, options)),
       roles: ref => f.acl!.roles(stand(ref)),
       grantees: ref => f.acl!.grantees(stand(ref)),
-      ...(f.acl.canned && { canned: f.acl.canned }),
-    },
+      canned: f.acl.canned,
+    } satisfies Complete<AclFeature>),
     // Metadata is stored in the clear, and often holds the content type.
-    metadata: f.metadata && {
+    metadata: f.metadata && ({
       get: async (ref, options) => inside(ref) ? {} : f.metadata!.get(ref, options),
       async set(ref, metadata, options) {
         if (inside(ref)) throw unsupported(ref)
         return f.metadata!.set(ref, metadata, options)
       },
-      ...(f.metadata.suggestions && { suggestions: f.metadata.suggestions }),
-    },
-    storageClass: f.storageClass && {
+      suggestions: f.metadata.suggestions,
+    } satisfies Complete<MetadataFeature>),
+    storageClass: f.storageClass && ({
       options: ref => f.storageClass!.options(ref && stand(ref)),
       get: async (ref, options) => f.storageClass!.get(await carrier(ref, options), options),
       set: (ref, storageClass, options) => each(ref, options, raw => f.storageClass!.set(raw, storageClass, options)),
-    },
-    encryption: f.encryption && {
+    } satisfies Complete<StorageClassFeature>),
+    encryption: f.encryption && ({
       options: (ref, options) => f.encryption!.options(ref && stand(ref), options),
       get: async (ref, options) => f.encryption!.get(await carrier(ref, options), options),
       set: (ref, setting, options) => each(ref, options, raw => f.encryption!.set(raw, setting, options)),
-    },
+    } satisfies Complete<EncryptionFeature>),
     // Checksums of the server describe the encrypted file, those of the caller the clear text.
     checksum: f.checksum && (async (ref, algorithm, options) => inside(ref) ? undefined : f.checksum!(ref, algorithm, options)),
     checksumAlgorithm: active ? undefined : f.checksumAlgorithm,
 
     location: f.location,
-    versioning: f.versioning && {
-      ...(f.versioning.config && { config: f.versioning.config }),
+    versioning: f.versioning && ({
+      config: f.versioning.config,
       deletable: f.versioning.deletable,
       async versions(ref, options) {
         const vault = inside(ref)
         return vault ? operations.versions(vault, io, ref, options) : f.versioning!.versions(ref, options)
       },
-      ...(f.versioning.revert && { revert: async (version: PathRef, options?: OpOptions) => f.versioning!.revert!(await carrier(version, options), options) }),
-    },
+      revert: f.versioning.revert && (async (version, options) => f.versioning!.revert!(await carrier(version, options), options)),
+    } satisfies Complete<VersioningFeature>),
     lifecycle: f.lifecycle,
     logging: f.logging,
     transferAcceleration: f.transferAcceleration,
 
     search: f.search && ((directory, query, options) => search(directory, query, options)),
     quota: f.quota && (options => f.quota!({ ...options, ...(options?.path && { path: registry.at(options.path.path)?.directory ?? options.path }) })),
-    lock: f.lock && {
+    lock: f.lock && ({
       lock: async (ref, options) => f.lock!.lock(await carrier(ref, options), options),
       unlock: async (ref, token, options) => f.lock!.unlock(await carrier(ref, options), token, options),
-    },
+    } satisfies Complete<LockFeature>),
     // Recipients of a link could not read the files, and files they send would arrive unencrypted.
-    share: f.share && {
+    share: f.share && ({
       password: f.share.password,
-      ...(f.share.download && { download: { supported: (ref: PathRef) => !inside(ref) && f.share!.download!.supported(ref), create: async (ref: PathRef, options?: OpOptions) => { if (inside(ref)) throw unsupported(ref); return f.share!.download!.create(ref, options) } } }),
-      ...(f.share.upload && { upload: { supported: (ref: PathRef) => !registry.at(ref.path) && f.share!.upload!.supported(ref), create: async (ref: PathRef, options?: OpOptions) => { if (registry.at(ref.path)) throw unsupported(ref); return f.share!.upload!.create(ref, options) } } }),
-      ...(f.share.recipients && { recipients: async (ref: PathRef, options?: OpOptions) => inside(ref) ? [] : f.share!.recipients!(ref, options) }),
-    },
+      recipientSearch: f.share.recipientSearch,
+      download: f.share.download && {
+        supported: ref => !inside(ref) && f.share!.download!.supported(ref),
+        async create(ref, options) { if (inside(ref)) throw unsupported(ref); return f.share!.download!.create(ref, options) },
+      },
+      upload: f.share.upload && {
+        supported: ref => !registry.at(ref.path) && f.share!.upload!.supported(ref),
+        async create(ref, options) { if (registry.at(ref.path)) throw unsupported(ref); return f.share!.upload!.create(ref, options) },
+      },
+      recipients: f.share.recipients && (async (ref, options) => inside(ref) ? [] : f.share!.recipients!(ref, options)),
+    } satisfies Complete<ShareFeature>),
     urls: f.urls && (async (item, options) => inside(item) ? [] : f.urls!(item, options)),
     command: f.command && (async (command, onOutput, options) => {
       const vault = options?.cwd && inside(options.cwd)
       const cwd = vault ? vault.ref((await vault.use(() => vault.folder(io, options!.cwd!.path, options))).path, 'directory') : options?.cwd
       return f.command!(command, onOutput, { ...signalOf(options), ...(cwd && { cwd }) })
     }),
-    archive: f.archive && {
+    archive: f.archive && ({
       formats: f.archive.formats,
       async create(items, target, format, options) {
         const blocked = items.find(inside) ?? (registry.at(target.path) && target)
@@ -225,21 +240,21 @@ function wrapFeatures(io: Io, registry: Registry): SessionFeatures {
         return f.archive!.expand(archive, options)
       },
       canExpand: archive => !registry.at(archive.path) && f.archive!.canExpand(archive),
-    },
-    restore: f.restore && {
+    } satisfies Complete<ArchiveFeature>),
+    restore: f.restore && ({
       supported: item => f.restore!.supported({ ...item, ...stand(item) }),
       restore: async (ref, days, options) => f.restore!.restore(await carrier(ref, options), days, options),
-    },
+    } satisfies Complete<RestoreFeature>),
     // Announces names and sizes of the clear text.
     bulk: active ? undefined : f.bulk,
-    cdn: f.cdn && {
+    cdn: f.cdn && ({
       name: f.cdn.name,
       supports: f.cdn.supports,
       methods: volume => f.cdn!.methods(volume),
       read: (volume, method, options) => f.cdn!.read(volume, method, options),
       write: (volume, distribution, options) => f.cdn!.write(volume, distribution, options),
-      ...(f.cdn.purge && { purge: async (volume, method, files, options) => f.cdn!.purge!(volume, method, (await Promise.all(files.map(i => carriers(i, options)))).flat(), options) }),
-    },
+      purge: f.cdn.purge && (async (volume, method, files, options) => f.cdn!.purge!(volume, method, (await Promise.all(files.map(i => carriers(i, options)))).flat(), options)),
+    } satisfies Complete<CdnFeature>),
   }
   return features
 

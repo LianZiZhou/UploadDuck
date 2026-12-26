@@ -9,8 +9,9 @@ import { bookmarkSize, descriptorOf, filterHosts, hostAddress, reorder, ROW_HEIG
 import type { BookmarkSize } from './bookmark-list.ts'
 import type { Pane } from './command-state.ts'
 import { useBookmarks, useController, usePrefs, useSession, useWindowState } from './context.ts'
-import { droppedFiles, droppedText, hasUrl } from './drag.ts'
+import { droppedFiles, droppedText, hasUrl, hintOutside } from './drag.ts'
 import { ITEMS_TYPE, readPayload } from './drop.ts'
+import { useFavicons } from './favicons.ts'
 import { handleKey } from './keys.ts'
 import { bookmarkMenu } from './menus.ts'
 import type { MenuSource } from './menus.ts'
@@ -25,22 +26,28 @@ export function BookmarksView({ pane, source }: { pane: Exclude<Pane, 'files'>; 
   const state = useBookmarks()
   const { bookmarkFilter } = useWindowState()
   const { host: open, status } = useSession()
-  const size = bookmarkSize(usePrefs()['bookmark.icon.size'] ?? '')
+  const prefs = usePrefs()
+  const size = bookmarkSize(prefs['bookmark.icon.size'] ?? '')
   const all = state[pane]
   const rows = filterHosts(all, bookmarkFilter, state.descriptors)
   const context = controller.context()
   const own = pane === 'bookmarks'
+  const favicons = useFavicons(window.duck.engine, own ? all : [], prefs['bookmark.favicon.download'] === 'true')
 
   const cell = (h: Host) => {
     const connected = status === 'connected' && open?.uuid === h.uuid
     const name = protocolIcon(descriptorOf(h, state.descriptors) ?? { id: h.protocol })
-    const badge = connected ? { badge: 'connected' } : {}
+    const favicon = favicons.get(h.uuid)
+    // The small list has no text that tells which server is connected, only the badge.
+    const icon = favicon && !(connected && size === 16)
+      ? <span className="ub-favicon" style={{ width: size }}><img src={favicon} width={size === 16 ? 16 : 32} height={size === 16 ? 16 : 32} alt="" draggable={false} /></span>
+      : <Icon name={name} size={size} {...(connected && { badge: 'connected' })} />
     const address = hostAddress(h, state.descriptors)
     const details = [h.anonymous ? t('Anonymous') : h.username, h.comment?.split('\n')[0]].filter(Boolean).join(' \u2013 ')
-    if (size === 16) return <span className="ub-host ub-small"><Icon name={name} {...badge} /><b>{bookmarks.title(h)}</b><span className="ub-address">{address}</span></span>
+    if (size === 16) return <span className="ub-host ub-small">{icon}<b>{bookmarks.title(h)}</b><span className="ub-address">{address}</span></span>
     return (
       <span className="ub-host">
-        <Icon name={name} size={size} {...badge} />
+        {icon}
         <span className="ub-lines">
           <b>{bookmarks.title(h)}{connected && <span className="ub-connected"> {t('(connected)')}</span>}</b>
           <span className="ub-address">{address}</span>
@@ -75,7 +82,12 @@ export function BookmarksView({ pane, source }: { pane: Exclude<Pane, 'files'>; 
           if (e.key === 'Delete' && !e.ctrlKey && !e.altKey) { e.preventDefault(); void controller.run('bookmark.delete') }
           else handleKey({ key: e.key, code: e.code, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey, defaultPrevented: e.defaultPrevented, preventDefault: () => e.preventDefault() }, controller, false)
         }}
-        onDragStart={(hosts, e) => { if (e.altKey) { e.preventDefault(); void attempt(() => bookmarks.dragOut(hosts)) } else e.dataTransfer.setData('text/plain', hosts.map(h => hostAddress(h, state.descriptors)).join('\n')) }}
+        onDragStart={(hosts, e) => {
+          // The engine writes files of bookmarks only.
+          if (e.altKey && own) { e.preventDefault(); void attempt(() => bookmarks.dragOut(hosts)); return }
+          e.dataTransfer.setData('text/plain', hosts.map(h => hostAddress(h, state.descriptors)).join('\n'))
+          if (own) hintOutside(controller, t('Hold down Alt while dragging to copy bookmarks to a folder.'))
+        }}
         onDragOver={effect} onDrop={onDrop}
         reorderable={own && !bookmarkFilter ? { onReorder: (keys, before) => { void attempt(() => bookmarks.reorder(reorder(all.map(h => h.uuid), keys, before))) } } : undefined}
       />

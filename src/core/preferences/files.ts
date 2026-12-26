@@ -84,22 +84,52 @@ export function readTextSync(path: string): string | undefined {
 
 /** Nobody keeps a lock that long; its owner has ended. */
 const LOCK_LIMIT = 10_000
+/** Others that found the same abandoned lock have replaced it by then. */
+const SETTLE_MS = 50
 
-/** Keeps other processes from changing the same file between reading and writing it. */
-async function locked<T>(path: string, fn: () => Promise<T>): Promise<T> {
+/**
+ * Runs `fn` while no other process does the same for `path`. For reading, changing and replacing a small file: `fn` must not
+ * wait for the user or a server, because the lock is taken over after 10 seconds, and must not lock the same path again.
+ */
+export async function locked<T>(path: string, fn: () => Promise<T>): Promise<T> {
   const lock = `${path}.lock`
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  for (const start = Date.now(); ;) {
-    try { await (await open(lock, 'wx', 0o600)).close(); break } catch (e) {
+  const token = randomUUID()
+  const owns = () => patiently(10, () => readFile(lock, 'utf8')).then(text => text === token, () => false)
+  try { await acquire(lock, token, owns) } catch (e) { throw toBackendError(e, { path, fallback: 'local-io' }) }
+  // A successor may have taken over in the meantime, e.g. after the computer was asleep.
+  try { return await fn() } finally { if (await owns()) await patiently(10, () => rm(lock, { force: true })).catch(() => undefined) }
+}
+
+async function acquire(lock: string, token: string, owns: () => Promise<boolean>): Promise<void> {
+  await mkdir(dirname(lock), { recursive: true, mode: 0o700 })
+  let seen = { owner: '', since: 0 }
+  for (let refused = 0; ;) {
+    try { return await createLock(lock, token) } catch (e) {
       // Windows also refuses names that are about to be deleted.
-      const expired = Date.now() - start > LOCK_LIMIT
-      if (codeOf(e) !== 'EEXIST' && (!isBusy(e) || expired)) throw e
-      const info = await stat(lock).catch(() => undefined)
-      if (info && (expired || Date.now() - info.mtimeMs > LOCK_LIMIT)) await rm(lock, { force: true }).catch(() => undefined)
-      await sleep(5 + Math.random() * 20)
+      if (codeOf(e) === 'EEXIST') refused = 0
+      else if (!isBusy(e) || ++refused > 50) throw e
     }
+    const info = await stat(lock).catch(() => undefined)
+    if (info) {
+      const owner = `${info.ino}:${info.mtimeMs}`
+      if (owner !== seen.owner) seen = { owner, since: Date.now() }
+      // The second condition does not depend on the clock of a file server.
+      if (Date.now() - info.mtimeMs > LOCK_LIMIT || Date.now() - seen.since > LOCK_LIMIT) {
+        const next = `${lock}.${token}`
+        await createLock(next, token)
+        await rename(next, lock).catch(() => rm(next, { force: true }))
+        await sleep(SETTLE_MS)
+        if (await owns()) return
+      }
+    }
+    await sleep(5 + Math.random() * 20)
   }
-  try { return await fn() } finally { await patiently(10, () => rm(lock, { force: true })).catch(() => undefined) }
+}
+
+async function createLock(path: string, token: string): Promise<void> {
+  const file = await open(path, 'wx', 0o600)
+  try { await file.writeFile(token) } catch (e) { await file.close(); await rm(path, { force: true }); throw e }
+  await file.close()
 }
 
 /** Keeps a damaged file for manual repair. Renamed instead of copied, because a copy would lose the access rights. */

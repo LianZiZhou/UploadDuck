@@ -105,19 +105,14 @@ it('gives copies in the same folder another name', async () => {
   expect(s.text(copy!.path)).toBe('x')
 })
 
-it('sends large files in parts when it has to stream them', async () => {
+it('leaves it to the protocol how large files are sent', async () => {
   s.put('/a.bin', 'abcdefghij')
-  const parts: string[] = []
-  let aborted = 0
-  s.adapt = ({ copy: _, move: _m, ...f }) => ({ ...f, multipart: {
-    threshold: 10, minPartSize: 1, maxParts: 10, parallel: true, partSize: () => 4, create: async target => ({ id: 'u', file: target }),
-    uploadPart: async (_u, number, source, o) => { const data = (await source.toArray()).join(''); parts.push(`${number} ${o.offset} ${data}`); return { number, size: o.size } },
-    complete: async (u, p) => { if (p.length !== 3) throw new Error('parts'); s.put(u.file.path, parts.map(x => x.split(' ')[2]).join('')); return { ref: u.file, attributes: {} } }, abort: async () => { aborted++ },
-  } })
+  const never = async () => { throw new Error('not for the engine') }
+  // Such uploads need the checksum of the whole file, and the server decides about the size of the parts.
+  s.adapt = ({ copy: _, move: _m, ...f }) => ({ ...f, multipart: { threshold: 10, minPartSize: 1, maxParts: 10, partMultiple: 'equal', checksum: 'sha1', parallel: true, partSize: () => 4, create: never, uploadPart: never, complete: never, abort: never } })
   w = await h.connect()
   await w.call('files.duplicate', w.id, file('/a.bin'), 'b.bin')
-  expect(parts).toEqual(['1 0 abcd', '2 4 efgh', '3 8 ij'])
-  expect([s.text('/b.bin'), aborted]).toEqual(['abcdefghij', 0])
+  expect(s.text('/b.bin')).toBe('abcdefghij')
 })
 
 describe('creating', () => {

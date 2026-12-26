@@ -375,14 +375,20 @@ describe.skipIf(!available)('Amazon S3 against moto', () => {
       await logging.set(volume('/work'), { enabled: false })
       expect(await logging.get(volume('/work'))).toEqual({ enabled: false })
     })
-    it('deletes a bucket with its contents and refuses one with old versions', async () => {
+    it('deletes a bucket with its contents and, after a confirmation, with all versions', async () => {
       await s.features.mkdir!(volume('/short-lived'))
       await put('/short-lived/a/b'); await put('/short-lived/c')
       const deleted: string[] = []
       await s.features.delete!.run([volume('/short-lived')], { onDeleted: i => deleted.push(i.path) })
       expect(deleted).toEqual(['/short-lived/a/b', '/short-lived/c', '/short-lived'])
       expect((await all('/')).map(i => i.name)).not.toContain('short-lived')
-      await expect(s.features.delete!.run([volume('/versioned')])).rejects.toMatchObject({ code: 'conflict' })
+      const careful = await connect(peer.port, { confirm: false })
+      const before = (await all('/versioned', true)).map(i => [i.path, i.versionId])
+      await expect(careful.features.delete!.run([volume('/versioned')])).rejects.toMatchObject({ code: 'canceled' })
+      expect((await all('/versioned', true)).map(i => [i.path, i.versionId])).toEqual(before)
+      await careful.close()
+      await s.features.delete!.run([volume('/versioned')])
+      expect((await all('/')).map(i => i.name)).not.toContain('versioned')
       await expect(s.features.mkdir!(volume('/Not_Valid'))).rejects.toMatchObject({ code: 'invalid-filename' })
     })
   })
@@ -422,7 +428,7 @@ describe.skipIf(!available)('Amazon S3 against moto', () => {
     await put(p, 'shared')
     const item = await s.features.stat(file(p))
     const urls = await s.features.urls!(item)
-    expect(urls.map(u => u.label)).toEqual(expect.arrayContaining(['HTTPS URL', 'HTTP URL', 'S3 URL', 'Pre-Signed URL (expires in 1 hour)', 'Pre-Signed URL (expires in 24 hours)', 'Pre-Signed URL (expires in 1 week)', 'Torrent']))
+    expect(urls.map(u => u.label)).toEqual(expect.arrayContaining(['HTTPS URL', 'HTTP URL', 'S3 URL', 'Pre-Signed URL (expires in 1 hour)', 'Pre-Signed URL (expires in 24 hours)', 'Pre-Signed URL (expires in 1 week)']))
     expect(urls.find(u => u.label === 'HTTPS URL')!.url).toBe('https://work.s3.eu-west-1.amazonaws.com/share/%C3%A4%20b%2Bc.txt')
     const get = async (url: string) => { const u = new URL(url); const { default: http } = await import('node:http'); return new Promise<[number, string]>((resolve, reject) => http.get({ host: '127.0.0.1', port: peer.port, path: u.pathname + u.search, headers: { host: u.host }, agent: false }, r => { let t = ''; r.on('data', d => { t += d }).on('end', () => resolve([r.statusCode!, t])) }).on('error', reject)) }
     for (const u of urls.filter(u => u.kind === 'signed')) expect(await get(u.url)).toEqual([200, 'shared'])

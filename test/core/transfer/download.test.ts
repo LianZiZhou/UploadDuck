@@ -347,6 +347,68 @@ describe('large files', () => {
     }
   })
 
+  it('never alters the existing file before a resumed download is complete', async () => {
+    const other = randomBytes(2 * MiB), existing = { 'queue.download.segments': 'false', 'connection.retry': '0' }
+    // Another file that only happens to be shorter: the first pass ends with a wrong checksum, the second one breaks.
+    let reads = 0
+    const h = start({ preferences: existing, trash: true, features: f => ({ ...f, read: (p, o) => ++reads > 1 ? Promise.reject(new BackendError('connection-lost')) : f.read(p, o) }) })
+    h.server.put('/big.bin', data, { checksum })
+    put(h.local('big.bin'), other)
+    expect((await h.run(single(h, 'big.bin', { exists: 'resume' }))).state).toBe('failed')
+    expect(reads).toBe(2)
+    same(h.local('big.bin'), other)
+
+    // Stopped half-way, the beginning stays where it was, and the next start continues with all that has arrived.
+    const beginning = data.subarray(0, 2 * MiB), offsets: (number | undefined)[] = []
+    const g = start({ preferences: existing, trash: true, features: f => ({ ...f, read: (p, o) => { offsets.push(o?.offset); return f.read(p, o) } }) })
+    g.server.put('/big.bin', data, { checksum })
+    g.server.latency = 4
+    put(g.local('big.bin'), beginning)
+    const { id } = await g.queue.add({ host: g.host(), ...single(g, 'big.bin', { exists: 'resume' }) })
+    await until(() => g.queue.list()[0]!.transferred > 6 * MiB)
+    await g.queue.stop(id)
+    same(g.local('big.bin'), beginning)
+    g.server.latency = 0
+    await g.queue.restart(id, 'resume')
+    expect(await g.queue.wait(id)).toMatchObject({ state: 'complete', transferred: data.length })
+    same(g.local('big.bin'), data)
+    expect(offsets[0]).toBe(2 * MiB)
+    expect(offsets[1]).toBeGreaterThan(4 * MiB)
+    expect(readdirSync(g.local())).toEqual(['big.bin'])
+    // The beginning of the same file is no old version worth keeping.
+    expect(g.trashed).toEqual([])
+  })
+
+  it('starts over when a server ignores the offset', async () => {
+    const h = start({ preferences: { 'queue.download.segments': 'false', 'connection.retry': '0' }, features: f => ({ ...f, read: (p, o) => f.read(p, o?.signal && { signal: o.signal }) }) })
+    h.server.put('/big.bin', data)
+    put(h.local('big.bin'), data.subarray(0, 2 * MiB))
+    expect(await h.run(single(h, 'big.bin', { exists: 'resume' }))).toMatchObject({ state: 'complete', transferred: data.length })
+    same(h.local('big.bin'), data)
+  })
+
+  it('does not build a file from segments that all start at the beginning', async () => {
+    const h = start({ features: f => ({ ...f, read: (p, o) => f.read(p, o && { ...(o.signal && { signal: o.signal }), ...(o.length !== undefined && { length: o.length }) }) }) })
+    h.server.put('/big.bin', data)
+    expect(await h.run(single(h))).toMatchObject({ state: 'complete', transferred: data.length })
+    same(h.local('big.bin'), data)
+  })
+
+  it('accepts a file that grows while it is read', async () => {
+    const h = start({ features: f => ({ ...f, read: async (p, o) => { h.server.put('/log', 'line 1, line 2'); const s = await f.read(p, o); h.server.put('/log', 'line 1, line 2, line 3'); return s } }) })
+    h.server.put('/log', 'line 1')
+    expect((await h.run(single(h, 'log'))).state).toBe('complete')
+    expect(tree(h.local())).toEqual({ log: 'line 1, line 2' })
+  })
+
+  it('downloads a file once when listing and file differ in the date but not in the ETag', async () => {
+    let reads = 0
+    const h = start({ features: f => ({ ...f, stat: async (p, o) => { const i = await f.stat(p, o); return { ...i, attributes: { ...i.attributes, modified: Date.UTC(2001, 1, 1) } } }, read: (p, o) => { reads++; return f.read(p, o) } }) })
+    h.server.put('/site/big.bin', data, { etag: 'e1' })
+    expect((await h.run(site(h))).state).toBe('complete')
+    expect(reads).toBe(3)
+  })
+
   it('reads encrypted files as a whole and gives them their name only when that worked', async () => {
     const requests: unknown[] = []
     let asked = 0, failures = 2

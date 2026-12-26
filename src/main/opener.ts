@@ -1,8 +1,10 @@
 import { pathToFileURL } from 'node:url'
 import type { Host, Logger } from '../core/contracts/index.ts'
+import { BackendError } from '../core/errors.ts'
 import type { EngineMethods, EngineEvents, RpcClient } from '../shared/api.ts'
+import { isCleanLink } from './targets.ts'
 import type { OpenTarget } from './targets.ts'
-import type { ShellWindow, WindowManager } from './windows.ts'
+import type { WindowManager } from './windows.ts'
 
 export interface OpenerOptions {
   engine: RpcClient<EngineMethods, EngineEvents>
@@ -13,19 +15,13 @@ export interface OpenerOptions {
 
 /** Handles URLs and files handed over by the operating system. */
 export function createOpener({ engine, windows, log, onError }: OpenerOptions) {
-  /** Most recent browser window with a connection. */
-  async function connected(): Promise<ShellWindow | undefined> {
-    for (const w of windows.list('browser')) if (await engine.call('browser.state', w.id).catch(() => undefined)) return w
-    return undefined
-  }
-
   /** Uses a browser window without a connection, else a new one. */
   async function connect(host: Host): Promise<void> {
     for (const w of windows.list('browser')) {
       if (w.claimed || await engine.call('browser.state', w.id)) continue
       w.claimed = true
       w.send('open-host', { host })
-      w.win.focus()
+      windows.reveal(w)
       return
     }
     windows.open('browser', { host })
@@ -33,7 +29,9 @@ export function createOpener({ engine, windows, log, onError }: OpenerOptions) {
 
   async function open(target: Exclude<OpenTarget, { kind: 'upload' }>): Promise<void> {
     switch (target.kind) {
-      case 'url': return connect(await engine.call('host.parse', target.url))
+      case 'url':
+        if (!isCleanLink(target.url)) throw new BackendError('invalid-argument', 'This is not a valid link')
+        return connect(await engine.call('host.parse', target.url))
       case 'oauth': return engine.call('oauth.callback', target.url)
       case 'bookmark': return connect(await engine.call('host.parse', pathToFileURL(target.path).href))
       case 'profile': {
@@ -47,9 +45,10 @@ export function createOpener({ engine, windows, log, onError }: OpenerOptions) {
     async open(targets: OpenTarget[]): Promise<void> {
       const uploads = targets.flatMap(x => x.kind === 'upload' ? [x.path] : [])
       if (uploads.length) {
-        const w = await connected() ?? windows.list('browser')[0] ?? windows.open('browser')
+        // The window asks for the server and proposes its own: it may show another one than the user has in mind.
+        const w = windows.list('browser')[0] ?? windows.open('browser')
         w.send('command', { command: 'file.upload', args: uploads })
-        w.win.focus()
+        windows.reveal(w)
       }
       for (const target of targets) {
         if (target.kind === 'upload') continue

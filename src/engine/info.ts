@@ -6,7 +6,7 @@ import type { EngineMethods, InfoData } from '../shared/api.ts'
 import type { Browser, Browsers } from './browsers.ts'
 import { customOrigin, customVersions } from './capabilities.ts'
 import type { EngineContext } from './context.ts'
-import { forEach, listFolder, statItem } from './tree.ts'
+import { forEach, listFolder, statItem, together } from './tree.ts'
 import type { Remote } from './tree.ts'
 import { urlsOf } from './urls.ts'
 
@@ -152,7 +152,7 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
         optional(remote, s => s.features.transferAcceleration?.get(container, o)),
       ])
       return {
-        ...(links && { urls: links }), ...(classes && { storageClass: { options: classes, ...(storageClass !== undefined && { value: storageClass }) } }),
+        ...(links && { urls: links }), ...(classes?.length && { storageClass: { options: classes, ...(storageClass !== undefined && { value: storageClass }) } }),
         ...(algorithms && { encryption: { options: algorithms, ...(encryption && { value: encryption }) } }), ...(location !== undefined && { location }),
         ...(versions && { versioning: versions }), ...(lifecycle && { lifecycle }), ...(logging && { logging: { value: logging, targets: targets ?? [] } }),
         ...(acceleration !== undefined && { transferAcceleration: acceleration }),
@@ -180,17 +180,18 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
     },
   }
 
-  /** Runs a change of attributes and refreshes the listings that show them. */
+  /** Runs a change of attributes and refreshes the listings that show them. `{0}` in `title` stands for the name. */
   async function modify(id: string, title: string, items: PathRef[], fn: (remote: Remote, items: RemoteItem[]) => Promise<void>, recursive = false): Promise<void> {
     const browser = browsers.get(id)
-    await browser.task(`${title} of ${items.length === 1 ? basename(items[0]!.path) : `${items.length} items`}`, async remote => {
+    const name = items.length === 1 ? basename(items[0]!.path) : `${items.length} items`
+    await browser.task(title.replace('{0}', () => name), async remote => {
       try { await fn(remote, await mapLimit(items, remote.parallel, i => statItem(remote, i))) } finally {
         browsers.changed(browser.connection.host, { folders: items.map(i => dirname(i.path)), ...(recursive && { trees: items.filter(isFolder).map(i => i.path) }) })
       }
     })
   }
   const setVolume = (id: string, title: string, item: PathRef, fn: (s: Session, volume: PathRef, o: { signal: AbortSignal }) => Promise<void> | undefined) =>
-    browsers.get(id).task(`${title} of ${basename(item.path)}`, remote => remote.use(async s => {
+    browsers.get(id).task(title.replace('{0}', () => basename(item.path)), remote => remote.use(async s => {
       const running = fn(s, item, { signal: remote.signal })
       if (!running) throw new BackendError('unsupported', 'The server does not offer this setting')
       await running
@@ -214,9 +215,9 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
     },
 
     async 'info.setPermissions'(id, items, mode, { recursive, mask = 0o7777 }) {
-      await modify(id, 'Changing permissions', items, async (remote, found) => {
+      await modify(id, 'Changing permissions of {0}', items, async (remote, found) => {
         const merged = (current: number | undefined, wanted: number) => ((current ?? 0) & ~mask) | (wanted & mask)
-        const set = (item: RemoteItem, below: boolean) => {
+        const set = (remote: Remote, item: RemoteItem, below: boolean) => {
           const current = item.attributes.mode
           const next = merged(current, below && !isFolder(item) ? recursiveMode(current, mode) : mode)
           return next === current ? undefined : remote.use(s => need(s.features.permissions).set(item, next, { signal: remote.signal }))
@@ -224,15 +225,15 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
         for (const item of found) {
           // A folder has to be readable while its contents are visited.
           const last = recursive && isFolder(item) && (merged(item.attributes.mode, mode) & 0o500) !== 0o500
-          if (!last) await set(item, false)
-          if (recursive && isFolder(item)) await setBelow(remote, item, i => set(i, true), last)
-          if (last) await set(item, false)
+          if (!last) await set(remote, item, false)
+          if (recursive && isFolder(item)) await together(remote, r => setBelow(r, item, i => set(r, i, true), last))
+          if (last) await set(remote, item, false)
         }
       }, recursive)
     },
 
     async 'info.setOwner'(id, items, owner, group, recursive = false) {
-      await modify(id, 'Changing owner', items, (remote, found) => forEach(remote, found, recursive, item => remote.use(async s => {
+      await modify(id, 'Changing owner of {0}', items, (remote, found) => forEach(remote, found, recursive, item => remote.use(async s => {
         const feature = need(s.features.permissions)
         if (owner !== undefined) await need(feature.setOwner)?.call(feature, item, owner, { signal: remote.signal })
         if (group !== undefined) await need(feature.setGroup)?.call(feature, item, group, { signal: remote.signal })
@@ -240,11 +241,11 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
     },
 
     async 'info.setTimestamp'(id, items, modified) {
-      await modify(id, 'Changing timestamp', items, (remote, found) => forEach(remote, found, false, item => remote.use(s => need(s.features.timestamps).set(item, { modified }, { signal: remote.signal }))))
+      await modify(id, 'Changing timestamp of {0}', items, (remote, found) => forEach(remote, found, false, item => remote.use(s => need(s.features.timestamps).set(item, { modified }, { signal: remote.signal }))))
     },
 
     async 'info.setAcl'(id, items, acl, recursive = false) {
-      await modify(id, 'Changing access control list', items, async (remote, found) => {
+      await modify(id, 'Changing access control list of {0}', items, async (remote, found) => {
         const get = (item: PathRef) => remote.use(s => need(s.features.acl).get(item, { signal: remote.signal }))
         const set = (item: PathRef, value: Acl) => remote.use(s => need(s.features.acl).set(item, value, { signal: remote.signal }))
         if (found.length === 1 && !recursive) return set(found[0]!, acl)
@@ -258,12 +259,15 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
     },
 
     async 'info.setMetadata'(id, items, metadata, recursive = false) {
-      await modify(id, 'Changing metadata', items, async (remote, found) => {
+      await modify(id, 'Changing metadata of {0}', items, async (remote, found) => {
         const get = (item: PathRef) => remote.use(s => need(s.features.metadata).get(item, { signal: remote.signal }))
         const set = (item: PathRef, value: Record<string, string>) => remote.use(s => need(s.features.metadata).set(item, value, { signal: remote.signal }))
         if (found.length === 1 && !recursive) return set(found[0]!, metadata)
-        const shown = commonMetadata(await mapLimit(found, remote.parallel, get))
+        // Buckets have no metadata; theirs is that of the files in them.
+        const files = recursive ? found.filter(i => i.type !== 'volume') : found
+        const shown = commonMetadata(await mapLimit(files, remote.parallel, get))
         await forEach(remote, found, recursive, async item => {
+          if (recursive && item.type === 'volume') return
           const own = await get(item)
           const next = mergeMetadata(own, shown, metadata)
           if (!same(own, next)) await set(item, next)
@@ -271,12 +275,12 @@ export function infoMethods(context: EngineContext, browsers: Browsers): InfoMet
       }, recursive)
     },
 
-    'info.setStorageClass': (id, items, storageClass) => setOfFiles(id, 'Changing storage class', items, (s, item, o) => need(s.features.storageClass).set(item, storageClass, o)),
-    'info.setEncryption': (id, items, setting) => setOfFiles(id, 'Changing encryption', items, (s, item, o) => need(s.features.encryption).set(item, setting, o)),
-    async 'info.setVersioning'(id, item, config) { await setVolume(id, 'Changing versioning', item, (s, v, o) => s.features.versioning?.config?.set(v, config, o)) },
-    async 'info.setLifecycle'(id, item, config) { await setVolume(id, 'Changing lifecycle', item, (s, v, o) => s.features.lifecycle?.set(v, config, o)) },
-    async 'info.setLogging'(id, item, config) { await setVolume(id, 'Changing logging', item, (s, v, o) => s.features.logging?.set(v, config, o)) },
-    async 'info.setTransferAcceleration'(id, item, enabled) { await setVolume(id, 'Changing transfer acceleration', item, (s, v, o) => s.features.transferAcceleration?.set(v, enabled, o)) },
+    'info.setStorageClass': (id, items, storageClass) => setOfFiles(id, 'Changing storage class of {0}', items, (s, item, o) => need(s.features.storageClass).set(item, storageClass, o)),
+    'info.setEncryption': (id, items, setting) => setOfFiles(id, 'Changing encryption of {0}', items, (s, item, o) => need(s.features.encryption).set(item, setting, o)),
+    async 'info.setVersioning'(id, item, config) { await setVolume(id, 'Changing versioning of {0}', item, (s, v, o) => s.features.versioning?.config?.set(v, config, o)) },
+    async 'info.setLifecycle'(id, item, config) { await setVolume(id, 'Changing lifecycle of {0}', item, (s, v, o) => s.features.lifecycle?.set(v, config, o)) },
+    async 'info.setLogging'(id, item, config) { await setVolume(id, 'Changing logging of {0}', item, (s, v, o) => s.features.logging?.set(v, config, o)) },
+    async 'info.setTransferAcceleration'(id, item, enabled) { await setVolume(id, 'Changing transfer acceleration of {0}', item, (s, v, o) => s.features.transferAcceleration?.set(v, enabled, o)) },
 
     async 'info.readCdn'(id, item, method) {
       return withCdn(browsers.get(id), `Reading distribution of ${basename(item.path)}`, (cdn, remote) => cdn.feature.read(cdn.volume(item), method, { signal: remote.signal }))

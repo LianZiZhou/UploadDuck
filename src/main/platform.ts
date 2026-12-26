@@ -1,11 +1,12 @@
 import { app, BrowserWindow, nativeImage, Notification, powerSaveBlocker, safeStorage, session, shell } from 'electron'
-import { lstat } from 'node:fs/promises'
-import { isAbsolute, join, normalize, resolve } from 'node:path'
+import { lstat, stat } from 'node:fs/promises'
+import { isAbsolute, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Logger, OptionReader, PlatformServices } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import type { PlatformMethods } from '../engine/messages.ts'
-import { t } from '../shared/i18n.ts'
+import { t, tn } from '../shared/i18n.ts'
+import { isProgram } from './programs.ts'
 import { OAUTH_SCHEME } from './targets.ts'
 
 /** Opens a link in the web browser. Other schemes could start arbitrary programs with arguments chosen by a server. */
@@ -15,8 +16,12 @@ export async function openLink(url: string): Promise<void> {
   await shell.openExternal(href)
 }
 
+/** Opens a file or folder. Files come from servers: programs are shown in their folder, not started. */
 export async function openPath(path: string): Promise<void> {
-  const problem = await shell.openPath(path)
+  if (await isProgram(path)) { shell.showItemInFolder(path); return }
+  // Asked for the folder `photos`, Windows would rather start `photos.exe` beside it.
+  const folder = !path.endsWith(sep) && await stat(path).then(s => s.isDirectory(), () => false)
+  const problem = await shell.openPath(folder ? path + sep : path)
   if (problem) throw new BackendError('local-io', problem, { path })
 }
 
@@ -24,16 +29,14 @@ function parseUrl(url: string): URL {
   try { return new URL(url) } catch { throw new BackendError('invalid-argument', 'This is not a valid link') }
 }
 
-/** Files that run code when opened. */
-const PROGRAMS = /\.(exe|com|bat|cmd|msi|msix|scr|pif|cpl|hta|jse?|vbs?|vbe|ws[fh]?|ps1|reg|lnk|url|msc|jar|app|command|tool|workflow|pkg|dmg|sh|run|desktop|appimage|deb|rpm|py|pl|rb)$/i
-
 export interface PlatformOptions {
   dist: string
   prefs: OptionReader
   log: Logger
   /** Custom schemes for which a login in the browser is under way. */
   oauthSchemes: Set<string>
-  showTransfers(): void
+  /** After a click on a notification, for one of a transfer or of a window. */
+  show(transfer: boolean): void
 }
 export interface Platform extends PlatformMethods, Required<Pick<PlatformServices, 'trash'>> {
   /** Transfers that are running now. */
@@ -69,28 +72,24 @@ export function createPlatform(options: PlatformOptions): Platform {
     if (state === badge) return
     badge = state
     const image = count ? nativeImage.createFromPath(join(options.dist, 'resources', 'badges', `${Math.min(count, 10)}.png`)) : null
-    for (const w of windows) w.setOverlayIcon(image, count ? t('{0} active transfers', count) : '')
+    for (const w of windows) w.setOverlayIcon(image, count ? tn(count, '1 active transfer', '{0} active transfers') : '')
   }
 
   return {
     get active() { return active },
     async openExternal(url) {
       const parsed = parseUrl(url)
-      if (parsed.protocol === 'file:') {
-        const path = fileURLToPath(parsed)
-        // Downloaded content comes from a server: programs are shown, not started.
-        if (PROGRAMS.test(path)) shell.showItemInFolder(path); else await openPath(path)
-        return
-      }
+      if (parsed.protocol === 'file:') { await openPath(fileURLToPath(parsed)); return }
       prepareRedirect(parsed)
       await openLink(url)
     },
-    async notify(title, body) {
+    async notify(title, body, { transferId } = {}) {
       if (BrowserWindow.getFocusedWindow() || !Notification.isSupported()) return
-      const n = new Notification({ title, body })
+      // Texts of the engine are English. A body of one or two words is the name of a file or server.
+      const n = new Notification({ title: t(title), body: /\S\s+\S+\s+\S/.test(body) ? t(body) : body })
       // Without a reference it would be collected before the click.
       notifications.add(n)
-      n.on('click', () => { notifications.delete(n); options.showTransfers() })
+      n.on('click', () => { notifications.delete(n); options.show(transferId !== undefined) })
       n.on('close', () => { notifications.delete(n) })
       n.on('failed', (_, error) => { notifications.delete(n); log.warn('Notification failed', { error }) })
       n.show()

@@ -8,6 +8,14 @@ import { CommitBox, LABEL, Unsupported, UrlRow, useDelayed, type TabProps } from
 import { volumeRef } from './model.ts'
 import { useEdited } from './useInfo.ts'
 
+async function confirmExpiration(volume: string, days: number): Promise<boolean> {
+  const { button } = await showMessageBox({
+    caption: t('Lifecycle'), icon: 'warning', message: t('The server will delete all files in {0} that are older than {1} days, including those that exist already. Do you want to set this rule?', volume, days),
+    buttons: [{ id: 'set', label: t('Delete Files Automatically') }, { id: 'cancel', label: t('Cancel'), default: true, cancel: true }],
+  })
+  return button === 'set'
+}
+
 /** Address whose validity comes closest to the number of days. */
 function closest(urls: UrlEntry[], days: number): UrlEntry | undefined {
   const distance = (u: UrlEntry) => Math.abs((u.expires ?? 0) - Date.now() - days * 86_400_000)
@@ -31,7 +39,11 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
   const { epoch, run } = info
   const later = useDelayed()
   const [storageClass, setStorageClass] = useEdited(data.storageClass?.value ?? '', epoch)
-  const [encryption, setEncryption] = useEdited(data.encryption?.value && settingKey(data.encryption.value), epoch)
+  const single = refs.length === 1 && !isFolder(refs[0]!)
+  // Of one file it is known that it is not encrypted; several may differ, and folders are not looked into.
+  const none = single ? data.encryption?.options.find(o => o.algorithm === 'none') : undefined
+  const setting = data.encryption?.value ?? none
+  const [encryption, setEncryption] = useEdited(setting && settingKey(setting), epoch)
   const [versioning, setVersioning] = useEdited(data.versioning, epoch)
   const [lifecycle, setLifecycle] = useEdited(data.lifecycle?.value ?? {}, epoch)
   const [logging, setLogging] = useEdited(data.logging?.value, epoch)
@@ -42,7 +54,7 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
   const volume = volumeRef(first, browser.descriptor.volumesAtRoot)
   const addresses = refs.length === 1 ? data.urls?.filter(u => u.kind === 'signed') ?? [] : []
   const signed = addresses.find(u => u.label === chosen) ?? closest(addresses, browser.descriptor.id === 'b2' ? 7 : 1)
-  const several = { value: '', label: refs.every(isFolder) ? t('Unknown') : t('(Multiple values)') }
+  const several = { value: '', label: single || refs.every(isFolder) ? t('Unknown') : t('(Multiple values)') }
   const allowed = async () => !refs.some(isFolder) || confirmFolders()
   const current = data.encryption?.value
   const encryptions = [...(data.encryption?.options ?? [])]
@@ -57,7 +69,13 @@ export function StorageTab({ browser, items: refs, data, info }: TabProps) {
   const saveLifecycle = (change: typeof lifecycle) => {
     const next = Object.fromEntries(Object.entries({ ...lifecycle, ...change }).filter(([, v]) => v !== undefined)) as typeof lifecycle
     setLifecycle(next)
-    later(() => void run(() => engine.call('info.setLifecycle', browser.id, volume, next)))
+    const before = data.lifecycle?.value ?? {}
+    // The rule also applies to files that exist already.
+    const deletesMore = next.expirationDays !== undefined && next.expirationDays < (before.expirationDays ?? Infinity)
+    later(closing => {
+      if (!deletesMore) void run(() => engine.call('info.setLifecycle', browser.id, volume, next))
+      else if (!closing) void confirmExpiration(volume.path.slice(1) || browser.host.hostname, next.expirationDays!).then(ok => { if (ok) void run(() => engine.call('info.setLifecycle', browser.id, volume, next)); else setLifecycle(before) })
+    })
   }
   return (
     <div className="ud-stack">

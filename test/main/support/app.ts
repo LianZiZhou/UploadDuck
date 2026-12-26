@@ -2,6 +2,7 @@ import { _electron, chromium } from '@playwright/test'
 import type { Browser, ElectronApplication, Page } from '@playwright/test'
 import { build } from 'esbuild'
 import { execFile } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
@@ -13,7 +14,8 @@ export const electronPath = createRequire(import.meta.url)('electron') as unknow
 
 /** Bundles the real main process and preload script with a small test engine and test page. Returns the application folder. */
 export async function buildApp(name: string): Promise<string> {
-  const dir = resolve('.tmp/electron-main', name)
+  // Several runs at the same time must not replace each other's files.
+  const dir = resolve('.tmp/electron-main', `${name}-${process.pid}`)
   await rm(dir, { recursive: true, force: true })
   const dist = join(dir, 'dist')
   await mkdir(join(dist, 'ui'), { recursive: true })
@@ -32,10 +34,16 @@ export async function buildApp(name: string): Promise<string> {
   return dir
 }
 
+/** The programs that were ended hold their folders for a moment. */
+export const removeApp = (dir: string): Promise<void> => vi.waitFor(() => rm(dir, { recursive: true, force: true }), { timeout: 15_000, interval: 500 })
+
 /** Environment without the variables that turn Electron into Node, with a private data folder and invisible windows. */
 export function environment(home: string): Record<string, string> {
   const { ELECTRON_RUN_AS_NODE: _, NODE_OPTIONS: _options, ...env } = process.env
-  return { ...env as Record<string, string>, UPLOADDUCK_HOME: home, UPLOADDUCK_HIDDEN: '1' }
+  // The application makes a folder there as well.
+  const temp = resolve('.tmp/electron-main/temp')
+  mkdirSync(temp, { recursive: true })
+  return { ...env as Record<string, string>, UPLOADDUCK_HOME: home, UPLOADDUCK_HIDDEN: '1', TEMP: temp, TMP: temp, TMPDIR: temp }
 }
 
 export async function launch(dir: string, home: string, args: string[] = []): Promise<ElectronApplication> {

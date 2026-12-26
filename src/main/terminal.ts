@@ -1,5 +1,7 @@
 import type { Host } from '../core/contracts/index.ts'
+import { win32 } from 'node:path'
 import { BackendError } from '../core/errors.ts'
+import { system32 } from '../core/preferences/files.ts'
 
 export interface TerminalOptions {
   /** Preference `terminal.command.ssh`: a shell command with {0} to {4}, or the path of PuTTY on Windows. */
@@ -10,6 +12,10 @@ export interface TerminalOptions {
   find(name: string): string | undefined
   /** `$TERMINAL` (Linux). */
   preferred?: string
+  /** Preference `terminal.openssh.enable`: false prefers PuTTY to the `ssh.exe` of Windows. */
+  openssh?: boolean
+  /** Home folder, where the documentation expects `putty.exe`. */
+  home?: string
 }
 export interface TerminalCommand {
   file: string
@@ -61,17 +67,18 @@ export function terminalCommand(platform: NodeJS.Platform, host: Host, directory
 }
 
 function windowsTerminal(host: Host, remote: string, ssh: string[], custom: string | undefined, options: TerminalOptions): TerminalCommand {
-  const putty = custom && /putty[^\\/]*\.exe$/i.test(custom) ? options.find(custom) : undefined
+  const program = options.openssh === false ? undefined : options.find('ssh.exe')
+  const putty = custom && /putty[^\\/]*\.exe$/i.test(custom) ? options.find(custom) : !program && options.home ? options.find(win32.join(options.home, 'putty.exe')) : undefined
   if (putty) {
     const args = ['-ssh', '-t', '-P', String(host.port), ...(host.username ? ['-l', host.username] : []), ...(host.identityFile ? ['-i', host.identityFile] : []), '-m', SCRIPT, host.hostname]
     return { file: putty, args, script: { extension: '.txt', content: remote } }
   }
-  const program = options.find('ssh.exe')
   if (!program) throw new BackendError('local-not-found', 'The OpenSSH client is not installed. Add it in the Windows settings under optional features.')
   return {
-    file: 'conhost.exe', verbatim: true,
+    // With full paths, because Windows looks into the current folder first.
+    file: system32('conhost.exe'), verbatim: true,
     // cmd.exe inserts !variables! after it has parsed the line, so their content is never interpreted.
-    args: ['cmd.exe /d /v:on /c "title !DUCK_TITLE!&!DUCK_COMMAND!&if errorlevel 255 pause"'],
+    args: [`"${system32('cmd.exe')}" /d /v:on /c "title !DUCK_TITLE!&!DUCK_COMMAND!&if errorlevel 255 pause"`],
     env: { DUCK_TITLE: host.hostname, DUCK_COMMAND: [program, ...ssh].map(windowsQuote).join(' ') },
   }
 }

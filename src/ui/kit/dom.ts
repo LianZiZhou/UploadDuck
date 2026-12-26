@@ -23,6 +23,10 @@ export const plain = (label: Label): string => parseLabel(label).text
 
 export const isMac = (): boolean => typeof document !== 'undefined' && document.documentElement.dataset.platform === 'darwin'
 
+export const isRtl = (): boolean => typeof document !== 'undefined' && document.documentElement.dir === 'rtl'
+/** Key with left and right exchanged in a right-to-left window: `ArrowRight` always means forward or deeper. */
+export const logicalKey = (key: string): string => !isRtl() ? key : key === 'ArrowRight' ? 'ArrowLeft' : key === 'ArrowLeft' ? 'ArrowRight' : key
+
 /** Letter or digit of a key press independent of the Alt layer of the keyboard layout. */
 export function mnemonicKey(e: { key: string; code: string }): string | undefined {
   if (/^Key[A-Z]$/.test(e.code) && !/^\p{L}$/u.test(e.key)) return e.code[3]!.toLowerCase()

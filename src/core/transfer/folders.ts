@@ -5,6 +5,7 @@ import { dirname, isFolder, refOf } from '../util/paths.ts'
 import { localError } from './errors.ts'
 import { statLocal } from './files.ts'
 import type { Unit } from './model.ts'
+import { inFolder } from './model.ts'
 import type { Run } from './run.ts'
 import { attempt } from './run.ts'
 
@@ -51,15 +52,16 @@ async function createRemote(run: Run, folder: PathRef, depth = 0): Promise<{ ref
     if (found) throw new BackendError('conflict', 'A file with the name of the folder already exists', { path: ref.path, cause: e })
     const parent: PathRef = { path: dirname(ref.path), type: 'directory' }
     if (depth > 100 || parent.path === '/' || !['not-found', 'conflict', 'access-denied', 'invalid-argument', 'unknown'].includes(toBackendError(e).code)) throw e
-    if (!(await createRemote(run, parent, depth + 1)).isNew) throw e
-    return createRemote(run, folder, depth + 1)
+    const created = await createRemote(run, parent, depth + 1)
+    if (!created.isNew) throw e
+    return createRemote(run, inFolder(created.ref, folder), depth + 1)
   }
 }
 
 /** Creates the folder in which a selected item is to be stored. */
-export async function ensureParent(run: Run, unit: Unit): Promise<void> {
-  const parent = dirname((unit.target ?? unit.remote).path)
-  if (parent !== '/') await createRemote(run, { path: parent, type: 'directory' })
+export async function ensureParent(run: Run, path: string): Promise<PathRef> {
+  const parent: PathRef = { path: dirname(path), type: 'directory' }
+  return parent.path === '/' ? parent : (await createRemote(run, parent)).ref
 }
 
 /** Permissions and modification date. Not worth failing for. */

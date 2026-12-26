@@ -27,6 +27,8 @@ export async function* list(tree: DriveTree, directory: PathRef, options: ListOp
     if (path === SHARED_DRIVES) return void (yield (await tree.drives(signal)).map(drive => driveItem(path, drive)))
     let empty = true
     for await (const files of tree.children(directory, signal)) {
+      // References without the id of their folder mean the one that was opened last.
+      if (directory.fileId !== undefined) tree.cache.remember(path, directory.fileId)
       if (!files.length) continue
       empty = false
       yield await toItems(tree, path, files, signal)

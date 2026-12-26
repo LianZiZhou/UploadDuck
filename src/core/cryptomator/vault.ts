@@ -93,7 +93,7 @@ export class Vault {
     return () => {
       if (!held) return
       held = false
-      if (!--this.#users && this.#retired) this.layout.destroy()
+      if (!--this.#users && this.#retired) this.#destroy()
     }
   }
   async use<T>(fn: () => Promise<T>): Promise<T> {
@@ -103,7 +103,11 @@ export class Vault {
   /** Overwrites the keys as soon as nobody needs them any more. */
   retire(): void {
     this.#retired = true
-    if (!this.#users) this.layout.destroy()
+    if (!this.#users) this.#destroy()
+  }
+  #destroy(): void {
+    this.layout.destroy()
+    this.#folders.clear()
   }
 
   // ---- small files
@@ -264,19 +268,25 @@ export class Vault {
     const taken = async () => slot.container !== undefined && (await this.#contents(io, slot.container, options)).some(i => i.name !== LONG_NAME)
     if (slot.container) {
       try {
+        if (slot.long?.beside) await this.writeLongName(io, slot, options)
         // On most servers only one client can create the container. The other one gives it time to write the id.
-        if (!await this.ensure(io, slot.container, options) && !await taken()) await sleep(1000, options?.signal)
-        if (await taken()) throw new BackendError('conflict', undefined, { path })
+        const mine = await this.ensure(io, slot.container, options)
+        let found = await taken()
+        for (let i = 0; !mine && !found && i < 5; i++) { await sleep(200, options?.signal); found = await taken() }
+        if (found) throw new BackendError('conflict', undefined, { path })
       } catch (e) { await this.tidy(io, slot); throw e }
     }
     const folder = this.layout.newFolder()
     let stored: Folder | undefined
     try {
       await this.createStorage(io, folder, options)
-      // Object stores let everybody create the container, so this is the last moment to notice another client.
-      if (await taken()) throw new BackendError('conflict', undefined, { path })
       this.#young.set(folder.path, Date.now())
-      await this.link(io, parent, path, folder, options)
+      if (slot.container) {
+        if (!slot.long?.beside) await this.writeLongName(io, slot, options)
+        // Object stores let everybody create the container. Nothing may come between this look for another client and the id.
+        if (await taken()) throw new BackendError('conflict', undefined, { path })
+        await this.writeSmall(io, slot.path, this.layout.sealFolder(folder), options)
+      } else await this.link(io, parent, path, folder, options)
       // Where both could write, everybody has to use the id that was written last.
       stored = await this.#child(io, parent, name, options)
       if (!stored) throw new BackendError('not-found', undefined, { path })
@@ -318,6 +328,10 @@ export class Vault {
       if (present) await this.#delete(io, await this.#collect(this.tree(io, container, options)), options)
       if (slot.long?.beside) await this.#delete(io, [this.ref(slot.long.path)], options)
     })
+  }
+  /** Ends an interrupted removal of `refs` where only names are left, which could not be listed and thus not be removed again. */
+  async tidyNames(io: Io, refs: PathRef[]): Promise<void> {
+    for (const { path } of refs) if (basename(path) === LONG_NAME) await this.tidy(io, { path, container: dirname(path) })
   }
   /** Removes what stands for an entry in its parent folder, but not the storage of a folder. */
   async discardEntry(io: Io, slot: Slot, options?: OpOptions): Promise<void> {
@@ -534,7 +548,9 @@ export class Vault {
   /** Remote files and folders below and including `path`, children first. `known` spares listing it. */
   async *tree(io: Io, path: string, options?: OpOptions, known?: RemoteItem[]): AsyncGenerator<PathRef> {
     if (!io.features.delete!.recursive) {
-      for (const i of known ?? await this.#raw(io, path, options)) {
+      // The full name goes last. Without it nobody could tell what is left of an entry.
+      const items = known ?? await this.#raw(io, path, options)
+      for (const i of [...items.filter(i => i.name !== LONG_NAME), ...items.filter(i => i.name === LONG_NAME)]) {
         if (i.type === 'directory') yield* this.tree(io, i.path, options)
         else yield this.ref(i.path)
       }

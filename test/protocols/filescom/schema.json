@@ -1,11 +1,12 @@
 {
-  "source": "https://github.com/Files-com/files-mock-server (MIT), reduced to the operations in use",
+  "source": "https://github.com/Files-com/files-mock-server (MIT), reduced to the operations in use; file_actions/delete from https://developers.files.com/rest/files/files",
   "operations": {
     "POST /file_actions/begin_upload/{path}": {"mkdir_parents":{"type":"boolean"},"part":{"type":"int64"},"parts":{"type":"int64"},"ref":{"type":"string"},"restart":{"type":"int64"},"size":{"type":"int64"},"with_rename":{"type":"boolean"},"buffered_upload":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
     "POST /files/{path}": {"action":{"type":"string"},"custom_metadata":{"type":"object"},"etags[etag]":{"type":"array(string)"},"etags[part]":{"type":"array(int64)"},"length":{"type":"int64"},"mkdir_parents":{"type":"boolean"},"part":{"type":"int64"},"parts":{"type":"int64"},"provided_mtime":{"type":"string","format":"date-time"},"ref":{"type":"string"},"restart":{"type":"int64"},"size":{"type":"int64"},"copy_behaviors":{"type":"boolean"},"structure":{"type":"string"},"with_rename":{"type":"boolean"},"buffered_upload":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
     "GET /files/{path}": {"action":{"type":"string"},"preview_size":{"type":"string"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"},"with_direct_connection_info":{"type":"boolean"}},
     "GET /file_actions/metadata/{path}": {"preview_size":{"type":"string"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"}},
     "DELETE /files/{path}": {"recursive":{"type":"boolean"}},
+    "POST /file_actions/delete/{path}": {"recursive":{"type":"boolean"}},
     "PATCH /files/{path}": {"custom_metadata":{"type":"object"},"provided_mtime":{"type":"string","format":"date-time"},"priority_color":{"type":"string"}},
     "GET /folders/{path}": {"cursor":{"type":"string"},"per_page":{"type":"int64"},"preview_size":{"type":"string"},"sort_by":{"type":"object"},"search":{"type":"string"},"search_custom_metadata_key":{"type":"string"},"search_all":{"type":"boolean"},"with_previews":{"type":"boolean"},"with_priority_color":{"type":"boolean"},"type":{"type":"string"},"modified_at_datetime":{"type":"string","format":"date-time"}},
     "POST /folders/{path}": {"mkdir_parents":{"type":"boolean"},"provided_mtime":{"type":"string","format":"date-time"}},

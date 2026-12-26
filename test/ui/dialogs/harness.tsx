@@ -10,6 +10,8 @@ import { BookmarkWindow } from '../../../src/ui/windows/bookmark/index.tsx'
 import { ConnectionDialog } from '../../../src/ui/windows/bookmark/ConnectionDialog.tsx'
 import { InfoWindow } from '../../../src/ui/windows/info/index.tsx'
 import { usePrompts } from '../../../src/ui/windows/shared/prompts.tsx'
+import { ShareDialog } from '../../../src/ui/windows/browser/dialogs/ShareDialog.tsx'
+import { makeItem } from '../../../src/core/util/paths.ts'
 
 const bridge = createMockBridge()
 const calls: unknown[][] = []
@@ -32,6 +34,18 @@ function Connection({ host }: { host?: Host }) {
   return (
     <WindowFrame caption="Connection">
       {result ? <pre id="result">{JSON.stringify(result)}</pre> : <ConnectionDialog host={host} onClose={() => setResult({})} onConnect={(h, credentials) => setResult({ host: h, credentials })} />}
+      <DialogHost />
+    </WindowFrame>
+  )
+}
+
+function Share({ search }: { search: boolean }) {
+  const { engine, shell } = window.duck
+  const item = makeItem('/docs/report.pdf', 'file')
+  return (
+    <WindowFrame caption="Share">
+      <ShareDialog item={item} direction="download" password search={search} recipients={query => engine.call('files.shareRecipients', 'mock', item, query)}
+        create={options => engine.call('files.share', 'mock', item, { direction: 'download', ...options })} copy={url => void shell.call('clipboard.writeText', url)} open={url => void shell.call('shell.openExternal', url)} onClose={() => { calls.push(['closed']) }} />
       <DialogHost />
     </WindowFrame>
   )
@@ -108,5 +122,6 @@ const pages: Record<string, () => React.ReactNode> = {
   connection: () => <Connection host={params.host} />,
   bookmark: () => <BookmarkWindow id="mock" params={params} />,
   info: () => <InfoWindow id="mock" params={params} />,
+  share: () => <Share search={params.tab === 'search'} />,
 }
 createRoot(document.getElementById('root')!).render(pages[query.get('kind')!]!())

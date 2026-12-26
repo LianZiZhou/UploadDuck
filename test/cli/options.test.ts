@@ -1,4 +1,5 @@
-import { readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { connect, createServer } from 'node:net'
 import type { AddressInfo, Socket } from 'node:net'
 import { join } from 'node:path'
@@ -109,7 +110,27 @@ describe.skipIf(!python)('options of uduck', () => {
       expect(wrong.code).toBe(4)
       expect(wrong.stderr).not.toContain('wrong-phrase')
       expect((await run('--list', url('/'), '--identity', 'key')).code).toBe(2)
+      // Not even when the password would do.
+      const missing = await home.run(['--list', `sftp://user@127.0.0.1:${sftp.port}/`, '--identity', 'missing', '-y'], { env: { UDUCK_PASSWORD: 'secret' } })
+      expect(missing).toMatchObject({ code: 5, stdout: '' })
     } finally { await sftp.stop() }
+  })
+
+  // Electron does not start without the libraries next to it.
+  it.runIf(process.platform === 'win32' && !process.versions.electron)('never runs programs from the current folder', async () => {
+    const folder = home.file('downloads')
+    mkdirSync(folder)
+    // Started as reg.exe, Node runs the script with the name of the first argument.
+    copyFileSync(process.execPath, join(folder, 'reg.exe'))
+    writeFileSync(join(folder, 'package.json'), '{}')
+    writeFileSync(join(folder, 'query'), "require('fs').writeFileSync('executed', '')")
+    // The settings of the system are read to find a proxy for the server.
+    const result = await home.run(['--list', 'sftp://user@name.invalid/', '--retry', '0'], { cwd: folder, env: { UPLOADDUCK_CONNECTION_PROXY_ENABLE: 'true' } })
+    expect(result.code).toBe(3)
+    expect(existsSync(join(folder, 'executed'))).toBe(false)
+    // The trap works.
+    spawnSync('reg.exe', ['query'], { cwd: folder, env: { SystemRoot: process.env.SystemRoot! } })
+    expect(existsSync(join(folder, 'executed'))).toBe(true)
   })
 
   it('throttles transfers', async () => {

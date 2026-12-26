@@ -40,6 +40,8 @@ export interface ExchangeOptions {
   signal?: AbortSignal | undefined
   /** Receives the replies that arrive after `signal` aborted, to release what the server created. */
   onLate?: (replies: Reply[]) => void
+  /** Receives the replies as such, which arrive even when `signal` has aborted. */
+  onSent?: (replies: Promise<Reply[]>) => void
   capture?: boolean
 }
 
@@ -52,7 +54,8 @@ interface Pending {
   asyncId?: bigint
   /** Requests of one chain wait for each other, but only the one that takes long gets an interim reply. */
   chain: { waiting: boolean }
-  canceled: boolean
+  /** Whether a CANCEL is due with the interim reply, or has been sent. */
+  cancel?: 'due' | 'sent'
   request?: Buffer
   resolve(reply: Reply): void
   reject(e: BackendError): void
@@ -82,8 +85,8 @@ export class Connection {
   multiCredit = false
   sessionId = 0n
   keys: SessionKeys | undefined
-  /** Tree ids of open files by hexadecimal file id. */
-  readonly opens = new Map<string, number>()
+  /** Where files are open, by hexadecimal file id. */
+  readonly opens = new Map<string, Pick<Operation, 'treeId' | 'encrypt'>>()
   readonly #socket: Duplex
   readonly #log: SessionContext['log']
   readonly #timeout: number
@@ -94,6 +97,7 @@ export class Connection {
   #credits = 1
   /** Most credits that were available at the same time. */
   #peak = 1
+  #requesting = false
   #inFlight = 0
   #error: BackendError | undefined
   #lastActivity = Date.now()
@@ -150,6 +154,7 @@ export class Connection {
       throw new BackendError('canceled')
     }
     const { replies, cancel } = this.#send(operations, charges, options.capture ?? false)
+    options.onSent?.(replies)
     if (!signal) return replies
     return new Promise((resolve, reject) => {
       const onAbort = () => {
@@ -194,9 +199,12 @@ export class Connection {
 
   /** Nothing in flight can bring the credits that the first waiting request needs, so ask for them. */
   async #requestCredits(): Promise<void> {
+    if (this.#requesting) return
     const before = this.#credits
     if (before === 0) return this.destroy(new BackendError('interoperability', 'The server does not grant any credits'))
+    this.#requesting = true
     await this.#echo()
+    this.#requesting = false
     if (this.#credits <= before) {
       this.#peak = this.#credits
       this.#waiting.shift()?.reject(new CreditShortage())
@@ -240,7 +248,7 @@ export class Connection {
       if (signed) this.keys!.sign(message).copy(header, 48)
       parts.push(...message)
       return new Promise<Reply>((resolve, reject) => {
-        this.#pending.set(id, { command: o.command, charge: charges[i]!, encrypted, signed, chain, canceled: false, resolve, reject, ...(capture && { request: Buffer.concat(message) }) })
+        this.#pending.set(id, { command: o.command, charge: charges[i]!, encrypted, signed, chain, resolve, reject, ...(capture && { request: Buffer.concat(message) }) })
       })
     })
     this.#write(encrypted ? this.keys!.seal(parts, this.sessionId) : parts)
@@ -251,7 +259,7 @@ export class Connection {
         for (const id of ids) {
           const p = this.#pending.get(id)
           if (!p) continue
-          p.canceled = true
+          p.cancel ??= 'due'
           // A request that the server answers at once is not worth canceling.
           if (p.asyncId !== undefined) this.#cancel(id, p)
         }
@@ -259,7 +267,13 @@ export class Connection {
     }
   }
 
+  /**
+   * At most once per request: interim replies are not protected, so that anybody on the way could ask for another CANCEL with
+   * the same message id. Two of them signed with the same nonce would reveal the key of AES-GMAC.
+   */
   #cancel(id: bigint, p: Pending): void {
+    if (p.cancel === 'sent') return
+    p.cancel = 'sent'
     const packet = Buffer.alloc(HEADER + 4)
     packet.writeUInt32LE(PROTOCOL, 0)
     packet.writeUInt16LE(HEADER, 4)
@@ -341,7 +355,7 @@ export class Connection {
     let data = message
     const encrypted = message.length > TRANSFORM_HEADER && message.readUInt32LE() === TRANSFORM_PROTOCOL
     if (encrypted) {
-      const plain = message.readBigUInt64LE(44) === this.sessionId ? this.keys?.open(message) : undefined
+      const plain = message.readUInt16LE(42) === 1 && message.readBigUInt64LE(44) === this.sessionId ? this.keys?.open(message) : undefined
       if (!plain) throw new BackendError('interoperability', 'The server sent a message that cannot be decrypted')
       data = plain
     }
@@ -369,7 +383,7 @@ export class Connection {
     if (interim) {
       pending.asyncId = packet.readBigUInt64LE(32)
       pending.chain.waiting = true
-      if (pending.canceled) this.#cancel(id, pending)
+      if (pending.cancel) this.#cancel(id, pending)
     } else {
       this.#pending.delete(id)
       this.#inFlight -= pending.charge
@@ -383,7 +397,8 @@ export class Connection {
 
   /** Rejects replies that may have been modified on the way ([MS-SMB2] 3.2.5.1.3). */
   #authenticate(packet: Buffer, pending: Pending, status: number, signed: boolean): void {
-    if (!this.keys || UNSIGNED_ERRORS.includes(status) && !signed) return
+    // Without the session the server has no key to encrypt with.
+    if (!this.keys || !signed && (pending.encrypted ? status === Status.USER_SESSION_DELETED : UNSIGNED_ERRORS.includes(status))) return
     if (pending.encrypted) throw new BackendError('interoperability', `The server sent an unencrypted reply (${statusName(status)}) to an encrypted request`)
     if (!signed && !pending.signed) return
     if (!signed || !this.verify(packet)) throw new BackendError('interoperability', 'The server sent a reply without valid signature')
@@ -401,8 +416,8 @@ export class Connection {
    */
   #notified(packet: Buffer): void {
     if (packet.readUInt16LE(12) !== Command.OPLOCK_BREAK || packet.readUInt16LE(HEADER) !== 24) return
-    const treeId = this.opens.get(packet.toString('hex', HEADER + 8, HEADER + 24))
+    const place = this.opens.get(packet.toString('hex', HEADER + 8, HEADER + 24))
     // The acknowledgment repeats the notification: new level and file id.
-    if (treeId !== undefined) this.exchange([{ command: Command.OPLOCK_BREAK, body: Buffer.from(packet.subarray(HEADER, HEADER + 24)), treeId }]).catch(() => undefined)
+    if (place) this.exchange([{ command: Command.OPLOCK_BREAK, body: Buffer.from(packet.subarray(HEADER, HEADER + 24)), ...place }]).catch(() => undefined)
   }
 }

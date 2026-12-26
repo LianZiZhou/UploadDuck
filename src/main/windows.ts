@@ -21,6 +21,10 @@ const KINDS: Record<WindowKind, SizeRules & { title: string; fixed?: boolean }> 
 }
 /** Face colour of the classic controls, so that a window never flashes white. */
 const BACKGROUND = '#c0c0c0'
+/** Parameters of a window that the user has opened: it neither restores the last sessions nor opens the default bookmark. */
+export const NEW_WINDOW: WindowParams = { tab: 'new' }
+/** A page that crashes again so soon will not recover by loading it once more. */
+const CRASH_INTERVAL = 60_000
 
 export interface ShellWindow {
   /** Also the `BrowserId` of browser windows. */
@@ -45,6 +49,8 @@ export interface WindowManager {
   /** Shows the existing window of single kinds, otherwise opens one. */
   open(kind: WindowKind, params?: WindowParams): ShellWindow
   notify(kind: WindowKind, params: WindowParams): void
+  /** Brings a window to the front. */
+  reveal(w: ShellWindow): void
   find(contents: WebContents): ShellWindow | undefined
   /** Most recently used first. */
   list(kind?: WindowKind): ShellWindow[]
@@ -58,6 +64,10 @@ export interface WindowManagerOptions {
   log: Logger
   /** Automated tests run without visible windows. */
   hidden: boolean
+  /** Resolves true to close a window whose page is stuck. */
+  onHang(w: ShellWindow): Promise<boolean>
+  /** A window was closed because its page kept crashing. */
+  onCrash(): void
 }
 
 export function createWindowManager(options: WindowManagerOptions): WindowManager {
@@ -146,7 +156,7 @@ export function createWindowManager(options: WindowManagerOptions): WindowManage
 
     contents.on('before-mouse-event', (_, mouse) => { if (mouse.button === 'left' && mouse.type !== 'mouseMove') w.pressed = mouse.type === 'mouseDown' })
 
-    let failures = 0
+    let crashed = -Infinity
     // Only a new document loses the bridge; `did-start-loading` also reports navigations that were refused.
     contents.on('did-navigate', () => { ready = false; w.usesEngine = false })
     contents.on('did-fail-load', (_, code, description) => log.error('Window failed to load', { window: w.id, code, description }))
@@ -156,8 +166,19 @@ export function createWindowManager(options: WindowManagerOptions): WindowManage
       if (reason === 'clean-exit') return
       log.error('Window process ended', { window: w.id, reason, exitCode })
       // One reload repairs an accident; a page that keeps crashing must not loop.
-      if (failures++ === 0) contents.reload(); else win.destroy()
+      const again = Date.now() - crashed < CRASH_INTERVAL
+      crashed = Date.now()
+      if (again) { win.destroy(); options.onCrash() } else contents.reload()
     })
+    // The page draws the caption bar, so a stuck page takes the button to close it along.
+    let hanging = false
+    win.on('unresponsive', () => {
+      if (hanging) return
+      hanging = true
+      log.warn('Window does not respond', { window: w.id })
+      void options.onHang(w).then(close => { if (close && hanging && !win.isDestroyed()) win.destroy(); hanging = false })
+    })
+    win.on('responsive', () => { hanging = false })
     void contents.setVisualZoomLevelLimits(1, 1).catch(() => {})
     // The failure itself is reported by did-fail-load.
     win.loadURL(PAGE).catch(() => {})
@@ -165,12 +186,19 @@ export function createWindowManager(options: WindowManagerOptions): WindowManage
     return w
   }
 
+  function reveal({ win }: ShellWindow): void {
+    if (options.hidden || win.isDestroyed()) return
+    if (win.isMinimized()) win.restore()
+    win.show()
+  }
+
   return {
+    reveal,
     open(kind, params = {}) {
       const w = existing(kind, params)
       if (!w) return create(kind, params)
       if (Object.keys(params).length) { w.params = params; w.send('window.params', params) }
-      if (!options.hidden) { if (w.win.isMinimized()) w.win.restore(); w.win.show() }
+      reveal(w)
       return w
     },
     notify(kind, params) {

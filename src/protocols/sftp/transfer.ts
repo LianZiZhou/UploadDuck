@@ -138,7 +138,7 @@ export async function writeAll(client: SftpClient, handle: Buffer, source: Reada
       const offset = position
       pending++
       unconfirmed.add(offset)
-      client.write(handle, offset, chunk, { path, ...(signal && { signal }) }).then(() => { unconfirmed.delete(offset) }, e => { failure ??= e }).finally(() => { pending--; wake?.() })
+      client.write(handle, offset, chunk, { path, ...(signal && { signal }) }).then(() => { unconfirmed.delete(offset) }, e => { failure ??= e; source.destroy(e as Error) }).finally(() => { pending--; wake?.() })
       position += chunk.length
     }
     await until(0)

@@ -4,18 +4,46 @@ import time
 
 EPOCH = 116444736000000000
 READONLY, HIDDEN, SYSTEM, DIRECTORY, ARCHIVE, NORMAL, REPARSE_POINT = 0x1, 0x2, 0x4, 0x10, 0x20, 0x80, 0x400
-READ_DATA, WRITE_DATA, READ_ATTRIBUTES, WRITE_ATTRIBUTES, DELETE = 0x1, 0x2, 0x80, 0x100, 0x10000
+READ_DATA, WRITE_DATA, READ_ATTRIBUTES, WRITE_ATTRIBUTES, DELETE, READ_CONTROL, WRITE_DAC = 0x1, 0x2, 0x80, 0x100, 0x10000, 0x20000, 0x40000
+# Self-relative security descriptor with an empty, inherited access control list
+INHERITED = bytes.fromhex('010004840000000000000000000000001400000002000800' + '00000000')
 FORBIDDEN = set('"*/:<>?|') | {chr(i) for i in range(32)}
 
 STATUS = {
     'STOPPED_ON_SYMLINK': 0x8000002D, 'NO_MORE_FILES': 0x80000006, 'BUFFER_OVERFLOW': 0x80000005, 'INVALID_INFO_CLASS': 0xC0000003, 'INFO_LENGTH_MISMATCH': 0xC0000004,
     'INVALID_PARAMETER': 0xC000000D, 'NO_SUCH_FILE': 0xC000000F, 'INVALID_DEVICE_REQUEST': 0xC0000010, 'END_OF_FILE': 0xC0000011, 'MORE_PROCESSING_REQUIRED': 0xC0000016,
-    'ACCESS_DENIED': 0xC0000022, 'OBJECT_NAME_INVALID': 0xC0000033, 'OBJECT_NAME_NOT_FOUND': 0xC0000034, 'OBJECT_NAME_COLLISION': 0xC0000035, 'OBJECT_PATH_NOT_FOUND': 0xC000003A,
+    'ACCESS_DENIED': 0xC0000022, 'BUFFER_TOO_SMALL': 0xC0000023, 'OBJECT_NAME_INVALID': 0xC0000033, 'OBJECT_NAME_NOT_FOUND': 0xC0000034, 'OBJECT_NAME_COLLISION': 0xC0000035, 'OBJECT_PATH_NOT_FOUND': 0xC000003A,
     'OBJECT_PATH_SYNTAX_BAD': 0xC000003B, 'SHARING_VIOLATION': 0xC0000043, 'FILE_LOCK_CONFLICT': 0xC0000054, 'LOCK_NOT_GRANTED': 0xC0000055, 'DELETE_PENDING': 0xC0000056,
     'LOGON_FAILURE': 0xC000006D, 'ACCOUNT_DISABLED': 0xC0000072, 'RANGE_NOT_LOCKED': 0xC000007E, 'DISK_FULL': 0xC000007F, 'FILE_IS_A_DIRECTORY': 0xC00000BA, 'NOT_SUPPORTED': 0xC00000BB,
     'NETWORK_NAME_DELETED': 0xC00000C9, 'BAD_NETWORK_NAME': 0xC00000CC, 'DIRECTORY_NOT_EMPTY': 0xC0000101, 'NOT_A_DIRECTORY': 0xC0000103, 'CANCELLED': 0xC0000120, 'CANNOT_DELETE': 0xC0000121,
     'FILE_CLOSED': 0xC0000128, 'USER_SESSION_DELETED': 0xC0000203, 'NOT_FOUND': 0xC0000225, 'PATH_NOT_COVERED': 0xC0000257, 'NOT_A_REPARSE_POINT': 0xC0000275, 'NETWORK_SESSION_EXPIRED': 0xC000035C,
 }
+
+
+class Sparse:
+    """Bytes that begin with a long row of zeros, which takes no memory."""
+    def __init__(self, hole):
+        self.hole, self.tail = hole, bytearray()
+
+    def __len__(self):
+        return self.hole + len(self.tail)
+
+    def __getitem__(self, part):
+        start, stop, _ = part.indices(len(self))
+        zeros = max(0, min(stop, self.hole) - start)
+        return bytes(zeros) + bytes(self.tail[max(0, start - self.hole):max(0, stop - self.hole)])
+
+    def __setitem__(self, part, data):
+        if part.start < self.hole:
+            raise ValueError('the hole cannot be written')
+        self.tail[part.start - self.hole:part.stop - self.hole] = data
+
+    def __delitem__(self, part):
+        del self.tail[max(0, part.start - self.hole):]
+        self.hole = min(self.hole, part.start)
+
+    def extend(self, data):
+        self.tail.extend(data)
 
 
 class SmbFailure(Exception):
@@ -47,6 +75,7 @@ class Node:
         self.opens = []
         self.locks = []         # (open, shared)
         self.delete_pending = False
+        self.security = INHERITED
 
     def __deepcopy__(self, memo):
         clone = Node(self.name, self.directory, self.attributes, self.data)
@@ -74,6 +103,10 @@ class Node:
             del self.parent.children[self.name.lower()]
             self.parent = None
 
+    def in_use(self):
+        """Whether something inside of the folder is open ([MS-FSA] 2.1.4.2)."""
+        return any(child.opens or child.in_use() for child in self.children.values())
+
     def path(self):
         return f'{self.parent.path()}\\{self.name}'.strip('\\') if self.parent else ''
 
@@ -96,7 +129,7 @@ def split(path):
     for name in names:
         if name in ('', '.', '..'):
             raise SmbFailure('OBJECT_PATH_SYNTAX_BAD')
-        if FORBIDDEN & set(name) or name[-1] in ' .' or len(name) > 255:
+        if FORBIDDEN & set(name) or len(name) > 255:
             raise SmbFailure('OBJECT_NAME_INVALID')
     return names
 
@@ -250,6 +283,8 @@ class Volume:
     def rename(self, opened, path, replace):
         opened.need(DELETE)
         node = opened.node
+        if node.in_use():
+            raise SmbFailure('ACCESS_DENIED')
         parent, name, existing = self.walk(split(path), None, False)
         if existing is not None and existing is not node:
             if not replace:

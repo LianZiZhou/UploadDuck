@@ -10,6 +10,8 @@ import type { ObjectPlace, Place, Region, Row, SwiftStore } from './store.ts'
 export const SLOW = 15 * 60_000
 export const PARALLEL = 8
 const CACHE_MS = 60_000
+/** Any replica may answer otherwise, even one that has missed the last change. What is deleted next depends on the answer. */
+const NEWEST = { 'x-newest': 'true' }
 
 export const segmentsContainer = (container: string) => `.${container}-segments`
 /** Containers that only hold segments: our own and those of the `swift` command line client. */
@@ -19,16 +21,22 @@ export const segmentName = (prefix: string, number: number) => prefix + String(n
 export function segmentPrefix(key: string, size: number | undefined, now = Date.now()): string { return `${key}/slo/${(now / 1000).toFixed(3)}/${size ?? 0}/` }
 
 export interface Segment extends ObjectPlace { size: number; /** The segment is a complete, ordinary object. */ plain: boolean }
-export interface ObjectInfo { large: 'static' | 'dynamic' | undefined; size: number; directory: boolean; /** Symbolic link. */ link: boolean; /** Metadata to repeat when the object is written again. */ headers: HeaderMap; manifest?: string; etag?: string }
+export interface ObjectInfo { large: 'static' | 'dynamic' | undefined; size: number; directory: boolean; /** Symbolic link. */ link: boolean; /** Newest version, in a container with versioning. */ version?: string; /** Metadata to repeat when the object is written again. */ headers: HeaderMap; manifest?: string; etag?: string }
 
 /** Headers of the object itself instead of the target of a symbolic link. Undefined when it does not exist. */
 export async function inspectObject(store: SwiftStore, place: Place, signal?: AbortSignal): Promise<ObjectInfo | undefined> {
-  const response = await store.send(place, { method: 'HEAD', query: { symlink: 'get' }, allow: [404], ...(signal && { signal }) })
+  const response = await store.send(place, { method: 'HEAD', query: { symlink: 'get' }, headers: NEWEST, allow: [404], ...(signal && { signal }) })
   if (!response.ok) return undefined
+  const link = response.header('x-symlink-target'), version = /\?version-id=([\d.]+)$/.exec(link ?? '')?.[1]
+  // With versioning every name is a link to its newest version, which can be a large object or a symbolic link itself.
+  if (version !== undefined && place.version === undefined) {
+    const info = await inspectObject(store, { ...place, version }, signal)
+    return info && { ...info, version }
+  }
   const size = Number(response.header('content-length') ?? 0)
   const manifest = response.header('x-object-manifest'), etag = unquote(response.header('etag'))
   return {
-    size, large: largeObjectKind(response), directory: size === 0 && isDirectoryType(response.header('content-type')), link: response.header('x-symlink-target') !== undefined,
+    size, large: largeObjectKind(response), directory: size === 0 && isDirectoryType(response.header('content-type')), link: link !== undefined,
     headers: carriedHeaders(response), ...(manifest && { manifest }), ...(etag && { etag }),
   }
 }
@@ -48,7 +56,7 @@ export interface Manifest { segments: Segment[]; signatures: string[] }
 export async function readManifest(store: SwiftStore, place: ObjectPlace, info: ObjectInfo, signal?: AbortSignal): Promise<Manifest> {
   const { region } = place
   if (info.large === 'static') {
-    const response = await store.request(place, { query: { 'multipart-manifest': 'get' }, ...(signal && { signal }) })
+    const response = await store.request(place, { query: { 'multipart-manifest': 'get' }, headers: NEWEST, ...(signal && { signal }) })
     const segments = (await response.json<ManifestEntry[]>()).map(e => ({
       region, container: '', key: '', ...splitPath(e.name ?? ''), size: e.bytes ?? 0, plain: e.name !== undefined && e.range === undefined && !e.sub_slo,
     }))
@@ -84,6 +92,15 @@ export async function ownSegments(store: SwiftStore, place: ObjectPlace, info: O
   if (await versioningOf(store, place, signal)) return []
   const { segments, signatures } = await readManifest(store, place, info, signal)
   return [{ owner: place, segments: segments.filter(s => s.container !== place.container && isSegmentsContainer(s.container)), signatures }]
+}
+/** The same for whatever has this name now. */
+export async function staleSegments(store: SwiftStore, place: ObjectPlace, signal?: AbortSignal): Promise<Leftovers[]> {
+  if (!await hasSegments(store, place.region, signal)) return []
+  try { return await ownSegments(store, place, await inspectObject(store, place, signal), signal) } catch (e) {
+    // Whoever may write but not read cannot find out, and is allowed to replace and delete files nevertheless.
+    if (toBackendError(e).code !== 'access-denied') throw e
+    return []
+  }
 }
 export const cleansSegments = (store: SwiftStore) => store.options.getBoolean('openstack.delete.largeobject.segments', true)
 
@@ -198,7 +215,7 @@ async function neededSegments(store: SwiftStore, region: Region, leftovers: Left
   // The name itself can have a new manifest with the same segments, which listings do not always show at once.
   const users = new Map(leftovers.map(l => [addressOf(l.owner), l.owner]))
   const signatures = new Set(leftovers.flatMap(l => l.signatures)), limit = users.size + MAX_COPIES
-  const matches = (row: Row) => (signatures.has(row.hash ?? '') || signatures.has(unquote(row.slo_etag) ?? '')) && !isDirectoryType(row.content_type) && row.symlink_path === undefined
+  const matches = (row: Row) => (signatures.has(row.hash ?? '') || signatures.has(unquote(row.slo_etag) ?? '')) && !isDirectoryType(row.content_type)
   const containers = signatures.size ? new Set(leftovers.flatMap(l => [l.owner.container, ...l.segments.flatMap(s => usersOf(s.container))])) : []
   for (const container of containers) {
     for await (const row of existingRows(store, { region, container }, undefined, signal)) {

@@ -31,6 +31,6 @@ user_folder vsftpd
 user_folder vsftpd-tls
 sudo vsftpd /etc/vsftpd-interop.conf
 wait_for port_open 127.0.0.1 2121
-restart="sudo pkill vsftpd; sleep 1; sudo vsftpd /etc/vsftpd-interop.conf"
+restart=$(restart_command "sudo pkill vsftpd; sleep 1; sudo vsftpd /etc/vsftpd-interop.conf")
 target vsftpd PROTOCOL=ftp PORT=2121 USER=$user PASSWORD=$password PATH=/home/$user/vsftpd "RESTART=$restart"
 target vsftpd-tls PROTOCOL=ftps PORT=2121 USER=$user PASSWORD=$password PATH=/home/$user/vsftpd-tls "RESTART=$restart"

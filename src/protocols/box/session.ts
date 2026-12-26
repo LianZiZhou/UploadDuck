@@ -9,10 +9,10 @@ import { rangeHeader } from '../../core/net/http.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { mapLimit, sleep, throwIfAborted } from '../../core/util/async.ts'
 import { globToRegExp } from '../../core/util/glob.ts'
-import { basename, dirname, isRoot, joinPath, makeItem, ROOT } from '../../core/util/paths.ts'
+import { basename, dirname, extname, isRoot, joinPath, makeItem, ROOT } from '../../core/util/paths.ts'
 import { abortable, emptyStream, SliceStream } from '../../core/util/streams.ts'
-import { BoxClient, LONG_TIMEOUT } from './client.ts'
-import { IdResolver } from './ids.ts'
+import { BoxClient, isTooMuchAtOnce, LONG_TIMEOUT } from './client.ts'
+import { IdResolver, isMissing } from './ids.ts'
 import type { Known } from './ids.ts'
 import { checkName, fieldsOf, formatTime, RESOURCE, toItem, toVersion } from './items.ts'
 import { getMetadata, setMetadata } from './metadata.ts'
@@ -27,6 +27,7 @@ const LOCK_DURATION = 24 * 3_600_000
 /** Reported as available space by accounts without a limit. */
 const UNLIMITED = 999_999_999_999_999
 const PARALLEL = 4
+const RESTORE_TIMEOUT = 30_000
 const VERSION_FIELDS = 'type,id,name,sha1,size,created_at,modified_at,trashed_at,version_number'
 const ACCESS_LEVELS: Record<string, string> = { open: 'Everyone with the link', company: 'People in your company', collaborators: 'Invited people only' }
 
@@ -48,13 +49,17 @@ export class BoxSession extends BaseSession {
 
   protected async open(signal?: AbortSignal): Promise<void> {
     await this.#client.login(signal)
-    const user = await this.#client.http.json<{ hostname?: string }>({ url: '/users/me', query: { fields: 'id,hostname' }, ...(signal && { signal }) })
+    const user = await this.#client.json<{ id: string; hostname?: string }>({ url: '/users/me', query: { fields: 'id,hostname' }, ...(signal && { signal }) })
+    this.#ids.share(`${this.host.hostname} ${user.id}`)
     if (user.hostname) this.#webUrl = user.hostname.replace(/\/+$/, '')
   }
 
-  protected async shutdown(): Promise<void> { this.#client.close() }
+  protected async shutdown(): Promise<void> {
+    this.#client.close()
+    this.#ids.release()
+  }
 
-  async ping(signal?: AbortSignal): Promise<void> { await this.#client.http.send({ url: '/users/me', query: { fields: 'id' }, ...(signal && { signal }) }) }
+  async ping(signal?: AbortSignal): Promise<void> { await this.#client.send({ url: '/users/me', query: { fields: 'id' }, ...(signal && { signal }) }) }
 
   #createFeatures(): SessionFeatures {
     const client = this.#client
@@ -132,7 +137,7 @@ export class BoxSession extends BaseSession {
     if (isRoot(ref)) return makeItem('/', 'directory', {}, { fileId: '0' })
     if (ref.versionId !== undefined) {
       const { id } = await this.#ids.locate(ref, signal)
-      return toVersion(ref.path, id, await this.#client.http.json<BoxVersion>({ url: `/files/${id}/versions/${ref.versionId}`, query: { fields: VERSION_FIELDS }, ...(signal && { signal }) }))
+      return toVersion(ref.path, id, await this.#client.json<BoxVersion>({ url: `/files/${id}/versions/${ref.versionId}`, query: { fields: VERSION_FIELDS }, ...(signal && { signal }) }))
     }
     const item = await this.#ids.item(ref, signal)
     const directory = dirname(ref.path)
@@ -147,7 +152,7 @@ export class BoxSession extends BaseSession {
     if (length === 0) return emptyStream()
     const range = rangeHeader(offset, length)
     for (let attempt = 1; ; attempt++) {
-      const response = await this.#client.http.request({ url: `/files/${id}/content`, query: { version: file.versionId }, headers: { range }, allow: [416], ...(signal && { signal }) })
+      const response = await this.#client.request({ url: `/files/${id}/content`, query: { version: file.versionId }, headers: { range }, allow: [416], ...(signal && { signal }) })
       if (response.status === 202) {
         await response.discard()
         if (attempt === READY_ATTEMPTS) throw new BackendError('retriable', 'The file is not ready for download yet', { path: file.path })
@@ -169,34 +174,79 @@ export class BoxSession extends BaseSession {
   async #mkdir(directory: PathRef, signal?: AbortSignal): Promise<RemoteItem> {
     const { path } = directory
     checkName(basename(path), path)
-    const { result } = await this.#ids.inFolder({ path: dirname(path), type: 'directory' }, parent => this.#client.http.json<BoxItem>({
-      method: 'POST', url: '/folders', query: { fields: ITEM_FIELDS }, json: { name: basename(path), parent: { id: parent } }, ...(signal && { signal }),
-    }), signal)
+    const { result } = await this.#ids.inFolder({ path: dirname(path), type: 'directory' }, parent => this.#client.once(() => this.#client.json<BoxItem>({
+      method: 'POST', url: '/folders', query: { fields: ITEM_FIELDS }, json: { name: basename(path), parent: { id: parent } }, retries: 0, ...(signal && { signal }),
+    }), async () => {
+      // An empty folder is as good as a new one.
+      const found = await this.#ids.find(path, signal)
+      return found.type === 'folder' && !(await this.#client.page(found.id, undefined, signal)).entries.length ? found : undefined
+    }, signal), signal)
     this.#ids.remember(path, result)
     return toItem(dirname(path), result)
   }
 
   async #transfer(source: PathRef, target: PathRef, copy: boolean, { signal, overwrite }: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
     const directory = dirname(target.path)
-    const name = basename(target.path)
-    checkName(name, target.path)
-    const { id, type } = await this.#ids.locate(source, signal)
-    const send = async () => (await this.#ids.inFolder({ path: directory, type: 'directory' }, parent => this.#client.http.json<BoxItem>({
-      method: copy ? 'POST' : 'PUT', url: `/${RESOURCE[type]}/${id}${copy ? '/copy' : ''}`, query: fieldsOf(type), timeout: LONG_TIMEOUT,
-      json: { name, parent: { id: parent }, ...(copy && source.versionId !== undefined && { version: source.versionId }) }, ...(signal && { signal }),
-    }), signal)).result
+    checkName(basename(target.path), target.path)
+    const known = await this.#ids.locate(source, signal)
+    const send = async () => (await this.#ids.inFolder({ path: directory, type: 'directory' }, parent => copy ? this.#copy(known, source, target, parent, signal) : this.#move(known, source, target, parent, signal), signal)).result
     const item = await send().catch(async e => {
       if (!overwrite || !(e instanceof BackendError) || e.code !== 'conflict') throw e
       const existing = await this.#ids.find(target.path, signal).catch(() => undefined)
-      if (!existing || existing.id === id) throw e
-      // Box has no replacing move or copy. The old file stays in the trash in case the second attempt fails.
-      await this.#remove(existing, false, target.path, signal)
-      this.#ids.forget(target.path)
-      return send()
+      if (!existing || existing.id === known.id) throw e
+      return this.#replace(existing, send, signal)
     })
     if (!copy) this.#ids.forget(source.path)
-    this.#ids.remember(target.path, item)
+    this.#ids.forget(target.path)
+    this.#ids.remember(joinPath(directory, item.name), item)
     return toItem(directory, item)
+  }
+
+  /** Box has no replacing move or copy. The old item makes way under another name and is only deleted once the new one is in place. */
+  async #replace(old: BoxItem, send: () => Promise<BoxItem>, signal?: AbortSignal): Promise<BoxItem> {
+    const rename = (name: string, signal?: AbortSignal) => this.#client.send({ method: 'PUT', url: `/${RESOURCE[old.type]}/${old.id}`, json: { name }, ...(signal && { signal }) })
+    const extension = extname(old.name) && '.' + extname(old.name)
+    const suffix = ` (replaced ${Date.now().toString(36)})${extension}`
+    await rename(old.name.slice(0, old.name.length - extension.length).slice(0, 255 - suffix.length) + suffix, signal)
+    let item: BoxItem
+    try { item = await send() } catch (e) {
+      // The signal may be the reason. Without its name the file is still there, only harder to find.
+      await rename(old.name, AbortSignal.timeout(RESTORE_TIMEOUT)).catch(error => this.context.log.warn('Cannot give a file its name back', { id: old.id, error: String(error) }))
+      throw e
+    }
+    await this.#remove(old, false, old.name, signal)
+    return item
+  }
+
+  #copy({ id, type }: Known, source: PathRef, target: PathRef, parent: string, signal?: AbortSignal): Promise<BoxItem> {
+    const { versionId } = source
+    return this.#client.once(() => this.#client.json<BoxItem>({
+      method: 'POST', url: `/${RESOURCE[type]}/${id}/copy`, query: fieldsOf(type), timeout: LONG_TIMEOUT, retries: 0,
+      json: { name: basename(target.path), parent: { id: parent }, ...(versionId !== undefined && { version: versionId }) }, ...(signal && { signal }),
+    }), async () => {
+      if (type !== 'file' || versionId !== undefined) return undefined
+      const [from, to] = [await this.#ids.item({ ...source, fileId: id }, signal), await this.#ids.find(target.path, signal)]
+      return to.id !== id && to.sha1 === from.sha1 ? to : undefined
+    }, signal)
+  }
+
+  #move({ id, type }: Known, source: PathRef, target: PathRef, parent: string, signal?: AbortSignal): Promise<BoxItem> {
+    const name = basename(target.path)
+    const put = (json: unknown) => this.#client.json<BoxItem>({ method: 'PUT', url: `/${RESOURCE[type]}/${id}`, query: fieldsOf(type), timeout: LONG_TIMEOUT, retries: 0, json, ...(signal && { signal }) })
+    const moves = dirname(source.path) !== dirname(target.path)
+    const renames = !moves || basename(source.path) !== name
+    return this.#client.once(async () => {
+      try { return await put({ ...(renames && { name }), ...(moves && { parent: { id: parent } }) }) } catch (e) {
+        if (!moves || !renames || !isTooMuchAtOnce(e)) throw e
+        // Between the two steps the folder must not get stuck in front of a name that is taken.
+        if (await this.#ids.find(target.path, signal).catch(e => { if (isMissing(e)) return undefined; throw e })) throw new BackendError('conflict', 'An item with the same name already exists', { path: target.path })
+        await put({ parent: { id: parent } })
+        return put({ name })
+      }
+    }, async () => {
+      const now = await this.#ids.item({ ...source, fileId: id }, signal)
+      return (!renames || now.name === name) && (!moves || now.parent?.id === parent) ? now : undefined
+    }, signal)
   }
 
   async #delete(items: PathRef[], permanent: boolean, { signal, onDeleted }: OpOptions & { onDeleted?: (item: PathRef) => void } = {}): Promise<void> {
@@ -205,7 +255,7 @@ export class BoxSession extends BaseSession {
       if (isRoot(item)) throw new BackendError('access-denied', 'The root folder cannot be deleted', { path: item.path })
       const known = await this.#ids.locate(item, signal)
       if (item.versionId !== undefined) {
-        await this.#client.http.send({ method: 'DELETE', url: `/files/${known.id}/versions/${item.versionId}`, ...(signal && { signal }) })
+        await this.#client.send({ method: 'DELETE', url: `/files/${known.id}/versions/${item.versionId}`, ...(signal && { signal }) })
       } else {
         await this.#remove(known, permanent, item.path, signal)
         this.#ids.forget(item.path)
@@ -217,11 +267,13 @@ export class BoxSession extends BaseSession {
   async #remove({ id, type }: Known, permanent: boolean, path: string, signal?: AbortSignal): Promise<void> {
     const request = { method: 'DELETE', timeout: LONG_TIMEOUT, ...(signal && { signal }) }
     const url = `/${RESOURCE[type]}/${id}`
-    const deleted = await this.#client.http.send({ ...request, url, query: { recursive: type === 'folder' ? true : undefined }, allow: [404] })
+    const deleted = await this.#client.once(async () => (await this.#client.send({ ...request, url, query: { recursive: type === 'folder' ? true : undefined }, allow: [404], retries: 0 })).ok, async () => {
+      try { await this.#client.send({ url, query: type === 'web_link' ? {} : { fields: 'id' }, ...(signal && { signal }) }); return undefined } catch (e) { if (isMissing(e)) return true; throw e }
+    }, signal)
     // The settings of the company decide whether that was final. Otherwise the item has to be purged from the trash,
     // where it may have been from the beginning, unless the user lacks the permission to do so.
-    const purged = permanent && (await this.#client.http.send({ ...request, url: `${url}/trash`, allow: [403, 404] })).ok
-    if (!deleted.ok && !purged) throw new BackendError('not-found', undefined, { path })
+    const purged = permanent && (await this.#client.send({ ...request, url: `${url}/trash`, allow: [403, 404] })).ok
+    if (!deleted && !purged) throw new BackendError('not-found', undefined, { path })
   }
 
   async #versions(path: string, id: string, signal?: AbortSignal): Promise<RemoteItem[]> {
@@ -235,7 +287,7 @@ export class BoxSession extends BaseSession {
   async #revert(version: PathRef, signal?: AbortSignal): Promise<void> {
     const { id, type } = await this.#ids.locate(version, signal)
     const request = version.versionId === undefined ? { url: `/${RESOURCE[type]}/${id}`, json: {} } : { url: `/files/${id}/versions/current`, json: { type: 'file_version', id: version.versionId } }
-    await this.#client.http.send({ method: 'POST', ...request, ...(signal && { signal }) })
+    await this.#client.send({ method: 'POST', ...request, ...(signal && { signal }) })
   }
 
   async *#search(directory: PathRef, query: string, signal?: AbortSignal): AsyncGenerator<RemoteItem[]> {
@@ -258,7 +310,7 @@ export class BoxSession extends BaseSession {
   }
 
   async #quota(signal?: AbortSignal): Promise<Quota> {
-    const user = await this.#client.http.json<{ space_amount: number; space_used: number }>({ url: '/users/me', query: { fields: 'space_amount,space_used' }, ...(signal && { signal }) })
+    const user = await this.#client.json<{ space_amount: number; space_used: number }>({ url: '/users/me', query: { fields: 'space_amount,space_used' }, ...(signal && { signal }) })
     const limited = user.space_amount >= 0 && user.space_amount < UNLIMITED
     return { used: user.space_used, ...(limited && { available: Math.max(0, user.space_amount - user.space_used) }) }
   }
@@ -266,7 +318,7 @@ export class BoxSession extends BaseSession {
   /** Changes one attribute and returns the item with its new value. */
   async #update(ref: PathRef, field: 'lock' | 'shared_link', value: unknown, signal?: AbortSignal): Promise<BoxItem> {
     const { id, type } = await this.#ids.locate(ref, signal)
-    return this.#client.http.json<BoxItem>({ method: 'PUT', url: `/${RESOURCE[type]}/${id}`, query: { fields: field }, json: { [field]: value }, ...(signal && { signal }) })
+    return this.#client.json<BoxItem>({ method: 'PUT', url: `/${RESOURCE[type]}/${id}`, query: { fields: field }, json: { [field]: value }, ...(signal && { signal }) })
   }
 
   async #lock(file: PathRef, signal?: AbortSignal): Promise<string> {
@@ -296,7 +348,7 @@ export class BoxSession extends BaseSession {
   async #recipients(item: PathRef, signal?: AbortSignal): Promise<Choice[]> {
     const { id, type } = await this.#ids.locate(item, signal)
     const field = 'allowed_shared_link_access_levels'
-    const { [field]: allowed } = await this.#client.http.json<{ [field]?: string[] }>({ url: `/${RESOURCE[type]}/${id}`, query: { fields: type === 'web_link' ? undefined : field }, ...(signal && { signal }) })
+    const { [field]: allowed } = await this.#client.json<{ [field]?: string[] }>({ url: `/${RESOURCE[type]}/${id}`, query: { fields: type === 'web_link' ? undefined : field }, ...(signal && { signal }) })
     return ['company', 'collaborators'].filter(level => allowed?.includes(level) ?? true).map(level => ({ id: level, label: ACCESS_LEVELS[level]! }))
   }
 

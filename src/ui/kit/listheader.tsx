@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { MouseEvent, PointerEvent } from 'react'
-import { cx, trackPointer } from './dom.ts'
+import { cx, isRtl, trackPointer } from './dom.ts'
 import { SortArrow } from './glyph.tsx'
 
 export interface HeaderColumn { id: string; label: string; width: number; minWidth?: number; align?: 'left' | 'right' | 'center'; sortable?: boolean }
@@ -43,9 +43,10 @@ export function ListHeader(p: Props) {
       setPressed(-1)
       setDragging(index)
       const items = [...el.current!.querySelectorAll<HTMLElement>('.k-head-item')]
-      target = items.findIndex(i => { const b = i.getBoundingClientRect(); return m.clientX < b.left + b.width / 2 })
+      target = items.findIndex(i => { const b = i.getBoundingClientRect(); return isRtl() ? m.clientX > b.left + b.width / 2 : m.clientX < b.left + b.width / 2 })
       target = target < 0 ? items.length : Math.max(target, p.pinned)
-      setMark(target < items.length ? items[target]!.offsetLeft : items.at(-1)!.offsetLeft + items.at(-1)!.offsetWidth)
+      const next = items[target], edge = next ?? items.at(-1)!
+      setMark(edge.offsetLeft + (!next !== isRtl() ? edge.offsetWidth : 0))
       if (ghost.current) { ghost.current.style.left = `${item.offsetLeft + dx}px`; ghost.current.style.width = `${item.offsetWidth}px` }
     }, cancelled => {
       setPressed(-1)
@@ -62,7 +63,7 @@ export function ListHeader(p: Props) {
     e.stopPropagation()
     const column = p.columns[index]!
     let width = column.width
-    trackPointer(e, dx => { width = Math.max(column.minWidth ?? 20, Math.round(column.width + dx)); p.onResize(index, width, false) },
+    trackPointer(e, dx => { width = Math.max(column.minWidth ?? 20, Math.round(column.width + (isRtl() ? -dx : dx))); p.onResize(index, width, false) },
       cancelled => { if (cancelled) p.onResize(index, undefined, true); else if (width !== column.width) p.onResize(index, width, true) })
   }
   return <div className="k-head" role="row" ref={el} onContextMenu={p.onContextMenu && (e => { e.preventDefault(); e.stopPropagation(); p.onContextMenu!(e) })}>

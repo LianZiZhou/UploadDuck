@@ -44,6 +44,21 @@ as `before` and renamed, `overwritten.txt` was written twice, and byte `i` of th
 | `/overwritten.txt` | 6 bytes | `16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4` |
 | `/Ünïcödé 中文 🦆.txt` | 11 bytes | `88191bfd1b21c856bb813d16fd07b9565d7625e928f433b64c999b31328ed9ac` |
 
+## Random sessions
+
+`random.test.ts` checks random operations against a model. On 2026-12-26 longer sessions of the same kind were run with
+cryptofs 1.9.15 (format 7) and 2.9.0 (format 8, both cipher combinations) as the peer: at least 220 operations by us, whose
+result cryptofs had to list and read, then as many by cryptofs, whose result we had to read. For the Unified Vault Format,
+cryptolib 3.0.0-beta1 has read what we had written. The sessions included uploads cut at arbitrary bytes and continued,
+uploads in parts, failing requests, two clients at once, and changed, cut and exchanged files. They need Java and jars that
+are not part of the repository.
+
+Known limits of formats 7 and 8, which no client can overcome: missing chunks at the end of a file are only noticed when
+the cut is not at the border of a chunk, and whole files can be exchanged for one another, because contents are not bound to
+a name. cryptofs 1.9.15 itself does not find links and folders again
+after it has renamed them from one shortened name to another, since it keeps the old full name. We report such entries as
+unreadable.
+
 ## Unified Vault Format
 
 `uvf-cryptolib.json.gz` was written on 2026-12-26 with the public API of cryptolib 3.0.0-beta1 (Java 21, Maven Central, verified

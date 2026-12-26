@@ -3,6 +3,7 @@ import type { Credentials, PathRef, RemoteItem, SessionFeatures, WriteOptions, W
 import { BackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { isDescendant, refOf, volumeOf } from '../../core/util/paths.ts'
+import { bufferStream } from '../../core/util/streams.ts'
 import { DETAILED_LEVELS, INHERIT, LEVELS, readAcl, writeAcl } from './access.ts'
 import { Catalog, GOOD, isCollection } from './catalog.ts'
 import { formatChecksum, parseChecksum } from './checksum.ts'
@@ -13,7 +14,7 @@ import { hasStatus, HIERARCHY_ERROR } from './errors.ts'
 import type { Interrupted } from './interrupted.ts'
 import { interruptedUploads } from './interrupted.ts'
 import type { Admission } from './login.ts'
-import { discoverZone, enter } from './login.ts'
+import { discoverZone, enter, zoneOf } from './login.ts'
 import { readMetadata, writeMetadata } from './metadata.ts'
 import { moveItem } from './move.ts'
 import { checksumObject, copyObject, createCollection, remove, touch } from './objects.ts'
@@ -77,10 +78,9 @@ export class IrodsSession extends BaseSession {
     const { name, zone: userZone, scheme } = this.#account(credentials, authorization)
     if (!name) throw new BackendError('login-failure', 'The user name is missing.')
     const entrance = { context, host: host.hostname, port: host.port, config }
-    this.#zone = config.zone ?? userZone ?? volumeOf(host.defaultPath ?? '/') ?? await discoverZone(entrance, name, signal)
-    this.#user = userZone && userZone !== this.#zone ? `${name}#${userZone}` : name
+    const zone = config.zone ?? userZone ?? volumeOf(host.defaultPath ?? '/') ?? await discoverZone(entrance, name, signal)
     this.#admission = await enter(entrance, {
-      user: name, zone: userZone ?? this.#zone, signal, tokenHours: config.tokenHours,
+      user: name, zone: userZone ?? zone, signal, tokenHours: config.tokenHours,
       // The anonymous user has no password, and PAM does not know him.
       scheme: name === ANONYMOUS ? 'native' : scheme, password: name === ANONYMOUS ? '' : credentials.password ?? '',
       ask: async (question, secret) => {
@@ -88,8 +88,12 @@ export class IrodsSession extends BaseSession {
         return answer.password ?? ''
       },
     })
-    this.#admission.connection.onLost = () => this.markDisconnected()
-    this.#catalog = new Catalog(this.#admission.connection, this.#zone, this.#interrupted)
+    const { connection } = this.#admission
+    connection.onLost = () => this.markDisconnected()
+    // Users may belong to another zone than the server.
+    this.#zone = config.zone ?? (userZone && await zoneOf(connection, signal) || zone)
+    this.#user = userZone && userZone !== this.#zone ? `${name}#${userZone}` : name
+    this.#catalog = new Catalog(connection, this.#zone, this.#interrupted)
   }
 
   async #home({ signal }: Options): Promise<PathRef> {
@@ -207,8 +211,11 @@ export class IrodsSession extends BaseSession {
     const append = options.append && options.offset ? options.offset : undefined
     const size = options.size === undefined ? undefined : options.size + (append ?? 0)
     const large = append === undefined && options.size !== undefined && options.size > parallel.threshold && connection.atLeast(4, 2, 9)
+    const common = { size, append, exists: options.exists, resource, signal, blockSize: bufferSize, interrupted: this.#interrupted }
+    // When nothing is written, the server gives other replicas their status back, although they have the old contents. A first byte prevents that.
+    if (size === 0 && (await this.#catalog!.replicas(file.path, signal)).length > 1) await writeObject(connection, file.path, bufferStream('-'), { ...common, size: 1, exists: true })
     const written = await writeObject(connection, file.path, source, {
-      size, append, exists: options.exists, resource, signal, blockSize: bufferSize, interrupted: this.#interrupted,
+      ...common,
       checksum: options.checksum && formatChecksum(options.checksum),
       parallel: large ? { connections: parallel.connections, open: () => this.#admission!.another(signal) } : undefined,
     })

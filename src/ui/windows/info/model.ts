@@ -67,9 +67,9 @@ export function parseDate(text: string): number | undefined {
 }
 
 /** Sensible first value for a header chosen from the suggestions. */
-export function defaultHeaderValue(name: string, now = Date.now()): string {
+export function defaultHeaderValue(name: string, cacheSeconds: number, now = Date.now()): string {
   switch (name.toLowerCase()) {
-    case 'cache-control': return 'public,max-age=2052000'
+    case 'cache-control': return `public,max-age=${cacheSeconds}`
     case 'expires': return new Date(now + 365 * 86_400_000).toUTCString()
     case 'content-type': return 'application/octet-stream'
     case 'content-encoding': return 'gzip'

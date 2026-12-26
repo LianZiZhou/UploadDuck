@@ -230,7 +230,7 @@ class LocalSession extends BaseSession {
     const from = toNativePath(source.path), to = toNativePath(target.path)
     const stats = await attempt(source.path, signal, () => lstat(from))
     await attempt(target.path, signal, async () => {
-      if (stats.isDirectory() && await isInside(to, from)) throw new BackendError('invalid-argument', `A folder cannot be ${how} into itself`, { path: target.path })
+      if (stats.isDirectory() && await isInside(to, from)) throw new BackendError('invalid-argument', how === 'moved' ? 'A folder cannot be moved into itself' : 'A folder cannot be copied into itself', { path: target.path })
       if (await exists(to) && await isInside(from, to)) throw new BackendError('invalid-argument', 'A folder cannot be replaced by something inside of it', { path: target.path })
     })
     return { from, to }

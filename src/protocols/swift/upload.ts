@@ -4,8 +4,8 @@ import type { ItemAttributes, MultipartFeature, MultipartUpload, PathRef, Upload
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { HeaderMap, HttpResponse } from '../../core/net/http.ts'
 import { mapLimit } from '../../core/util/async.ts'
-import { metadataHeaders, unquote } from './headers.ts'
-import { createSegmentsContainer, discardSegments, existingRows, hasSegments, inspectObject, ownSegments, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, uncertain } from './segments.ts'
+import { metadataHeaders, parseDefaults, unquote } from './headers.ts'
+import { createSegmentsContainer, discardSegments, existingRows, inspectObject, PARALLEL, putManifest, readManifest, removeObjects, segmentName, segmentPrefix, segmentsContainer, staleSegments, uncertain } from './segments.ts'
 import type { ObjectPlace, SwiftStore } from './store.ts'
 import { connect, Splitter, unreadBody, VerifyingStream } from './streams.ts'
 
@@ -15,13 +15,15 @@ const PEEK = 4 * MIB
 /** Object next to the segments that marks an unfinished upload and keeps what is needed to complete it. */
 const MARKER = 'upload.json'
 
-function uploadHeaders(options: WriteOptions): Record<string, string> {
-  return { ...metadataHeaders('Object', options.metadata), ...(options.contentType && { 'Content-Type': options.contentType }) }
+function uploadHeaders(store: SwiftStore, options: WriteOptions): Record<string, string> {
+  const defaults = metadataHeaders('Object', parseDefaults(store.options.getString('openstack.metadata.default', ''))), own = metadataHeaders('Object', options.metadata)
+  const replaced = new Set(Object.keys(own).map(k => k.toLowerCase()))
+  return { ...Object.fromEntries(Object.entries(defaults).filter(([k]) => !replaced.has(k.toLowerCase()))), ...own, ...(options.contentType && { 'Content-Type': options.contentType }) }
 }
 
 async function target(store: SwiftStore, file: PathRef, signal?: AbortSignal): Promise<ObjectPlace> {
   if (file.versionId !== undefined) throw new BackendError('unsupported', 'Previous versions cannot be changed', { path: file.path })
-  const place = await store.locate(file, signal)
+  const place = await store.locate(file, signal, true)
   if (!place.key) throw new BackendError('invalid-argument', 'Files can only be stored in a container', { path: file.path })
   return place
 }
@@ -66,8 +68,8 @@ export async function write(store: SwiftStore, multipart: MultipartFeature | und
 
 async function writeObject(store: SwiftStore, place: ObjectPlace, file: PathRef, source: Readable, options: WriteOptions, size: number | undefined): Promise<WriteResult> {
   const { signal } = options
-  const stale = options.exists !== false && await hasSegments(store, place.region, signal) ? await ownSegments(store, place, await inspectObject(store, place, signal), signal) : []
-  const { response, content, etag } = await put(store, place, source, size, md5Of(options), uploadHeaders(options), signal)
+  const stale = options.exists === false ? [] : await staleSegments(store, place, signal)
+  const { response, content, etag } = await put(store, place, source, size, md5Of(options), uploadHeaders(store, options), signal)
   await discardSegments(store, stale, signal)
   const modified = Date.parse(response.header('last-modified') ?? ''), version = response.header('x-object-version-id')
   return result(place, file, {
@@ -141,7 +143,7 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
       const container = await createSegmentsContainer(store, place, options.signal)
       const createdAt = Date.now()
       const id = segmentPrefix(place.key, options.size, createdAt)
-      const state = { container, headers: JSON.stringify(uploadHeaders(options)) }
+      const state = { container, headers: JSON.stringify(uploadHeaders(store, options)) }
       await mark(place.region, { id, state }, options.signal)
       return { id, file: result(place, file, {}).ref, createdAt, state }
     },
@@ -179,7 +181,7 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
       const headers = JSON.parse(upload.state!.headers ?? '{}') as Record<string, string>
       const sorted = [...parts].sort((a, b) => a.number - b.number)
       const size = requireAllParts(upload.id, sorted)
-      const stale = await ownSegments(store, place, await inspectObject(store, place, signal), signal)
+      const stale = await staleSegments(store, place, signal)
       const etags = sorted.map(p => p.etag)
       const joined = etags.every(e => e !== undefined) ? createHash('md5').update(etags.join('')).digest('hex') : undefined
       // The marker goes first: whatever still has one may be aborted, which deletes the segments.
@@ -190,10 +192,9 @@ export function createMultipart(store: SwiftStore): MultipartFeature | undefined
         etag = await putManifest(store, place, sorted.map(p => ({ path: `/${container}/${segmentName(upload.id, p.number)}`, size_bytes: p.size, ...(p.etag && { etag: p.etag }) })), { ...headers, etag: joined }, signal)
       } catch (e) {
         // The answer may have been lost after the server had done its work.
-        if (!uncertain(e) || signal?.aborted || !await consistsOf(store, place, upload, signal).catch(() => false)) {
-          await mark(place.region, upload, AbortSignal.timeout(10_000)).catch(reason => store.log.warn('An unfinished upload could not be marked', { reason: String(reason) }))
-          throw e
-        }
+        const done = uncertain(e) && await consistsOf(store, place, upload, AbortSignal.timeout(10_000)).catch(() => false)
+        if (!done) await mark(place.region, upload, AbortSignal.timeout(10_000)).catch(reason => store.log.warn('An unfinished upload could not be marked', { reason: String(reason) }))
+        if (!done || signal?.aborted) throw e
       }
       await discardSegments(store, stale, signal)
       return result(place, upload.file, {

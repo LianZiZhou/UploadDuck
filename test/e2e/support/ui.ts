@@ -7,7 +7,7 @@ const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 export const dialog = (page: Page, caption: string | RegExp): Locator => page.getByRole('dialog', { name: caption, exact: true })
 export const button = (scope: Page | Locator, label: string): Locator => scope.getByRole('button', { name: label, exact: true })
 /** Text box, combo box or spin box behind a label. */
-export const field = (scope: Page | Locator, label: string): Locator => scope.getByLabel(label, { exact: true }).first()
+export const field = (scope: Page | Locator, label: string): Locator => scope.getByLabel(new RegExp(`^${literal(label)}:?$`)).first()
 /** The input of a check box is covered by the drawn box, therefore the label is clicked. */
 export async function check(scope: Page | Locator, label: string, on = true): Promise<void> {
   const box = scope.locator('label.k-check').filter({ hasText: new RegExp(`^${literal(label)}$`) })
@@ -18,6 +18,8 @@ export async function check(scope: Page | Locator, label: string, on = true): Pr
 export async function select(box: Locator, label: string): Promise<void> {
   await box.click()
   await box.page().getByRole('option', { name: label, exact: true }).click()
+  // A new protocol changes the other fields as well, once the engine has answered.
+  await expect(box).toContainText(label)
 }
 /** Chooses commands from the menu bar by their ids, see src/shared/commands.ts. Labels work for generated submenus. */
 export async function menu(page: Page, title: string, ...path: string[]): Promise<void> {
@@ -38,6 +40,10 @@ export const path = (page: Page): Locator => page.locator('.ub-path input')
 /** Gives the file list the focus, as shortcuts are different in text boxes. */
 export const list = (page: Page): Locator => page.locator('.ub-list .k-list-scroll, .ub-list.k-list-scroll').first()
 export async function press(page: Page, keys: string): Promise<void> { await list(page).focus(); await page.keyboard.press(keys) }
+/** Presses keys that close the window, which is gone before they are released. */
+export async function closeWith(page: Page, keys: string): Promise<void> {
+  await Promise.all([page.waitForEvent('close'), page.keyboard.press(keys).catch(() => undefined)])
+}
 export const bookmark = (page: Page, name: string): Locator => page.locator('.ub-bookmarks .k-row').filter({ has: page.locator('b', { hasText: new RegExp(`^${literal(name)}( \\(connected\\))?$`) }) })
 
 export interface Login { protocol: string; port?: number; username?: string; password?: string; save?: boolean; path?: string }
@@ -71,6 +77,12 @@ export async function connected(page: Page, folder?: string): Promise<void> {
   if (folder) await expect(path(page)).toHaveValue(folder)
 }
 export const SFTP = 'SFTP (SSH File Transfer Protocol)'
+/** Connects to a server of `servers.sftp` whose key is not known yet. */
+export async function connectSftp(page: Page, server: { port: number }, password: string, folder?: string): Promise<void> {
+  await openConnection(page, { protocol: SFTP, port: server.port, username: 'duck', password, ...(folder && { path: folder }) })
+  await allowHostKey(page)
+  await connected(page, folder ?? '/')
+}
 
 // ---- transfers window
 /** Transfer with this name, latest first. */

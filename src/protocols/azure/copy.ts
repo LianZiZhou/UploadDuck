@@ -24,13 +24,14 @@ async function tagsOf(client: AzureClient, source: BlobName, properties: HttpRes
   return { 'x-ms-tags': childrenOf(child(tags, 'TagSet'), 'Tag').map(t => `${encodeURIComponent(textOf(t, 'Key') ?? '')}=${encodeURIComponent(textOf(t, 'Value') ?? '')}`).join('&') }
 }
 
-/** Server-side copy of a blob, version or snapshot with its properties, metadata and tags. */
-export async function copyBlob(client: AzureClient, source: BlobName, target: BlobName, o: CopyOptions = {}): Promise<void> {
+/** Server-side copy of a blob, version or snapshot with its properties, metadata and tags. Resolves with the ETag of what was copied. */
+export async function copyBlob(client: AzureClient, source: BlobName, target: BlobName, o: CopyOptions = {}): Promise<string | undefined> {
   if (source.container === target.container && source.key === target.key && source.versionId === undefined) throw new BackendError('conflict', 'A file cannot be copied onto itself', { path: `/${target.container}/${target.key}` })
   const properties = await client.head(source, o.signal)
   const type = properties.header('x-ms-blob-type') ?? 'BlockBlob', tier = properties.header('x-ms-access-tier')
+  const etag = properties.header('etag')
   const headers = {
-    ...(!o.overwrite && { 'if-none-match': '*' }), ...await tagsOf(client, source, properties, o.signal),
+    ...(etag && { 'x-ms-source-if-match': etag }), ...(!o.overwrite && { 'if-none-match': '*' }), ...await tagsOf(client, source, properties, o.signal),
     // Copies get the default tier of the account unless told otherwise. The service does not copy into the archive.
     ...(type === 'BlockBlob' && tier && tier !== 'Archive' && properties.header('x-ms-access-tier-inferred') !== 'true' && { 'x-ms-access-tier': tier }),
   }
@@ -66,6 +67,13 @@ export async function copyBlob(client: AzureClient, source: BlobName, target: Bl
     await client.send({ ...request, headers: { 'x-ms-blob-type': type, ...(type === 'PageBlob' && { 'x-ms-blob-content-length': '0' }) } })
     await run()
   }
+  return etag
+}
+
+/** Renames a file by copying it. The original is deleted when the copy is complete, unless it was changed meanwhile. */
+export async function moveBlob(client: AzureClient, source: BlobName, target: BlobName, o: CopyOptions = {}): Promise<void> {
+  const etag = await copyBlob(client, source, target, o)
+  await client.remove({ ...source, headers: { 'if-match': etag, 'x-ms-delete-snapshots': 'include' }, ...(o.signal && { signal: o.signal }) })
 }
 
 /** Waits for an asynchronous copy. Canceling also ends it on the server. */

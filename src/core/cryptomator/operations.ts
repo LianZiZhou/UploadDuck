@@ -95,9 +95,12 @@ export async function target<T>(vault: Vault, io: Io, ref: PathRef, options: OpO
     if (present && present.type !== 'file') throw new BackendError('conflict', undefined, { path: ref.path })
     if (present) await vault.repairLongName(io, slot, options)
     else if (slot.long) await vault.prepare(io, slot, options)
-    return store(await vault.content(io, { ...ref, type: 'file' }, options), slot)
+    const result = await store(await vault.content(io, { ...ref, type: 'file' }, options), slot)
+    await vault.confirm(io, ref.path, slot, options)
+    return result
   })
 }
+
 export function writeResult(vault: Vault, path: string, slot: Slot, result: WriteResult, size: number): WriteResult {
   const { ref, attributes } = result
   const { path: _, type: __, name: ___, attributes: clear, ...ids } = vault.fileItem(path, { ...ref, attributes }, slot)
@@ -112,11 +115,7 @@ export function write(vault: Vault, io: Io, ref: PathRef, source: Readable, opti
       const link = await vault.content(io, ref, options)
       return store(link, { path: link.path })
     }
-    return target(vault, io, ref, options, async (content, slot) => {
-      const result = await store(content, slot)
-      await vault.confirm(io, ref.path, slot, options)
-      return result
-    })
+    return target(vault, io, ref, options, store)
   })
 
   async function store(content: PathRef, slot: Slot): Promise<WriteResult> {
@@ -212,7 +211,8 @@ async function removeAll(vault: Vault, io: Io, items: PathRef[], run: DeleteFeat
   const report = (path: string) => { const item = finished.get(path); if (item) { finished.delete(path); options.onDeleted?.(item) } }
   const flush = async () => {
     if (!batch.length) return
-    try { await run(batch.splice(0), { ...signalOf(options), onDeleted: raw => report(raw.path) }) } finally { vault.forgetFolders() }
+    const refs = batch.splice(0)
+    try { await run(refs, { ...signalOf(options), onDeleted: raw => report(raw.path) }) } catch (e) { await vault.tidyNames(io, refs); throw e } finally { vault.forgetFolders() }
     for (const path of [...finished.keys()]) report(path)
   }
   for (const item of items) {
@@ -269,7 +269,8 @@ const namedInside = (slot: Slot) => slot.container !== undefined && slot.long !=
 /** Renames or moves inside one vault. Folders keep their id, so their contents stay where they are. */
 export function move(vault: Vault, io: Io, source: PathRef, to: PathRef, options: RelocateOptions = {}): Promise<RemoteItem> {
   return within(vault, source.path, async () => {
-    vault.renew()
+    // In a folder that is gone, the entry would be out of reach under both names.
+    vault.forgetFolders()
     const entry = await vault.get(io, source.path, source.type, options)
     const slot = await vault.slot(io, to.path, entry.type, options)
     if (entryPath(slot) !== entryPath(entry.slot)) {
@@ -309,6 +310,7 @@ async function relocate(vault: Vault, io: Io, source: PathRef, { slot: from, typ
     throw e
   }
 }
+
 /** Copies inside one vault without decrypting the contents. Folders are copied with everything below them. */
 export function copy(vault: Vault, io: Io, source: PathRef, to: PathRef, options: RelocateOptions = {}): Promise<RemoteItem> {
   return within(vault, source.path, async () => {

@@ -1,9 +1,11 @@
 import type { ElectronApplication, Page } from '@playwright/test'
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
-import { buildApp, calls, launch, ready, startAgain } from './support/app.ts'
+import { buildApp, calls, electronPath, environment, launch, ready, removeApp, startAgain } from './support/app.ts'
 
 // The real main process, preload script and page bridge in Electron, with a small engine and page from ./support.
 let dir: string, home: string
@@ -31,7 +33,7 @@ beforeAll(async () => {
   await writeFile(join(home, 'preferences.json'), '{"application.language":"de"}')
   await start()
 }, 90_000)
-afterAll(async () => { if (running) await app.close() })
+afterAll(async () => { if (running) await app.close(); await removeApp(dir) }, 40_000)
 
 test('the page gets its window, its language and an engine port', async () => {
   expect(await value(page, 'shell', 'window.params')).toEqual({ kind: 'browser', id: 'browser-1', params: {} })
@@ -139,6 +141,72 @@ test('a second start hands its files and addresses to the running application', 
   await close(next)
 }, 60_000)
 
+test('links cannot smuggle in control characters', async () => {
+  const boxes = async () => (await calls(app)).filter(c => c[0] === 'showMessageBox').length
+  const before = await boxes(), windows = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)
+  await startAgain(dir, home, ['ftp://u%0d%0aDELE%20x@files.example.net/'])
+  await vi.waitFor(async () => expect(await boxes()).toBe(before + 1), 5000)
+  expect(await events(page, 'open-host')).toHaveLength(1)
+  expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(windows)
+})
+
+test('no process works in the folder the application was started from', async () => {
+  const folder = process.platform === 'win32' ? process.env.SystemRoot!.toLowerCase() : '/'
+  expect((await app.evaluate(() => process.cwd())).toLowerCase()).toBe(folder)
+  expect((await control(page, 'cwd') as string).toLowerCase()).toBe(folder)
+})
+
+test('downloaded programs are shown, not started', async () => {
+  const folder = join(home, 'setup')
+  await mkdir(folder)
+  for (const f of ['setup.exe', 'letter.txt', 'tool.command']) await writeFile(join(home, f), '')
+  const before = (await calls(app)).length
+  for (const f of ['setup.exe', 'letter.txt', 'setup']) await value(page, 'shell', 'shell.openPath', join(home, f))
+  const separator = process.platform === 'win32' ? '\\' : '/'
+  const program = process.platform === 'win32' ? [['showItemInFolder', join(home, 'setup.exe')]] : [[expect.any(String), join(home, 'setup.exe')]]
+  expect((await calls(app)).slice(before)).toEqual([...program, ['openPath', join(home, 'letter.txt')], ['openPath', folder + separator]])
+  if (process.platform !== 'darwin') expect((await attempt(page, 'shell', 'shell.quickLook', join(home, 'letter.txt'))).error).toMatchObject({ code: 'unsupported' })
+})
+
+test.runIf(process.platform === 'win32')('the number of transfers appears on the task bar button when wanted', async () => {
+  await app.evaluate(({ BrowserWindow }) => {
+    const log = (globalThis as unknown as { calls: unknown[][] }).calls
+    for (const w of BrowserWindow.getAllWindows()) w.setOverlayIcon = (image, text) => { log.push(['setOverlayIcon', image?.isEmpty(), text]) }
+  })
+  const overlays = async () => (await calls(app)).filter(c => c[0] === 'setOverlayIcon').map(c => c.slice(1))
+  await control(page, 'platform', 'setProgress', 0.5, 2)
+  expect((await overlays()).filter(o => o[1])).toEqual([])
+  await value(page, 'engine', 'prefs.set', 'queue.dock.badge', 'true')
+  await vi.waitFor(async () => { await control(page, 'platform', 'setProgress', 0.5, 12); expect((await overlays()).at(-1)).toEqual([false, '12 active transfers']) })
+  await control(page, 'platform', 'setProgress', undefined, 0)
+  expect((await overlays()).at(-1)![1]).toBe('')
+})
+
+test('a page that crashes is loaded again once; stuck pages can be closed', async () => {
+  const boxes = async () => (await calls(app)).filter(c => c[0] === 'showMessageBox').map(c => (c[1] as { message: string }).message)
+  const transfers = await open('transfers')
+  const crash = () => app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')!.webContents.forcefullyCrashRenderer() })
+  const isOpen = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(w => w.getTitle() === 'Übertragungen'))
+  void transfers
+  const loaded = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')?.webContents.executeJavaScript('document.body.dataset.ready ?? ""').catch(() => ''))
+  await crash()
+  await vi.waitFor(async () => expect(await loaded()).toMatch(/^transfers-/), 5000)
+  await crash()
+  await vi.waitFor(async () => expect(await isOpen()).toBe(false), 5000)
+  expect(await boxes()).toContain('A window was closed because it stopped working twice.')
+
+  await open('transfers')
+  const hang = (response: number) => app.evaluate(({ BrowserWindow, dialog }, answer) => {
+    const { showMessageBox } = dialog
+    dialog.showMessageBox = (async () => { dialog.showMessageBox = showMessageBox; return { response: answer, checkboxChecked: false } }) as never
+    BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')!.emit('unresponsive')
+  }, response)
+  await hang(0)
+  expect(await isOpen()).toBe(true)
+  await hang(1)
+  await vi.waitFor(async () => expect(await isOpen()).toBe(false))
+})
+
 test('platform services for the engine', async () => {
   const secret = 'pässwörd'
   const cipher = await control(page, 'platform', 'encrypt', secret) as string
@@ -203,32 +271,50 @@ test('printing renders the document without scripts', async () => {
 test('after a crash of the engine calls fail clearly, connections are reported closed and work goes on', async () => {
   await value(page, 'engine', 'browser.connect', 'browser-1', { uuid: 'u', protocol: 'sftp', hostname: 'h', port: 22 })
   await vi.waitFor(async () => expect(await events(page, 'browser.state')).toHaveLength(1))
+  const boxes = async () => (await calls(app)).filter(c => c[0] === 'showMessageBox' && /background process/.test((c[1] as { message: string }).message))
   const waiting = attempt(page, 'engine', 'browser.search', 'browser-1', {}, 'x')
   await control(page, 'crash')
   expect((await waiting).error).toMatchObject({ code: 'connection-lost' })
   // Waits for the new process.
   expect(await control(page, 'calls')).toEqual([])
   expect(await events(page, 'browser.closed')).toMatchObject([{ browser: 'browser-1', error: { code: 'connection-lost' } }])
+  // Tells the windows to read again what they have from the ended process.
+  expect(await events(page, 'engine.restarted')).toEqual([null])
   await control(page, 'emit', 'log', { kind: 'info', line: 'after' })
   await vi.waitFor(async () => expect(await events(page, 'log')).toEqual([{ kind: 'info', line: 'after' }]))
-  await vi.waitFor(async () => expect((await calls(app)).filter(c => c[0] === 'showMessageBox')).toHaveLength(1))
+  await vi.waitFor(async () => expect(await boxes()).toHaveLength(1))
 })
 
 test('an engine that cannot start is reported and started again when the user wants it', async () => {
   const boxes = async () => (await calls(app)).filter(c => c[0] === 'showMessageBox').map(c => c[1] as { detail: string; buttons: string[] })
-  const before = (await boxes()).length
+  const before = (await boxes()).length, restarts = (await events(page, 'engine.restarted')).length
   await writeFile(join(home, 'fail-once.txt'), '')
   await control(page, 'crash')
   await vi.waitFor(async () => expect((await boxes()).slice(before)).toContainEqual(expect.objectContaining({ detail: 'Folder is locked', buttons: ['Try Again', 'Exit'] })), 5000)
   // The test answers `Try Again`.
   await vi.waitFor(async () => expect((await attempt(page, 'engine', 'browser.command', 'x', '["calls"]', {})).value).toEqual([]), 5000)
+  // Once for the process that could not start and once for the one after it.
+  expect(await events(page, 'engine.restarted')).toHaveLength(restarts + 2)
 })
+
+test('an engine that always ends during its start is not started for ever', async () => {
+  const boxes = async () => (await calls(app)).filter(c => c[0] === 'showMessageBox').map(c => (c[1] as { message: string }).message)
+  const failed = async () => (await boxes()).filter(m => m === 'The background process cannot be started.').length
+  const before = await failed()
+  await writeFile(join(home, 'crash-early.txt'), '3')
+  await control(page, 'crash')
+  await vi.waitFor(async () => expect(await failed()).toBe(before + 1), 10_000)
+  // The test answers `Try Again`.
+  await vi.waitFor(async () => expect((await attempt(page, 'engine', 'browser.command', 'x', '["calls"]', {})).value).toEqual([]), 5000)
+}, 20_000)
 
 test('a reloaded page gets a new port', async () => {
   await page.reload()
   await ready(page)
   expect(await control(page, 'init')).toMatchObject({ version: '9.8.7' })
   expect(await value(page, 'shell', 'window.params')).toMatchObject({ id: 'browser-1' })
+  // The engine is still the same.
+  expect(await events(page, 'engine.restarted')).toEqual([])
 })
 
 test('quitting stops the engine in order; windows return with their size and do not grow', async () => {
@@ -252,3 +338,35 @@ test('quitting stops the engine in order; windows return with their size and do 
     expect(await quit()).toEqual(saved)
   }
 }, 60_000)
+
+test('a second start while the first one is ending is not lost', async () => {
+  const pids = async () => (await readFile(join(home, 'starts.txt'), 'utf8')).trim().split('\n')
+  await start()
+  const file = join(home, 'late.txt')
+  await writeFile(file, 'x')
+  await writeFile(join(home, 'slow-shutdown.txt'), '')
+  const child = app.process(), before = (await pids()).length
+  const ended = new Promise(done => child.once('exit', done))
+  await value(page, 'shell', 'app.quit').catch(() => {})
+  running = false
+  await vi.waitFor(() => expect(existsSync(join(home, 'slow-shutdown.txt'))).toBe(false))
+  await startAgain(dir, home, [file])
+  await ended
+  try {
+    await vi.waitFor(async () => expect(await readFile(join(home, 'notes.txt'), 'utf8')).toContain(JSON.stringify(file)), { timeout: 20_000, interval: 200 })
+  } finally { for (const pid of (await pids()).slice(before)) try { process.kill(Number(pid)) } catch { /* ended by itself */ } }
+}, 60_000)
+
+test('an engine that hangs does not keep the application from ending', async () => {
+  await start()
+  await control(page, 'hang')
+  const child = app.process(), from = Date.now()
+  await Promise.all([new Promise(done => child.once('exit', done)), value(page, 'shell', 'app.quit').catch(() => {})])
+  running = false
+  expect(Date.now() - from).toBeLessThan(15_000)
+}, 30_000)
+
+test('a data folder that cannot be used is reported instead of ending without a word', async () => {
+  const failure = await promisify(execFile)(electronPath, [dir], { env: environment(join(home, 'late.txt', 'below a file')), timeout: 30_000 }).catch((e: { code: number; stderr: string }) => e)
+  expect(failure).toMatchObject({ code: 1, stderr: expect.stringContaining('UploadDuck cannot be started.') as string })
+}, 40_000)

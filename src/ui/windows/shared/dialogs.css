@@ -4,7 +4,7 @@
 .ud-text { white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
 .ud-mono { font-family: 'Courier New', monospace; overflow-wrap: anywhere; user-select: text; }
 .ud-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; width: 100%; }
-.ud-footer-left { margin-right: auto; }
+.ud-footer-left { margin-inline-end: auto; }
 .ud-row { display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; }
 .ud-row > .ud-grow { flex: 1 1 0; min-width: 0; }
 .ud-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
@@ -14,4 +14,4 @@
 .ud-alert { appearance: none; border: 0; padding: 0; background: none; line-height: 0; cursor: pointer; }
 /* Value that the user has not entered. */
 .ud-suggested > input { font-style: italic; }
-.ud-cell { display: inline-flex; align-items: center; gap: 3px; vertical-align: top; }
+.ud-cell { display: inline-flex; align-items: center; gap: 3px; max-width: 100%; vertical-align: top; }

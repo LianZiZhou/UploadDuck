@@ -17,6 +17,8 @@ export interface AgentKey {
 
 const REQUEST_IDENTITIES = 11, IDENTITIES_ANSWER = 12, SIGN_REQUEST = 13, SIGN_RESPONSE = 14
 const SHA2_FLAGS: Record<string, number> = { 'rsa-sha2-256': 2, 'rsa-sha2-512': 4 }
+/** Limit of OpenSSH. */
+const MAX_REPLY = 256 * 1024
 const OPENSSH_PIPE = '\\\\.\\pipe\\openssh-ssh-agent'
 
 /** Keys of all agents that can be reached. `identityAgent` is the directive of `ssh_config`. */
@@ -75,7 +77,9 @@ function exchange(path: string, message: Buffer, signal?: AbortSignal): Promise<
       let received = Buffer.alloc(0)
       stream.on('data', (chunk: Buffer) => {
         received = Buffer.concat([received, chunk])
-        if (received.length >= 4 && received.length >= 4 + received.readUInt32BE()) finish(undefined, received.subarray(4, 4 + received.readUInt32BE()))
+        const length = received.length < 4 ? undefined : received.readUInt32BE()
+        if (length !== undefined && length > MAX_REPLY) finish(new BackendError('interoperability', 'The SSH agent sent an invalid answer'))
+        else if (length !== undefined && received.length >= 4 + length) finish(undefined, received.subarray(4, 4 + length))
       })
       stream.on('close', () => finish(undefined))
       stream.write(string(message))

@@ -15,7 +15,7 @@ export function systemApps(temp: string, platform: NodeJS.Platform = process.pla
   return platform === 'win32' ? windowsApps(temp) : platform === 'darwin' ? macApps() : linuxApps()
 }
 
-const INTERPRETERS = /^(wscript|cscript|cmd|powershell|pwsh|mshta|regedit|reg|msiexec|rundll32|hh|control|mmc|javaw?|pyw?|pythonw?[\d.]*|node|perl|ruby|php|bash|sh|wsl|wine|terminal|iterm2?|jar launcher|jarlauncher)(\.exe|\.app)?$/i
+const INTERPRETERS = /^(wscript|cscript|cmd|powershell(_ise)?|pwsh(-preview)?|mshta|regedit|reg|msiexec|rundll32|hh|control|mmc|installutil|java(w|ws)?|pyw?|pythonw?[\d.]*|node|deno|bun|w?perl[\d.]*|rubyw?|php(-win|-cgi)?|rscript|luaw?[\d.]*|(tcl|wi)sh[\d.]*t?|autohotkey.*|autoit3.*|(ba|da|z|k|fi)?sh|git-(bash|cmd)|mintty|wsl|wslhost|wine(-stable|64)?|terminal|iterm2?|script runner|automator application stub|jar launcher|jarlauncher)(\.exe|\.app)?$/i
 /** The registered application of scripts often runs them. A file from a server must never be executed by "Edit". */
 export function isInterpreter(app: EditorApp): boolean {
   return INTERPRETERS.test(programOf(app))

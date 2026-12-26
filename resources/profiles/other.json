@@ -42,6 +42,13 @@
     "help": "https://sftptogo.com/docs/how-to-connect/connect-using-ftps"
   },
   {
+    "protocol": "sftp",
+    "vendor": "kerberos",
+    "description": "SFTP (Kerberos Authentication)",
+    "kerberosConfigurable": true,
+    "help": "https://docs.cyberduck.io/protocols/sftp/#kerberos-gssapi-authentication"
+  },
+  {
     "protocol": "smb",
     "vendor": "no-encryption",
     "description": "SMB (No Encryption)",

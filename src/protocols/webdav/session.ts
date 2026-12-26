@@ -6,6 +6,8 @@ import type {
   RemoteItem, SessionContext, SessionFeatures, TlsOptions, UrlEntry, WriteOptions, WriteResult,
 } from '../../core/contracts/index.ts'
 import { BackendError, isCanceled, toBackendError } from '../../core/errors.ts'
+import { createInitiator, ticketStatus } from '../../core/kerberos/index.ts'
+import type { Initiator } from '../../core/kerberos/index.ts'
 import { HttpClient, rangeHeader, redact } from '../../core/net/http.ts'
 import type { HeaderMap, HttpRequest, HttpResponse, OutgoingRequest } from '../../core/net/http.ts'
 import { child, childrenOf, escapeXml, parseXml, textOf } from '../../core/net/xml.ts'
@@ -54,6 +56,13 @@ interface HeldLock { token: string; /** Epoch ms. */ renewAt: number }
 
 const XML_TYPE = { 'content-type': 'application/xml; charset=utf-8' }
 const REDIRECTS = [301, 302, 303, 307, 308]
+/** Ways to write the target of MOVE and COPY, in the order in which they are tried. */
+const ADDRESSES: ((url: URL) => string)[] = [
+  url => url.href,
+  // Behind a proxy that ends TLS, Apache httpd takes an address with `https` for another server.
+  url => url.href.replace(/^https:/, 'http:'),
+  url => url.pathname,
+]
 /** Answers of servers that do not store parts of a file. */
 const NO_RANGES = [400, 405, 415, 416, 501]
 /** Uploads up to this size are kept in memory, so that they can be repeated after a challenge or a redirect. */
@@ -90,6 +99,10 @@ export class WebDavSession extends BaseSession {
   #ntlm: NtlmTransport | undefined
   #certificate: Pick<TlsOptions, 'pfx' | 'passphrase'> = {}
   #loggedIn = false
+  /** The Kerberos ticket is of no use for this server. */
+  #ticketRefused = false
+  /** Ends the wait for a KDC during the login. */
+  #loginSignal: AbortSignal | undefined
   #closed = false
   #capabilities: DavCapabilities = { classes: new Set(), methods: new Set(), server: '', microsoft: false }
   #features: SessionFeatures | undefined
@@ -99,8 +112,8 @@ export class WebDavSession extends BaseSession {
   #expectContinue: boolean
   /** Whether `Content-Range` works for uploads, once asked for. */
   #appendable: Promise<boolean> | undefined
-  /** The server only accepts paths as target of MOVE and COPY. */
-  #pathsOnly = false
+  /** Index in `ADDRESSES` of the form the server accepts, once known. */
+  #address: number | undefined
   readonly #locks = new Map<string, HeldLock>()
 
   constructor(host: Host, descriptor: ProtocolDescriptor, context: SessionContext) {
@@ -147,13 +160,52 @@ export class WebDavSession extends BaseSession {
     // Without a user name the server is asked first: it may not require a login at all.
     const complete = (c: Credentials) => c.anonymous === true || !c.username || c.password !== undefined
     const encoding = this.context.options.getString('http.credentials.encoding', 'UTF-8')
+    if (await this.#loginWithTicket(encoding, signal)) return
     await this.authenticate(this.loginPrompt, complete, async c => {
-      try { await this.start(c, this.createAuth(c, encoding), signal) } catch (e) {
+      try {
+        await this.start(c, this.createAuth(c, encoding), signal).catch((e: unknown) => {
+          if (toBackendError(e).code !== 'login-failure' || !(this.#auth instanceof HttpAuth) || !this.#auth.usesTicket) throw e
+          // The server has not seen the password yet.
+          this.#ticketRefused = true
+          return this.start(c, this.createAuth(c, encoding), signal)
+        })
+      } catch (e) {
         if (toBackendError(e).code !== 'login-failure' || c.anonymous || !/[^\x00-\x7f]/.test(`${c.username}${c.password}`)) throw e
         // Few servers tell which character set they expect.
         await this.start(c, this.createAuth(c, /^utf-?8$/i.test(encoding) ? 'ISO-8859-1' : 'UTF-8'), signal)
       }
     })
+  }
+  /** Asks the server before the user when there is a ticket but no saved password. Nothing that is saved gets lost if it fails. */
+  async #loginWithTicket(encoding: string, signal?: AbortSignal): Promise<boolean> {
+    const { login } = this.context
+    if (!await this.#hasTicket(this.host.hostname)) return false
+    const credentials = await login.stored(this.host, this.descriptor)
+    if (credentials.anonymous || credentials.password !== undefined) return false
+    try { await this.start(credentials, this.createAuth(credentials, encoding), signal) } catch (e) {
+      if (toBackendError(e).code !== 'login-failure') throw e
+      this.#ticketRefused = true
+      return false
+    }
+    await login.succeeded(this.host, this.descriptor, credentials)
+    return true
+  }
+  async #hasTicket(hostname: string): Promise<boolean> {
+    return !this.#ticketRefused && this.context.options.getBoolean('webdav.negotiate.enable', true) && (await ticketStatus(`HTTP@${hostname}`, { log: this.context.log })).usable
+  }
+  async #kerberos(hostname: string): Promise<Initiator | undefined> {
+    if (!await this.#hasTicket(hostname)) return undefined
+    const { log, transcript } = this.context
+    try {
+      const initiator = await createInitiator(`HTTP@${hostname}`, { log, spnego: true, ...(!this.#loggedIn && withSignal(this.#loginSignal)) })
+      if (!this.#loggedIn) transcript('info', `Trying the Kerberos ticket of ${initiator.user}`)
+      return initiator
+    } catch (e) {
+      // Other methods may be possible for the login, but not in the middle of a session.
+      if (this.#loggedIn || isCanceled(e)) throw e
+      transcript('info', toBackendError(e).message)
+      return undefined
+    }
   }
   protected createAuth(credentials: Credentials, encoding: string): DavAuth {
     const { options } = this.context
@@ -162,6 +214,7 @@ export class WebDavSession extends BaseSession {
       preemptive: options.getBoolean('webdav.basic.preemptive', this.#origin.protocol === 'https:'),
       encoding,
       confirmInsecure: () => this.#confirmInsecure(),
+      ...(!credentials.anonymous && { kerberos: hostname => this.#kerberos(hostname) }),
     })
   }
   /** Begins a connection with the given login and verifies it with `probe`. */
@@ -170,6 +223,7 @@ export class WebDavSession extends BaseSession {
     this.#credentials = credentials
     this.#auth = auth
     this.#loggedIn = false
+    this.#loginSignal = signal
     for (;;) {
       await this.#loadCertificate(credentials)
       try { await this.probe(signal); break } catch (e) {
@@ -229,8 +283,8 @@ export class WebDavSession extends BaseSession {
     if (response.status !== 401) return davError(response, body, { path })
     // Some servers answer 401 instead of 403 to users without permission.
     if (this.#loggedIn) return new BackendError('access-denied', 'The server denied access to this item', { path, status: 401 })
-    const { username, anonymous } = this.#credentials
-    return new BackendError('login-failure', username && !anonymous ? 'The server rejected the user name or password.' : 'The server requires a user name and password.', { status: 401 })
+    const { username, password, anonymous } = this.#credentials
+    return new BackendError('login-failure', username && password !== undefined && !anonymous ? 'The server rejected the user name or password.' : 'The server requires a user name and password.', { status: 401 })
   }
 
   // ---- extension points: items
@@ -313,6 +367,7 @@ export class WebDavSession extends BaseSession {
       this.#client ??= new HttpClient({ ...this.#clientOptions(), onUnauthorized: async r => this.#trusted(r.url) && await this.onUnauthorized(r) })
       try {
         const response = await this.#client.request(resolved)
+        try { this.#auth?.verify?.(response) } catch (e) { response.body.destroy(); throw e }
         if (response.ok) this.#auth?.accepted?.(response)
         return response
       } catch (e) {
@@ -371,6 +426,13 @@ export class WebDavSession extends BaseSession {
     const resources = await collect(readMultistatus(response, signal))
     await checkMembers([resources], { path: ref.path })
     const failed = resources.flatMap(r => r.failed)
+    const answered = resources.flatMap(r => [...r.properties, ...r.failed])
+    // Apache Tomcat only stores the last property of each namespace, and only mentions that one.
+    const isMissing = (p: PropertyName) => !answered.some(a => a.name === p.name && (a.ns === p.ns || a.ns === ''))
+    if (!failed.length && set.length + remove.length > 1) {
+      for (const p of set.filter(isMissing)) failed.push(...await this.proppatch(ref, [p], [], signal))
+      for (const p of remove.filter(isMissing)) failed.push(...await this.proppatch(ref, [], [p], signal))
+    }
     // 424 marks properties that were only skipped because of the others.
     return failed.sort((a, b) => Number(a.status === 424) - Number(b.status === 424))
   }
@@ -414,9 +476,9 @@ export class WebDavSession extends BaseSession {
     }
   }
   /** Sends a change that must not simply be repeated. `check` finds out whether the server has carried it out without us getting the answer. */
-  async #change(request: HttpRequest, check: () => Promise<boolean>): Promise<void> {
+  async #change(request: HttpRequest, check: () => Promise<boolean>, retries = this.context.options.getNumber('connection.retry', 1)): Promise<void> {
     const response = await runOnce<HttpResponse | 'done'>(() => this.request({ ...request, retries: 0 }), async () => await check() ? 'done' : undefined, {
-      retries: this.context.options.getNumber('connection.retry', 1), ...withSignal(request.signal),
+      retries, ...withSignal(request.signal),
     })
     if (response === 'done') return
     // 207 lists what could not be processed.
@@ -591,20 +653,33 @@ export class WebDavSession extends BaseSession {
   }
   async #relocate(method: 'MOVE' | 'COPY', source: PathRef, to: PathRef, overwrite: boolean, signal?: AbortSignal): Promise<void> {
     const move = method === 'MOVE', destination = this.urlFor(to)
-    const send = (pathsOnly: boolean) => this.#change({
+    const send = (address: (url: URL) => string, retries?: number) => this.#change({
       method, url: this.urlFor(source), ...withSignal(signal),
       headers: {
-        destination: pathsOnly ? destination.pathname : destination.href, overwrite: overwrite ? 'T' : 'F', ...(isFolder(source) && { depth: 'infinity' }),
-        ...this.#lockHeader(source, move ? [source, to] : [to], pathsOnly),
+        destination: address(destination), overwrite: overwrite ? 'T' : 'F', ...(isFolder(source) && { depth: 'infinity' }),
+        ...this.#lockHeader(source, move ? [source, to] : [to], address),
       },
-    }, async () => move && !await this.#exists(source, signal) && await this.#exists(to, signal))
-    try { await send(this.#pathsOnly) } catch (e) {
-      if (toBackendError(e).status !== 502 || this.#pathsOnly) throw e
-      // A server behind a proxy that terminates TLS does not recognise its own address.
-      await send(true)
-      this.#pathsOnly = true
-    }
+    }, async () => move && !await this.#exists(source, signal) && await this.#exists(to, signal), retries)
+    if (this.#address !== undefined) await send(ADDRESSES[this.#address]!)
+    else this.#address = await this.#findAddress(destination, send)
     if (move) this.#forget(source.path)
+  }
+  /** Tries the forms of an address until the server takes one for its own. */
+  async #findAddress(url: URL, send: (address: (url: URL) => string, retries: number) => Promise<void>): Promise<number> {
+    const refusals: BackendError[] = []
+    for (const [i, address] of ADDRESSES.entries()) {
+      if (i && address(url) === ADDRESSES[i - 1]!(url)) continue
+      // Asking again would not change the answer to a wrong address.
+      try { await send(address, 0); return i } catch (e) {
+        const error = toBackendError(e)
+        // 502 stands for the address of another server. A path alone can also be a bad request.
+        if (error.status !== 502 && !(refusals.length && error.status === 400)) throw e
+        refusals.push(error)
+      }
+    }
+    // The proxy itself may have lost the server.
+    if (refusals.every(e => e.status === 502)) throw refusals[0]!
+    throw new BackendError('unsupported', 'The server does not recognise its own address. The proxy in front of it has to adapt the Destination header.', { status: 502, cause: refusals[0] })
   }
   /**
    * Renames an item to a similar name that exists. On a case-insensitive server that is the item itself: it refuses, or
@@ -698,6 +773,8 @@ export class WebDavSession extends BaseSession {
   protected async open(signal?: AbortSignal): Promise<void> {
     this.#closed = false
     this.#features = undefined
+    // The user may have a new ticket by now.
+    this.#ticketRefused = false
     await this.login(signal)
     await this.detect(signal)
   }
@@ -799,12 +876,12 @@ export class WebDavSession extends BaseSession {
   /** Token of the lock this session holds on an item. */
   protected heldLock(ref: PathRef): string | undefined { return this.#locks.get(ref.path)?.token }
   /** `If` header for a request to `item` that changes `changed` with everything in them. */
-  #lockHeader(item: PathRef, changed: PathRef[], pathsOnly = false): { if?: string } {
+  #lockHeader(item: PathRef, changed: PathRef[], address = ADDRESSES[0]!): { if?: string } {
     const held = [...this.#locks].filter(([path]) => changed.some(r => r.path === path || isDescendant(path, r.path)))
     // More servers understand the short form.
     if (!held.length) return {}
     if (held.length === 1 && held[0]![0] === item.path) return this.#itemLock(item)
-    return { if: held.map(([path, { token }]) => { const { href, pathname } = this.urlFor({ path, type: 'file' }); return `<${pathsOnly ? pathname : href}> (<${token}>)` }).join(' ') }
+    return { if: held.map(([path, { token }]) => `<${address(this.urlFor({ path, type: 'file' }))}> (<${token}>)`).join(' ') }
   }
   /** Drops what was known about an item that is gone. */
   #forget(path: string): void {

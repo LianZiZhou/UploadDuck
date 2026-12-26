@@ -10,8 +10,10 @@ import { serveRpc } from '../shared/rpc.ts'
 import { mainPort } from './ports.ts'
 
 const SHUTDOWN_TIMEOUT = 10_000
-/** A process that ends this often within a minute has a permanent problem. */
+/** A process that ends this often within a minute, or before it is ready, has a permanent problem. */
 const MAX_CRASHES = 3
+/** Windows needs a moment to end a process. */
+const KILL_TIMEOUT = 2000
 
 export interface EngineProcess {
   /** Channel of the main process itself. Calls wait while the engine starts. */
@@ -40,6 +42,8 @@ export function startEngine(options: EngineProcessOptions): EngineProcess {
   const { log } = options
   const main = reconnectingClient<EngineMethods, EngineEvents>()
   const crashes: number[] = []
+  /** Processes in a row that ended before they were ready. */
+  let stillborn = 0
   let child: UtilityProcess | undefined
   let failure: SerializedError | undefined
   let stopping = false
@@ -55,8 +59,13 @@ export function startEngine(options: EngineProcessOptions): EngineProcess {
     failure = undefined
     const process = child = utilityProcess.fork(options.module, [], { serviceName: 'UploadDuck Engine', stdio: 'pipe' })
     for (const stream of [process.stdout, process.stderr]) stream?.on('data', (data: Buffer) => log.warn(`engine: ${data.toString().trimEnd()}`))
-    // The process stays alive after a failed start but serves nothing.
-    process.on('message', (reply: EngineReply) => { if (reply.type === 'failed') { failure = reply.error; process.kill() } })
+    stillborn++
+    process.on('message', (reply: EngineReply) => {
+      if (reply.type === 'ready') { stillborn = 0; return }
+      // It stays alive after a failed start but serves nothing.
+      failure = reply.error
+      process.kill()
+    })
     process.once('exit', code => { if (child === process) ended(code) })
     const { port1, port2 } = new MessageChannelMain()
     serveRpc(mainPort(port2), options.platform)
@@ -73,7 +82,7 @@ export function startEngine(options: EngineProcessOptions): EngineProcess {
     log.error('Engine process ended', { code, reason: failure?.message })
     const error = failure ?? new BackendError('connection-lost', 'The background process stopped unexpectedly. Its connections are closed.').toJSON()
     // An engine that reports why it cannot start will not start the next time either.
-    if (!failure && crashes.filter(t => now - t < 60_000).length < MAX_CRASHES) {
+    if (!failure && stillborn < MAX_CRASHES && crashes.filter(t => now - t < 60_000).length < MAX_CRASHES) {
       options.onLost(error)
       start()
       options.onRestarted()
@@ -84,6 +93,7 @@ export function startEngine(options: EngineProcessOptions): EngineProcess {
     void options.onFailed(error).then(again => {
       if (!again || stopping) return
       crashes.length = 0
+      stillborn = 0
       start()
       options.onRestarted()
     })
@@ -101,11 +111,16 @@ export function startEngine(options: EngineProcessOptions): EngineProcess {
       const process = child
       if (!process) return
       const exited = new Promise<void>(resolve => { process.once('exit', () => resolve()) })
-      const timer = Promise.withResolvers<void>()
-      const timeout = setTimeout(() => { log.warn('Engine did not finish in time'); timer.resolve() }, SHUTDOWN_TIMEOUT)
-      await Promise.race([main.client.call('engine.shutdown').catch((e: Error) => log.warn('Engine shutdown failed', { message: e.message })), exited, timer.promise])
-      clearTimeout(timeout)
-      if (child) { process.kill(); await exited }
+      const finished = main.client.call('engine.shutdown').catch((e: Error) => log.warn('Engine shutdown failed', { message: e.message }))
+      if (!await within(SHUTDOWN_TIMEOUT, finished, exited)) log.warn('Engine did not finish in time')
+      if (child) { process.kill(); await within(KILL_TIMEOUT, exited) }
     },
   }
+}
+
+/** Whether one of the promises was settled in time. */
+async function within(ms: number, ...promises: Promise<unknown>[]): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<false>(resolve => { timer = setTimeout(resolve, ms, false) })
+  try { return await Promise.race([...promises.map(p => p.then(() => true)), late]) } finally { clearTimeout(timer) }
 }

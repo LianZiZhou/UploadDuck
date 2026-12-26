@@ -54,7 +54,8 @@ export function readSettings(o: OptionReader, direction: 'download' | 'upload', 
 
 /** Access control, storage class, encryption and metadata that the preferences prescribe for new files of a protocol. */
 export function defaultAttributes(o: OptionReader, protocol: string, features: SessionFeatures): WriteAttributes {
-  const value = (...names: string[]) => names.map(n => o.get(`${protocol}.${n}`)?.trim()).find(Boolean)
+  const prefixes = protocol === 'swift' ? ['openstack', 'swift'] : [protocol]
+  const value = (...names: string[]) => prefixes.flatMap(p => names.map(n => o.get(`${p}.${n}`)?.trim())).find(Boolean)
   const canned = features.acl && value('default.acl', 'acl.default')
   const storageClass = features.storageClass && value('default.storageclass', 'storageclass')
   const encryption = features.encryption && parseEncryption(value('default.encryption', 'encryption.algorithm'))

@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import type { ExistsAction, RemoteItem, SyncAction, TransferRequest, TransferSnapshot } from '../contracts/index.ts'
+import type { ExistsAction, PathRef, RemoteItem, SyncAction, TransferRequest, TransferSnapshot } from '../contracts/index.ts'
 import { BackendError } from '../errors.ts'
 import { Mutex, mapLimit } from '../util/async.ts'
 import { basename, dirname, isFolder, normalizePath, refOf } from '../util/paths.ts'
@@ -15,7 +15,7 @@ import type { Journal } from './journal.ts'
 import { DigestSet } from './journal.ts'
 import { DownloadMarks, originUrl } from './marks.ts'
 import type { Facts, TransferDeps, Unit } from './model.ts'
-import { covered, factsOf } from './model.ts'
+import { covered, factsOf, inFolder, parentId } from './model.ts'
 import type { Progress } from './progress.ts'
 import { overview } from './prompts.ts'
 import type { Run } from './run.ts'
@@ -114,7 +114,7 @@ async function transferTree(run: Run, x: Execution, finished: Spool<FinishedFold
   const { request, workers, progress } = run
   const bulk = await attempt(run, () => bulkSides(run))
   run.bulk = bulk.length > 0
-  const parents = new Map<string, Promise<void>>(), targets = separateTargets(run)
+  const parents = new Map<string, Promise<PathRef>>(), targets = separateTargets(run)
   const found = await mapLimit(request.roots.keys(), workers.size, async index => {
     let unit: Unit | undefined
     if (run.excluded.has(String(index))) return undefined
@@ -148,7 +148,7 @@ async function transferTree(run: Run, x: Execution, finished: Spool<FinishedFold
 }
 
 /** Reads the attributes of a selected item and what exists at its target. */
-async function rootUnit(run: Run, index: number, path: string, parents: Map<string, Promise<void>>): Promise<Unit> {
+async function rootUnit(run: Run, index: number, path: string, parents: Map<string, Promise<PathRef>>): Promise<Unit> {
   const { kind, roots } = run.request, { remote, local, target } = roots[index]!, id = String(index)
   let unit: Unit
   if (kind === 'upload') {
@@ -165,8 +165,10 @@ async function rootUnit(run: Run, index: number, path: string, parents: Map<stri
   if (!run.pending.has(id) && !await lookUp(run, unit) && unit.way !== 'down') {
     const parent = dirname((unit.target ?? unit.remote).path)
     let ready = parents.get(parent)
-    if (!ready) parents.set(parent, ready = findRemote(run, run.target, { path: parent, type: 'directory' }).then(found => found ? undefined : ensureParent(run, unit)))
-    await ready
+    if (!ready) parents.set(parent, ready = findRemote(run, run.target, { path: parent, type: 'directory' }).then(found => found?.ref ?? ensureParent(run, path)))
+    const folder = await ready
+    // The browser knows which folder is meant when several have the same name.
+    if (unit.target) unit.target = inFolder(folder, unit.target); else unit.remote = inFolder(folder, unit.remote)
   }
   return unit
 }
@@ -270,7 +272,8 @@ async function synchronize(run: Run, x: Execution, finished: Spool<FinishedFolde
   let action = decisions.sync ?? request.sync
   await plan.build(pairs, action, scratch(x, 'compare'), x.fail)
   if (!action) {
-    if (!['download', 'upload', 'mirror'].some(a => !plan.units(a as SyncAction, run.excluded).next().done)) { progress.listed = true; return }
+    const nothing = (['download', 'upload', 'mirror'] as const).every(a => plan.units(a, run.excluded).next().done)
+    if (nothing && !plan.items('mirror').some(i => i.warning)) { progress.listed = true; return }
     x.enter('prompt', 'Waiting for a decision about the synchronization')
     const answer = await abandonable(deps.prompter.sync(x.snapshot(), a => plan.items(a)), run.signal)
     action = answer.action
@@ -281,6 +284,9 @@ async function synchronize(run: Run, x: Execution, finished: Spool<FinishedFolde
   if (action === 'cancel') throw new BackendError('canceled')
   decisions.sync = action
   await x.save()
+  const unresolved = plan.items(action).filter(i => i.warning && i.direction === 'none' && !covered(run.excluded, i.id))
+  progress.unresolved = unresolved.length
+  if (unresolved.length) deps.unresolved?.(x.snapshot(), unresolved)
   const folders: Unit[][] = []
   for (const unit of plan.units(action, run.excluded)) {
     if (unit.folder) (folders[unit.id.split('/').length] ??= []).push(unit)
@@ -290,24 +296,28 @@ async function synchronize(run: Run, x: Execution, finished: Spool<FinishedFolde
   progress.listed = true
   x.enter('running', 'Transferring {0}')
   // One level after the other: a folder needs its parent.
-  const broken = new Set<string>()
+  const broken = new Set<string>(), created = new Map<string, PathRef>()
   for (const level of folders) {
     await mapLimit(level ?? [], workers.size, async folder => {
-      if (!covered(broken, folder.id) && await guard(run, displayName(folder), async () => { if (await enterFolder(run, folder)) finished.push(folder) })) return
+      folder.remote = inFolder(created.get(parentId(folder.id) ?? ''), folder.remote)
+      if (!covered(broken, folder.id) && await guard(run, displayName(folder), async () => { if (await enterFolder(run, folder)) finished.push(folder) })) {
+        if (folder.way === 'up') created.set(folder.id, folder.remote)
+        return
+      }
       broken.add(folder.id)
     })
   }
-  if (broken.size) dropBroken(run, broken)
+  if (broken.size || created.size) settle(run, broken, created)
   if (run.bulk) await announced(run, bulk, () => workers.run(true))
   else await workers.run(true)
   await finishFolders(run, finished)
 }
 
-/** Files whose folder could not be created have failed with it. */
-function dropBroken({ workers, progress }: Run, broken: Set<string>): void {
+/** Files learn the identifiers of their new folders; those whose folder could not be created have failed with it. */
+function settle({ workers, progress }: Run, broken: Set<string>, created: Map<string, PathRef>): void {
   for (let left = workers.units.length; left > 0; left--) {
     const unit = workers.units.shift()!
     if (covered(broken, unit.id)) progress.begin(unit.id, unit.source.size).failed()
-    else workers.addUnit(unit)
+    else workers.addUnit({ ...unit, remote: unit.way === 'up' ? inFolder(created.get(parentId(unit.id) ?? ''), unit.remote) : unit.remote })
   }
 }

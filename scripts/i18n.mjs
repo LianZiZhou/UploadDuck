@@ -38,8 +38,9 @@ const TABLES = {
 const DYNAMIC = {
   'src/main/index.ts': { 'error.message': 'engine', title: 'engine', message: 'engine' },
   'src/main/menu.ts': { 'spec.label': 'commands', 'c.label': 'columns', 'menu.label': 'menus' },
+  'src/main/platform.ts': { title: 'engine', body: 'engine' },
   'src/ui/windows/activity/index.tsx': { 'activity.title': 'engine', 'activity.status': 'engine' },
-  'src/ui/windows/bookmark/HostForm.tsx': { 'reachability.reason': 'engine', 'd.usernamePlaceholder': 'engine', 'd.passwordPlaceholder': 'engine' },
+  'src/ui/windows/bookmark/HostForm.tsx': { 'reachability.reason': 'engine', 'd.usernamePlaceholder': 'engine', 'd.passwordPlaceholder': 'engine', 'd.regionLabel': 'engine' },
   'src/ui/windows/browser/bookmarks.ts': { 's.reason': 'engine' },
   'src/ui/windows/browser/BookmarksView.tsx': { label: 'bookmarkSizes' },
   'src/ui/windows/browser/FilesView.tsx': { 'spec.label': 'columns' },
@@ -50,7 +51,7 @@ const DYNAMIC = {
   'src/ui/windows/browser/toolbar-config.ts': { 'special.label': 'toolbar', 'command(id).label': 'commands' },
   'src/ui/windows/info/AclTab.tsx': { 'r.entry.displayName': 'engine', 'g.label': 'engine', 'template.placeholder': 'engine' },
   'src/ui/windows/info/CdnTab.tsx': { 'd.status': 'engine' },
-  'src/ui/windows/info/StorageTab.tsx': { 'c.label': 'engine', 'o.label': 'engine' },
+  'src/ui/windows/info/StorageTab.tsx': { 'c.label': 'engine', 'o.label': 'engine', 'u.label': 'engine' },
   'src/ui/windows/preferences/choices.ts': { name: 'regions' },
   'src/ui/windows/preferences/index.tsx': { 'page.label': 'pages', 'p.label': 'pages' },
   'src/ui/windows/preferences/pages/OAuth.tsx': { steps: 'registrations' },
@@ -69,7 +70,7 @@ const DYNAMIC = {
 
 /** Texts of the engine are found by the shape of the code: members of object literals and arguments of methods. */
 const ENGINE = /^src\/(core|engine|protocols|main)\//
-const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'other', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'warning'])
+const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'other', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'regionLabel', 'warning'])
 const ENGINE_METHODS = { status: 0, task: 0, notify: 0, message: 0, run: 1 }
 
 /** Names, identifiers and formats that are the same in every language. */
@@ -100,6 +101,7 @@ function moduleOf(file) {
     // Good enough without scopes: a name with several declarations is not followed.
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier') m.names.set(node.id.name, m.names.has(node.id.name) ? null : node.init)
     if (node.type === 'FunctionDeclaration') m.names.set(node.id.name, m.names.has(node.id.name) ? null : node)
+    if (isFunction(node)) for (const p of node.params) if (p.type === 'Identifier') m.names.set(p.name, null)
     if (node.type === 'MethodDefinition') m.names.set('this.' + nameOf(node.key), node.value)
     if (node.type === 'ImportDeclaration' && node.source.value.startsWith('.')) for (const s of node.specifiers) {
       if (s.imported) m.imports.set(s.local.name, { file: posix.join(posix.dirname(file), node.source.value), name: s.imported.name })
@@ -190,7 +192,9 @@ function resolve(node, m, depth = 0) {
 
 // ---- extraction
 
-const isText = text => /\p{L}{2}/u.test(text.replace(/\{\d+\}/g, ''))
+/** Without words, but written differently in some languages: `512 o`, `Mot de passe :`. */
+const FORMATS = new Set(['{0} B', '{0}:'])
+const isText = text => FORMATS.has(text) || /\p{L}{2}/u.test(text.replace(/\{\d+\}/g, ''))
 export const isName = text => !isText(text) || NAMES.some(n => typeof n === 'string' ? n === text : n.test(text))
 /** Text of the engine that is meant to be read: starts like a sentence or a heading and is no identifier. */
 const isReadable = text => /^(\p{Lu}|\{\d\} \p{L}|")/u.test(text) && !/^[\w-]*[\d_-][\w-]*$|^\w+[A-Z]\w*$|^[A-Z]+$|<\?xml|https?:/.test(text)
@@ -201,7 +205,7 @@ function lines(text) {
 }
 
 /** Sentences and phrases, as opposed to names (`South Carolina`), commands and lists of codes. */
-const isSentence = text => isReadable(text) && /^\S+ .*(?<![\p{L}\d_.-])\p{Ll}{2,}/u.test(text) && !/^[A-Z]{3,} |^LC_|\w+[a-z][A-Z]\w+ \w+[a-z][A-Z]| = |^Content-|^\{0\} and \(/.test(text)
+const isSentence = text => isReadable(text) && /^\S+ .*(?<![\p{L}\d_.-])\p{Ll}{2,}/u.test(text) && !/^[A-Z]{3,} |^LC_|\w+[a-z][A-Z]\w+ \w+[a-z][A-Z]| = |^Content-|^\{0\} (and \(|for \{1\})|errorlevel/.test(text)
 /** Log entries, internal errors and names of protocols are not translated. */
 function isInternal(parents, m) {
   return parents.some((p, i) => p.type === 'ImportDeclaration' || (p.type === 'NewExpression' && /^(Type|Range)?Error$|^RegExp$/.test(nameOf(p.callee)))
@@ -424,6 +428,14 @@ function collisions(catalogue, scopes) {
   return found
 }
 
+/** Letters used twice in a menu of the source texts. The File menu has more entries than the alphabet has letters. */
+export function sourceCollisions(scopes) {
+  return [...scopes].filter(([name]) => name.startsWith('menu') && name !== 'menu File').flatMap(([name, labels]) => {
+    const twice = labels.filter((x, i) => labels.findIndex(y => mnemonic(y) === mnemonic(x)) !== i)
+    return twice.map(text => ({ kind: 'letter', at: `src/shared/commands.ts, ${name}`, text }))
+  })
+}
+
 // ---- catalogues
 
 /** Plural forms besides the main one, which is the form of the number 5. */
@@ -439,6 +451,8 @@ export const keysFor = (tag, texts) => texts.filter(x => !isName(x.text)).flatMa
 /** Average widths in pixels at the 11 pixel system font. */
 const widthOf = text => [...text].reduce((sum, c) => sum + (/[\u1100-\u11ff\u2e80-\ud7a3\uf900-\ufaff\uff00-\uff60]/.test(c) ? 11 : /[ijlt.,:;|!' ()\u0e31\u0e34-\u0e3a\u0e47-\u0e4e]/.test(c) ? 3 : /[mwMWжшщюЖШЩЮ]/.test(c) ? 8.5 : /\p{Lu}/u.test(c) ? 6.8 : 5.7), 0)
 const placeholders = text => [...new Set(text.match(/\{\d+\}/g) ?? [])].sort().join(' ')
+/** Folder names, options, commands and variables: the user has to find or type them exactly like this. */
+const LITERAL = /\bMy Drive\b|\bGroups(?= folder)|(?<=folder )Groups\b|\bUploadDuck\b|\bKRB5CCNAME\b|\bTERMINAL\b|\b(kinit|ssh-add|imcoll)\b|(?<![\w/])\.duckversions|~\/[\w./-]*\w|\b(?!e\.g)[a-z][a-z0-9]*(?:[._][a-z0-9]+)+\b|\b[A-Z]+(?:_[A-Z]+)+\b/g
 const END = [[/(\.\.\.|…)$/, 'the dots at the end'], [/[:：]$/, 'the colon at the end']]
 
 /** Compares a catalogue with the texts. Errors break the user interface, warnings are worth a look. */
@@ -456,6 +470,7 @@ export function checkCatalogue(tag, catalogue, texts, scopes) {
     if (!marks[0] !== !marks[1]) say(errors, marks[0] ? 'no mnemonic' : 'mnemonic without one in the source')
     else if (marks[1] && !(EAST_ASIAN.test(tag) ? /\(&[A-Z0-9]\)/.test(value) : candidates(marks[1], tag).length)) say(errors, 'the mnemonic cannot be typed')
     for (const [pattern, what] of END) if (pattern.test(source) !== pattern.test(value)) say(errors, `only one text has ${what}`)
+    for (const word of new Set(withoutMnemonic(source).match(LITERAL) ?? [])) if (!withoutMnemonic(value).includes(word)) say(errors, `${word} has to stay`)
     if (/[\u200b-\u200d\ufeff\ufffd]/.test(value) && tag !== 'th') say(errors, 'invisible or damaged character')
     const limit = known.get(source)?.limit
     if (limit && widthOf(withoutMnemonic(value)) > Math.max(limit, widthOf(withoutMnemonic(source)))) say(warnings, `wider than ${limit} pixels`)
@@ -478,6 +493,7 @@ export function merge(tag, additions, texts, scopes, old = {}) {
 
 function main([command, tag, file]) {
   const { texts, problems } = extract(), scopes = mnemonicScopes(texts)
+  problems.push(...sourceCollisions(scopes))
   if (command === 'texts') return console.log(JSON.stringify(texts.filter(x => !isName(x.text)).map(({ scopes: _, ...x }) => x), null, 1))
   const old = () => { try { return readCatalogue(tag) } catch { return {} } }
   if (command === 'missing') { const have = old(); return console.log(JSON.stringify(Object.fromEntries(keysFor(tag, texts).filter(k => !have[k]).map(k => [k, ''])), null, 1)) }
@@ -485,7 +501,7 @@ function main([command, tag, file]) {
     writeFileSync(fileOf(tag), JSON.stringify(merge(tag, file ? JSON.parse(readFileSync(file, 'utf8')) : {}, texts, scopes, old()), null, 1) + '\n')
     return report([tag], texts, scopes)
   }
-  const EXPLAIN = { unknown: 'unknown source of a text', built: 'text is put together at run time', unwrapped: 'text without t()', config: 'scripts/i18n.mjs is out of date' }
+  const EXPLAIN = { unknown: 'unknown source of a text', built: 'text is put together at run time', unwrapped: 'text without t()', config: 'scripts/i18n.mjs is out of date', letter: 'letter used twice' }
   for (const p of problems) console.log(`${p.at}: ${EXPLAIN[p.kind]}: ${p.text}`)
   if (problems.length) process.exitCode = 1
   report(command ? process.argv.slice(2) : locales(), texts, scopes, !command)

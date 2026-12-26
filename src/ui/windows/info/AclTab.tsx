@@ -5,14 +5,13 @@ import { t } from '../../../shared/i18n.ts'
 import { Button, ComboBox, Field, ListView, TextBox } from '../../kit/index.ts'
 import { LABEL, showButtonMenu, Unsupported, UrlRow, type TabProps } from './controls.tsx'
 import { completeEntries } from './model.ts'
-import { useEdited } from './useInfo.ts'
+import { useEntries } from './useInfo.ts'
 
 interface Row { entry: AclEntry; index: number }
 
 export function AclTab({ browser, items: refs, data, info }: TabProps) {
   const acl = data.acl
-  const [entries, setEntries] = useEdited(acl?.value.entries ?? [], info.epoch)
-  const [selected, setSelected] = useState(0)
+  const list = useEntries(acl?.value.entries ?? [], info.epoch, e => [e.kind, e.identifier, e.role].join('\n'))
   // Only users named in the list can open this address, after a login in the web browser.
   const [link, setLink] = useState<UrlEntry>()
   const file = data.items.length === 1 && !isFolder(data.items[0]!) ? data.items[0] : undefined
@@ -21,29 +20,19 @@ export function AclTab({ browser, items: refs, data, info }: TabProps) {
   }, [file?.path])
   if (!acl) return <Unsupported />
   const { roles, grantees } = acl
-  const entry = entries[selected]
+  const { entries, entry, draft, position } = list
   const editable = entry !== undefined && entry.editable !== false
   const template = grantees.find(g => g.kind === entry?.kind && (!g.identifier || g.identifier === entry.identifier))
 
-  const send = (list: AclEntry[], recursive = false) => void info.run(() => window.duck.engine.call('info.setAcl', browser.id, refs, { entries: completeEntries(list) }, recursive))
-  const replace = (change: Partial<AclEntry>) => entries.map((e, i) => i === selected ? { ...e, ...change } : e)
-  const update = (change: Partial<AclEntry>) => {
-    const next = replace(change)
-    setEntries(next)
-    if (completeEntries(next).length === next.length) send(next)
-  }
+  const send = (next: AclEntry[], recursive = false) => void info.run(() => window.duck.engine.call('info.setAcl', browser.id, refs, { entries: completeEntries(next) }, recursive))
+  /** An entry without a grantee is still being entered. */
+  const update = (next: AclEntry) => { if (completeEntries([next]).length) send(list.apply(next)); else list.edit(next) }
+  const commit = () => { if (draft && draft.identifier.trim()) update({ ...draft, identifier: draft.identifier.trim() }) }
   const add = (g: typeof grantees[number]) => {
-    const next = [...entries, { kind: g.kind as AclEntry['kind'], identifier: g.identifier ?? '', ...(g.identifier && { displayName: g.label }), role: roles.includes('READ') ? 'READ' : roles[0] ?? '' }]
-    setEntries(next)
-    setSelected(next.length - 1)
-    if (g.identifier) send(next)
+    const next = { kind: g.kind as AclEntry['kind'], identifier: g.identifier ?? '', ...(g.identifier && { displayName: g.label }), role: roles.includes('READ') ? 'READ' : roles[0] ?? '' }
+    if (g.identifier) send(list.add(next)); else list.start(next)
   }
-  const remove = () => {
-    const next = entries.filter((_, i) => i !== selected)
-    setEntries(next)
-    setSelected(Math.max(0, selected - 1))
-    if (entry && completeEntries([entry]).length) send(next)
-  }
+  const remove = () => { const next = list.remove(); if (next) send(next) }
   return (
     <div className="ud-stack">
       {link && <Field label={t('Authenticated URL:')} labelWidth={LABEL}><UrlRow entry={link} /></Field>}
@@ -54,7 +43,7 @@ export function AclTab({ browser, items: refs, data, info }: TabProps) {
           { id: 'grantee', label: t('Grantee'), width: 250, render: r => r.entry.displayName ? t(r.entry.displayName) : r.entry.identifier || t('(New)') },
           { id: 'role', label: t('Permission'), width: 120, render: r => r.entry.role },
         ]}
-        selection={new Set(entry ? [String(selected)] : [])} onSelectionChange={keys => { const [key] = keys; setSelected(key === undefined ? -1 : Number(key)) }}
+        selection={new Set(entry ? [String(position)] : [])} onSelectionChange={keys => { const [key] = keys; list.select(key === undefined ? -1 : Number(key)) }}
         onKeyDown={e => { if (e.key === 'Delete' && editable) remove() }} />
       <div className="ud-row">
         <Button label={t('&Add...')} onClick={e => showButtonMenu(e, grantees.map(g => ({ label: t(g.label), onClick: () => add(g) })))} />
@@ -63,12 +52,11 @@ export function AclTab({ browser, items: refs, data, info }: TabProps) {
       {entry && (
         <>
           <Field label={t('Grantee:')} labelWidth={LABEL}>
-            <TextBox key={selected} width="100%" value={entry.identifier} readOnly={!editable || Boolean(template?.identifier)} autoFocus={!entry.identifier} placeholder={template?.placeholder && t(template.placeholder)}
-              onChange={identifier => setEntries(replace({ identifier, displayName: undefined }))}
-              onCommit={identifier => { if (identifier !== acl.value.entries[selected]?.identifier) update({ identifier: identifier.trim(), displayName: undefined }) }} />
+            <TextBox key={position} width="100%" value={entry.identifier} readOnly={!editable || Boolean(template?.identifier)} autoFocus={!entry.identifier} placeholder={template?.placeholder && t(template.placeholder)}
+              onChange={identifier => list.edit({ identifier, displayName: undefined })} onCommit={commit} />
           </Field>
           <Field label={t('Permission:')} labelWidth={LABEL}>
-            <ComboBox width="100%" disabled={!editable} value={entry.role} items={[...new Set([...roles, entry.role])].filter(Boolean).map(r => ({ value: r, label: r }))} onChange={role => update({ role })} />
+            <ComboBox width="100%" disabled={!editable} value={entry.role} items={[...new Set([...roles, entry.role])].filter(Boolean).map(r => ({ value: r, label: r }))} onChange={role => update({ ...entry, role })} />
           </Field>
         </>
       )}

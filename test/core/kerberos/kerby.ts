@@ -5,9 +5,9 @@ import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /**
- * Apache Kerby (Apache-2.0), a Kerberos server in Java, is only used by the tests. `node test/core/kerberos/kerby.ts` downloads it
- * from Maven Central to `.tools/kerby`. The checksums belong to the files whose signatures were verified with the keys of the
- * Apache Directory project; those of SLF4J only match the checksums of Maven Central.
+ * Apache Kerby, a Kerberos server, and Apache MINA SSHD, an SSH server with `gssapi-with-mic` (both Apache-2.0), are only used by the
+ * tests. `node test/core/kerberos/kerby.ts` downloads them from Maven Central to `.tools/kerby`. The checksums belong to the files
+ * whose signatures were verified with the keys of the two projects; those of SLF4J only match the checksums of Maven Central.
  */
 const FILES: Record<string, string> = {
   'org/apache/kerby/kerb-simplekdc/2.1.2/kerb-simplekdc-2.1.2.jar': '82d97d6ecf363afe8bad8b53beb79bf35ca6165127b109993e9edee788a27451',
@@ -26,6 +26,8 @@ const FILES: Record<string, string> = {
   'org/apache/kerby/kerby-xdr/2.1.2/kerby-xdr-2.1.2.jar': '9dabb5c0e53ac9e60839a23fa9b15f27c8dd23b36ee305f0a09757141d450be5',
   'org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar': 'd3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0',
   'org/slf4j/slf4j-nop/1.7.36/slf4j-nop-1.7.36.jar': 'c214958b07816cb4412b30c7bdbd4308ffdc6ba2a83767b8f3a9229cbd9274d6',
+  'org/apache/sshd/sshd-core/2.21.0/sshd-core-2.21.0.jar': '1a6f6340cbe052877c873c986b8849178bdf1ff53d2437bd6fe2a2cbf92b719f',
+  'org/apache/sshd/sshd-common/2.21.0/sshd-common-2.21.0.jar': 'ecd7784170b9f984186e39353b7e3bc020be137a37996ecb2671e292e46a0fbe',
 }
 
 const folder = fileURLToPath(new URL('../../../.tools/kerby/', import.meta.url))

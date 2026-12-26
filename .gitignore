@@ -2,7 +2,7 @@ node_modules/
 dist/
 release/
 .ref/
-.venv-test/
+.venv-*/
 test-results/
 playwright-report/
 *.log

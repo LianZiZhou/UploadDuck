@@ -88,9 +88,9 @@ export function createLoginCallback(o: LoginCallbackOptions): LoginCallback {
 
     /** `suppressKey` names a preference that tells whether to ask; it becomes `false` when the user agrees for the future. */
     async confirm(title, message, options = {}) {
-      const { ok = 'Continue', cancel = 'Cancel', suppressKey } = options
+      const { ok = 'Continue', cancel = 'Cancel', suppressKey, cautious } = options
       if (suppressKey && !preferences.getBoolean(suppressKey, true)) return true
-      const answer = await prompts.ask({ kind: 'confirm', title, message, ok, cancel, ...(suppressKey && { suppressKey }) })
+      const answer = await prompts.ask({ kind: 'confirm', title, message, ok, cancel, ...(suppressKey && { suppressKey }), ...(cautious && { cautious }) })
       if (answer.ok && answer.suppress && suppressKey) await preferences.set(suppressKey, 'false').catch((e: unknown) => log.warn('Cannot save preference', { key: suppressKey, error: e }))
       return answer.ok
     },

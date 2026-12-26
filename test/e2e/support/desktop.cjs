@@ -1,7 +1,9 @@
 // Loaded into the main process before the application. Replaces what would reach the desktop of the user: visible windows, native
 // dialogs, the clipboard, notifications, other programs, and registrations. Everything else is the real application.
 const { app, BrowserWindow, clipboard, dialog, Notification, shell } = require('electron')
+const { mkdir, rename } = require('node:fs/promises')
 const { homedir, tmpdir } = require('node:os')
+const { basename, join } = require('node:path')
 
 // Downloads, SSH host keys and temporary files follow these folders.
 for (const folder of [homedir(), tmpdir(), process.env.UPLOADDUCK_HOME ?? '']) {
@@ -92,7 +94,13 @@ clipboard.write = async () => {}
 shell.openExternal = async url => { desktop.requests.push({ action: 'openExternal', args: [url] }) }
 shell.openPath = async path => { desktop.requests.push({ action: 'openPath', args: [path] }); return '' }
 shell.showItemInFolder = record('showItemInFolder')
-shell.trashItem = async () => { throw new Error('The tests do not use the trash') }
+// The trash of the test is a folder of its profile.
+shell.trashItem = async path => {
+  const trash = join(process.env.UPLOADDUCK_E2E_FOLDER, 'trash')
+  if (!path.startsWith(process.env.UPLOADDUCK_E2E_FOLDER)) throw new Error(`Not a file of the test: ${path}`)
+  await mkdir(trash, { recursive: true })
+  await rename(path, join(trash, basename(path)))
+}
 Notification.prototype.show = function show() { desktop.notifications.push({ title: this.title, body: this.body }) }
 app.isDefaultProtocolClient = () => false
 app.setAsDefaultProtocolClient = record('setAsDefaultProtocolClient', true)

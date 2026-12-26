@@ -117,6 +117,19 @@ describe('DRACOON', () => {
       await start({ credentials: { username: 'jane', password: 'secret' }, oauth: { authorize } })
       expect(authorize).toHaveBeenCalledOnce()
     })
+    it('stops renewing the token when the session is closed', async () => {
+      let renewing: AbortSignal | undefined
+      const refresh = vi.fn((_h, _d, _c, _t, signal?: AbortSignal) => { renewing = signal; return new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('stopped')))) })
+      const { session } = await start({ oauth: { refresh } })
+      server.tokens.delete('test-token')
+      const listing = listAll(session, folder('/Room'))
+      listing.catch(() => undefined)
+      await vi.waitFor(() => expect(refresh).toHaveBeenCalled())
+      await session.close()
+      expect(renewing?.aborted).toBe(true)
+      await expect(listing).rejects.toMatchObject({ name: 'BackendError' })
+      server.tokens.set('test-token', server.me)
+    })
     it('explains a disabled password flow', async () => {
       server.passwordFlow = false
       await expect(connect(server, { credentials: { username: 'jane', password: 'secret' } }, password)).rejects.toMatchObject({ code: 'access-denied', message: expect.stringContaining('OAuth') })
@@ -369,6 +382,17 @@ describe('DRACOON', () => {
       for (const [path, content] of [['/Room/a.txt', 'source'], ['/Room/b.txt', 'target']] as const) expect((await get(session, file(path))).toString()).toBe(content)
       // Refused before anything was touched, thanks to the known permissions.
       expect(server.requests('DELETE /v4/nodes/{node_id}')).toHaveLength(1)
+    })
+    it('brings a replaced file back when nobody knows whether it was deleted', async () => {
+      const { session } = await start()
+      for (const p of ['/Room/a.txt', '/Room/b.txt']) await put(session, p, p)
+      const { id } = server.find('/Room/b.txt')!
+      let deleted = false
+      server.drop = r => deleted ||= r.method === 'DELETE'
+      server.intercept = r => deleted && r.path === `/v4/nodes/${id}` ? { status: 503 } : (r.path.endsWith('/restore') && (server.drop = undefined), undefined)
+      await expect(session.features.move!.run(file('/Room/a.txt'), file('/Room/b.txt'), { overwrite: true })).rejects.toMatchObject({ code: 'connection-lost' })
+      server.intercept = undefined
+      for (const p of ['/Room/a.txt', '/Room/b.txt']) expect((await get(session, file(p))).toString()).toBe(p)
     })
     it('looks for the outcome when an answer gets lost', async () => {
       const { session } = await start({ options: { 'connection.retry': '2' } })
@@ -774,6 +798,8 @@ describe('DRACOON', () => {
       await put(session, '/Secret/0.txt', '0')
       const { content, keys, parentId } = server.find('/Secret/0.txt')!
       server.addUser(2, 'max', [stored('js kp_rsa4096')])
+      // Entries that cannot be handled stay in the list and shift the pages.
+      server.addUser(3, 'eve', [{ ...stored('swift kp_rsa4096'), publicKeyContainer: { version: 'RSA-4096', publicKey: 'damaged' } }])
       for (let i = 1; i < 250; i++) server.addFile(parentId, `${i}.txt`, content, [...keys])
       server.vagueTotals = true
       await get(session, file('/Secret/0.txt'))

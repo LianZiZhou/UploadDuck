@@ -12,7 +12,7 @@ import { backoff, isNotFound, located, UPLOAD } from './api.ts'
 import type { ApiRequest, DriveApi } from './api.ts'
 import { toItem } from './items.ts'
 import { toName } from './names.ts'
-import { inTrash, isFixed, isSharedDrive } from './tree.ts'
+import { inTrash, isFixed, isSharedDrive, parentIdOf } from './tree.ts'
 import type { DriveTree } from './tree.ts'
 import { FILE_FIELDS, FOLDER, GOOGLE_TYPE } from './types.ts'
 import type { DriveFile } from './types.ts'
@@ -38,6 +38,8 @@ interface Target {
   created?: string
   /** Shortcut through which an existing file is written. */
   link?: string
+  /** Folder that contains the file or the shortcut, unless it is one of the collections of this client. */
+  parentId?: string | undefined
 }
 
 /** Decides between a new file and new content for an existing one, which keeps its id, links and permissions. */
@@ -55,12 +57,12 @@ async function prepare(tree: DriveTree, ref: PathRef, options: WriteOptions): Pr
     mimeType: type, ...(modified !== undefined && { modifiedTime: new Date(modified).toISOString() }),
     ...(metadata && Object.keys(metadata).length && { properties: metadata }),
   }
-  if (existing) return { method: 'PATCH', url: `${UPLOAD}/${encodeURIComponent(existing.id)}`, metadata: shared, contentType: type, ids: [existing.id], ...(occupant !== existing && { link: occupant!.id }) }
+  if (existing) return { method: 'PATCH', url: `${UPLOAD}/${encodeURIComponent(existing.id)}`, metadata: shared, contentType: type, ids: [existing.id], parentId: parentIdOf(ref.path, occupant!), ...(occupant !== existing && { link: occupant!.id }) }
   tree.checkWritable(ref)
   const parent = await tree.parent(ref, signal)
-  const id = await tree.reserve(ref.path, signal)
+  const id = await tree.reserve(ref.path, parent.id, signal)
   return {
-    method: 'POST', url: UPLOAD, contentType: type, ids: [parent.id], created: id,
+    method: 'POST', url: UPLOAD, contentType: type, ids: [parent.id], created: id, parentId: parent.id,
     metadata: { ...shared, id, name: toName(basename(ref.path)), parents: [parent.id], ...(created !== undefined && { createdTime: new Date(created).toISOString() }) },
   }
 }
@@ -147,27 +149,34 @@ async function sendChunk(api: DriveApi, session: string, data: Buffer, offset: n
   }
 }
 
-function finish(tree: DriveTree, ref: PathRef, file: DriveFile, size: number, checksum: WriteOptions['checksum'], link?: string): WriteResult {
+function finish(tree: DriveTree, ref: PathRef, file: DriveFile, size: number, checksum: WriteOptions['checksum'], { link, parentId }: Pick<Target, 'link' | 'parentId'>): WriteResult {
   const hashes: Record<string, string | undefined> = { md5: file.md5Checksum, sha1: file.sha1Checksum, sha256: file.sha256Checksum }
   const hash = checksum && hashes[checksum.algorithm]
   if ((hash && hash.toLowerCase() !== checksum.hash.toLowerCase()) || (file.size !== undefined && Number(file.size) !== size)) {
     throw new BackendError('checksum-mismatch', 'The content stored by Google Drive differs from the file sent')
   }
+  tree.checkStored(file, ref.path)
   tree.cache.keep(file)
   // At this path is the shortcut. With the id of its target, a deletion would hit the wrong file.
   const fileId = link ?? file.id
-  tree.cache.remember(ref.path, fileId)
-  return { ref: { path: ref.path, type: 'file', fileId }, attributes: toItem(tree, ref.path, file).attributes }
+  tree.cache.remember(ref.path, fileId, parentId)
+  return { ref: { path: ref.path, type: 'file', fileId, ...(parentId !== undefined && { parentId }) }, attributes: toItem(tree, ref.path, file).attributes }
 }
 
-export async function write(tree: DriveTree, ref: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
+/** Uploads to the same path wait for each other, since the second one has to find the file of the first. */
+export function write(tree: DriveTree, ref: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
+  source.on('error', () => {})
+  return tree.cache.exclusive(ref.path, () => store(tree, ref, source, options), options.signal)
+}
+
+async function store(tree: DriveTree, ref: PathRef, source: Readable, options: WriteOptions): Promise<WriteResult> {
   const { size, checksum, signal } = options
   const { api } = tree
   let session: string | undefined
   // Unlike the source itself, this ends at once when the signal aborts while the source is stuck.
   const input = abortable(source, signal)
   // A failure of the source is noticed when it is read, not while the target is being looked up.
-  for (const stream of [source, input]) stream.on('error', () => {})
+  input.on('error', () => {})
   try {
     throwIfAborted(signal)
     const target = await prepare(tree, ref, options)
@@ -187,7 +196,7 @@ export async function write(tree: DriveTree, ref: PathRef, source: Readable, opt
     if (size !== undefined && total !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${total}`)
     const file = session === undefined ? await sendAll(tree, target, pending, signal) : (await sendChunk(api, session, pending, offset, total, signal))!
     session = undefined
-    return finish(tree, ref, file, total, checksum, target.link)
+    return finish(tree, ref, file, total, checksum, target)
   } catch (e) {
     input.destroy()
     source.destroy()
@@ -234,7 +243,7 @@ export function multipart(tree: DriveTree): MultipartFeature {
         if (size === undefined) throw new BackendError('invalid-argument', 'The size of the file has to be known')
         const target = await prepare(tree, file, options)
         const session = await begin(api, target, size, signal)
-        return { id: randomUUID(), file, createdAt: Date.now(), state: { session, size: String(size), ...(target.link !== undefined && { link: target.link }), ...(checksum && { [checksum.algorithm]: checksum.hash }) } }
+        return { id: randomUUID(), file, createdAt: Date.now(), state: { session, size: String(size), ...(target.link !== undefined && { link: target.link }), ...(target.parentId !== undefined && { parentId: target.parentId }), ...(checksum && { [checksum.algorithm]: checksum.hash }) } }
       } catch (e) {
         throw located(e, file.path, signal)
       }
@@ -252,7 +261,7 @@ export function multipart(tree: DriveTree): MultipartFeature {
         if (!file) throw new BackendError('interoperability', 'The upload is incomplete')
         stored.delete(upload.id)
         const algorithm = (['md5', 'sha1', 'sha256'] as const).find(a => upload.state?.[a] !== undefined)
-        return finish(tree, upload.file, file, size, algorithm && { algorithm, hash: upload.state![algorithm]! }, upload.state?.['link'])
+        return finish(tree, upload.file, file, size, algorithm && { algorithm, hash: upload.state![algorithm]! }, upload.state ?? {})
       } catch (e) {
         throw located(e, upload.file.path, signal)
       }

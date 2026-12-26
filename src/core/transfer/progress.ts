@@ -36,6 +36,8 @@ export class Progress {
   transferred = 0
   size = 0
   listed = false
+  /** Differences that a synchronisation leaves as they are. */
+  unresolved = 0
   /** Skipped because source and target are the same file. */
   identical = 0
   readonly files = { done: 0, failed: 0, skipped: 0, total: 0 }

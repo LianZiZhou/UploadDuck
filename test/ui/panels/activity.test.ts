@@ -23,6 +23,19 @@ test('running tasks come first and short tasks never appear', async () => {
   expect(engine.listening()).toBe(0)
 })
 
+test('forgets the tasks of an engine process that has ended', async () => {
+  let list = [task('dead', 'running', 1)]
+  const engine = fakeEngine({ 'activities.list': async () => list })
+  const store = createActivityStore(engine, 1)
+  await settle()
+  expect(store.list()).toHaveLength(1)
+  list = []
+  engine.emit('engine.restarted', null)
+  await settle()
+  expect(store.list()).toEqual([])
+  store.close()
+})
+
 test('tasks that end while the list is loading stay away', async () => {
   const engine = fakeEngine({ 'activities.list': async () => { await settle(5); return [task('done', 'running', 1), task('open', 'running', 2)] } })
   const store = createActivityStore(engine, 1)

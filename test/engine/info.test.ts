@@ -61,16 +61,27 @@ describe('reading', () => {
     const sets: Record<string, Record<string, string>> = { '/a': { x: '1', y: '2' }, '/b': { x: '1', y: '3' } }
     s.adapt = f => ({
       ...f, metadata: { suggestions: ['Cache-Control'], get: async i => sets[i.path]!, set: async (i, m) => { sets[i.path] = m } },
-      storageClass: { options: () => [], get: async i => i.path, set: async () => {} },
+      storageClass: { options: () => [{ id: 'S', label: 'S' }], get: async i => i.path, set: async () => {} },
     })
     w = await h.connect()
     const both = [file('/a'), file('/b')]
     expect((await w.call('info.read', w.id, both, 'metadata')).metadata).toEqual({ value: { x: '1' }, suggestions: ['Cache-Control'] })
-    expect((await w.call('info.read', w.id, both, 's3')).storageClass).toEqual({ options: [] })
+    expect((await w.call('info.read', w.id, both, 's3')).storageClass).toEqual({ options: [{ id: 'S', label: 'S' }] })
     await w.call('info.setMetadata', w.id, both, { z: '9' })
     expect(sets).toEqual({ '/a': { y: '2', z: '9' }, '/b': { y: '3', z: '9' } })
     await w.call('info.setMetadata', w.id, [file('/a')], { only: 'this' })
     expect(sets['/a']).toEqual({ only: 'this' })
+  })
+
+  it('changes the metadata of the files in a bucket, which has none itself', async () => {
+    s.put('/b/x'); s.put('/b/d/y')
+    const sets: Record<string, Record<string, string>> = {}
+    s.descriptor = { ...s.descriptor, volumesAtRoot: true }
+    s.adapt = f => ({ ...f, stat: async (i, o) => ({ ...await f.stat(i, o), ...(i.path === '/b' && { type: 'volume' as const }) }), metadata: { get: async i => { if (i.type === 'volume') throw new BackendError('unsupported'); return sets[i.path] ?? {} }, set: async (i, m) => { if (i.type === 'volume') throw new BackendError('unsupported'); sets[i.path] = m } }, storageClass: { options: () => [], get: async () => undefined, set: async () => {} } })
+    w = await h.connect()
+    await w.call('info.setMetadata', w.id, [{ path: '/b', type: 'volume' }], { k: 'v' }, true)
+    expect(sets).toMatchObject({ '/b/x': { k: 'v' }, '/b/d/y': { k: 'v' } })
+    expect(await w.call('info.read', w.id, [{ path: '/b', type: 'volume' }], 's3')).not.toHaveProperty('storageClass')
   })
 
   it('lists and restores versions kept in .duckversions', async () => {

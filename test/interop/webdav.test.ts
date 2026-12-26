@@ -98,7 +98,10 @@ describe.skipIf(!installed('apache') || !installed('nginx'))('nginx', () => {
 })
 
 describe.skipIf(!installed('tomcat') || !java)('Tomcat', () => { interop('Apache Tomcat WebDAV', () => startTomcat()) })
-describe.skipIf(!installed('jackrabbit') || !java)('Jackrabbit', () => { interop('Apache Jackrabbit WebDAV', () => startJackrabbit(), { many: 1100 }) })
+describe.skipIf(!installed('jackrabbit') || !java)('Jackrabbit', () => {
+  // Content repositories (JSR 283) do not allow square brackets or a space at the beginning of a name.
+  interop('Apache Jackrabbit WebDAV', () => startJackrabbit(), { many: 1100, names: ['#hash[1].txt', '[1](2){3}.txt', ' leading space.txt'] })
+})
 
 describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
   for (const protocol of ['dav', 'davs'] as const) {
@@ -109,6 +112,7 @@ describe.skipIf(!installed('sftpgo'))('SFTPGo', () => {
   }
 })
 describe.skipIf(!installed('rclone'))('rclone', () => {
-  interop('rclone WebDAV', () => startRclone('dav'))
-  interop('rclone WebDAV TLS', () => startRclone('davs'))
+  // Its listings take a minute for thousands of files.
+  interop('rclone WebDAV', () => startRclone('dav'), { many: 500 })
+  interop('rclone WebDAV TLS', () => startRclone('davs'), { many: 500 })
 })

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import dgram from 'node:dgram'
 import net from 'node:net'
 import { delimiter, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -28,12 +29,18 @@ export function testEnvironment(folder: string, config: string[], variables: Rec
 }
 let configs = 0
 
+/** Free for TCP and UDP. */
 export async function freePort(): Promise<number> {
-  const server = net.createServer().listen(0, '127.0.0.1')
-  await new Promise(done => server.once('listening', done))
-  const { port } = server.address() as net.AddressInfo
-  await new Promise(done => server.close(done))
-  return port
+  for (;;) {
+    const server = net.createServer().listen(0, '127.0.0.1')
+    await new Promise(done => server.once('listening', done))
+    const { port } = server.address() as net.AddressInfo
+    const socket = dgram.createSocket('udp4')
+    const free = await new Promise<boolean>(done => socket.once('error', () => done(false)).bind(port, '127.0.0.1', () => done(true)))
+    socket.close()
+    await new Promise(done => server.close(done))
+    if (free) return port
+  }
 }
 
 export interface Peer {

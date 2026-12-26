@@ -1,5 +1,5 @@
 import type { PathRef, ProtocolDescriptor, RemoteItem } from '../../../core/contracts/index.ts'
-import { dirname, isFolder } from '../../../core/util/paths.ts'
+import { dirname, isFolder, joinPath } from '../../../core/util/paths.ts'
 import { visibleText } from '../../kit/text.ts'
 import { itemIcon } from '../shared/format.ts'
 
@@ -9,12 +9,16 @@ export function isNavigable(item: PathRef & { linkTargetType?: 'file' | 'directo
 }
 export function displayName(item: RemoteItem): string { return visibleText(item.attributes.displayName ?? item.name) }
 
-/** Reference for listing: a link to a folder is addressed as a folder. */
+/** Reference for listing: a link to a folder is addressed as a folder. Its id stays: a provider that knows ids may have several items of this name. */
 export function directoryRef(item: PathRef): PathRef {
   return {
     path: item.path, type: item.type === 'volume' ? 'volume' : 'directory',
-    ...(item.type !== 'symlink' && item.fileId !== undefined && { fileId: item.fileId }), ...(item.region !== undefined && { region: item.region }),
+    ...(item.fileId !== undefined && { fileId: item.fileId }), ...(item.parentId !== undefined && { parentId: item.parentId }), ...(item.region !== undefined && { region: item.region }),
   }
+}
+/** Reference to a file that is going to be in `directory`. */
+export function childRef(directory: PathRef, name: string, type: PathRef['type']): PathRef {
+  return { path: joinPath(directory.path, name), type, ...(directory.fileId !== undefined && { parentId: directory.fileId }) }
 }
 /** Folder known by its path only. */
 export function folderAt(path: string, descriptor: Pick<ProtocolDescriptor, 'volumesAtRoot'> | undefined): PathRef {

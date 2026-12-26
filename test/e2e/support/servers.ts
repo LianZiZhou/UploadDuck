@@ -72,7 +72,7 @@ export function createServers(profile: Profile): Servers {
   return {
     sftp(options) {
       const root = folder('sftp')
-      return serve('e2e/support/sftp.py', root, (port, change) => [JSON.stringify({ ...options, ...change, root, port, hostKey: `${root}.key` })])
+      return serve('e2e/support/sftp.py', root, (port, change) => [JSON.stringify({ hostKey: `${root}.key`, ...options, ...change, root, port })])
     },
     ftps() {
       const root = folder('ftps')

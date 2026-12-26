@@ -27,6 +27,8 @@ const PART_SIZE = 8 * 1024 * 1024
 const MAX_PARTS = 10_000
 /** How long Box may take to assemble the parts of a file. */
 const COMMIT_DEADLINE = 30 * 60_000
+/** The parts are on the server; losing them to a short failure would mean to send everything again. */
+const COMMIT_RETRIES = 5
 
 /** Where a file goes: into a folder, or on top of an existing file as its new version. */
 interface Target { name: string; folder: string; existing?: { id: string; etag?: string } }
@@ -128,7 +130,7 @@ export class BoxUploads {
     const { id: folder, result } = await this.#ids.inFolder({ path: dirname(file.path), type: 'directory' }, async id => {
       // The size is a 32-bit number here; creating an upload session checks larger ones.
       const json = { name, parent: { id }, ...(size < 2 ** 31 && { size }) }
-      const response = await this.#client.http.request({ method: 'OPTIONS', url: '/files/content', json, allow: [409], ...(signal && { signal }) })
+      const response = await this.#client.request({ method: 'OPTIONS', url: '/files/content', json, allow: [409], ...(signal && { signal }) })
       const body = await errorBody(response)
       if (response.ok) return undefined
       // One conflicting file is reported as an object, folders as a list.
@@ -152,7 +154,7 @@ export class BoxUploads {
     const form = new FormStream(head, tail, size)
     pipeline(source, form).catch(() => { /* reported by the request that reads the form */ })
     try {
-      const { entries } = await this.#client.http.json<BoxPage<BoxItem>>({
+      const { entries } = await this.#client.json<BoxPage<BoxItem>>({
         method: 'POST', url: `${UPLOAD_URL}/files/${target.existing ? `${target.existing.id}/` : ''}content`, query: { fields: ITEM_FIELDS },
         headers: {
           'content-type': `multipart/form-data; boundary=${boundary}`,
@@ -189,7 +191,7 @@ export class BoxUploads {
     const { size, signal, metadata } = options
     if (size === undefined) throw new BackendError('invalid-argument', 'The size of the file has to be known')
     const { existing, folder, name } = await this.#target(file, size, signal)
-    const session = await this.#client.http.json<BoxUploadSession>({
+    const session = await this.#client.json<BoxUploadSession>({
       method: 'POST', url: `${UPLOAD_URL}/files/${existing ? `${existing.id}/` : ''}upload_sessions`,
       json: { file_size: size, file_name: name, ...(!existing && { folder_id: folder }) }, ...(signal && { signal }),
     })
@@ -215,7 +217,7 @@ export class BoxUploads {
     if (data.length !== size) throw wrongSize(size, data.length)
     this.#hashes.get(upload.id)?.add(offset, data)
     const sha1 = part.checksum?.algorithm === 'sha1' ? part.checksum.hash.toLowerCase() : createHash('sha1').update(data).digest('hex')
-    const response = await this.#client.http.request({
+    const response = await this.#client.request({
       method: 'PUT', url: upload.state!.url!, body: data, allow: [409], ...(signal && { signal }),
       headers: { digest: `sha=${asBase64(sha1)}`, 'content-range': `bytes ${offset}-${offset + size - 1}/${upload.state!.size}`, 'content-type': 'application/octet-stream' },
     })
@@ -256,9 +258,10 @@ export class BoxUploads {
       attributes: JSON.parse(state.attributes ?? '{}'),
     }
     let stored: BoxItem | undefined
-    try {
-      for (const deadline = Date.now() + COMMIT_DEADLINE; !stored;) {
-        const response = await this.#client.http.request({
+    for (let deadline = Date.now() + COMMIT_DEADLINE, failures = 0; !stored;) {
+      let wait: number
+      try {
+        const response = await this.#client.request({
           method: 'POST', url: `${state.url}/commit`, headers: { digest: `sha=${asBase64(sha1)}`, 'if-match': state.etag }, json: body,
           retries: 0, timeout: LONG_TIMEOUT, ...(signal && { signal }),
         })
@@ -266,12 +269,16 @@ export class BoxUploads {
         // Box is still processing the parts.
         await response.discard()
         if (Date.now() > deadline) throw new BackendError('retriable', 'Box is still processing the uploaded file')
-        await sleep((Number(response.header('retry-after')) || 1) * 1000, signal)
+        wait = (Number(response.header('retry-after')) || 1) * 1000
+      } catch (e) {
+        // When only the response got lost, the file is there and a repeated commit fails because the session is gone.
+        stored = await this.#committed(upload, sha1, signal)
+        if (stored) break
+        const error = toBackendError(e)
+        if (!error.retriable || signal?.aborted || Date.now() > deadline || ++failures > COMMIT_RETRIES) throw error
+        wait = error.retryAfter ?? 500 * 2 ** failures
       }
-    } catch (e) {
-      // When only the response got lost, the file is there and a repeated commit fails because the session is gone.
-      stored = await this.#committed(upload, sha1, signal)
-      if (!stored) throw e
+      await sleep(wait, signal)
     }
     this.#hashes.delete(upload.id)
     // The commit response cannot be asked for additional fields.
@@ -280,15 +287,16 @@ export class BoxUploads {
   }
 
   async #committed(upload: MultipartUpload, sha1: string, signal?: AbortSignal): Promise<BoxItem | undefined> {
-    const { fileId } = upload.state!
+    const { fileId, etag } = upload.state!
     const item = await this.#ids.item({ path: upload.file.path, type: 'file', ...(fileId !== undefined && { fileId }) }, signal).catch(() => undefined)
-    return item?.sha1?.toLowerCase() === sha1 ? item : undefined
+    // The same content may have been there before.
+    return item?.sha1?.toLowerCase() === sha1 && (etag === undefined || item.etag !== etag) ? item : undefined
   }
 
   async #abort(upload: MultipartUpload, options?: OpOptions): Promise<void> {
     this.#hashes.delete(upload.id)
     try {
-      await this.#client.http.send({ method: 'DELETE', url: upload.state!.url!, ...(options?.signal && { signal: options.signal }) })
+      await this.#client.send({ method: 'DELETE', url: upload.state!.url!, ...(options?.signal && { signal: options.signal }) })
     } catch (e) {
       if (!isMissing(e)) throw e
     }

@@ -12,22 +12,24 @@
 .k-head-label > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .k-head-item.k-right > .k-head-label { justify-content: flex-end; }
 .k-head-item.k-center > .k-head-label { justify-content: center; }
-.k-head-grip { position: absolute; z-index: 1; right: -5px; top: 0; width: 10px; height: 100%; cursor: col-resize; }
+.k-head-grip { position: absolute; z-index: 1; inset-inline-end: -5px; top: 0; width: 10px; height: 100%; cursor: col-resize; }
 .k-head-ghost { position: absolute; top: 0; z-index: 2; opacity: .6; pointer-events: none; }
 .k-head-mark { position: absolute; top: 0; z-index: 3; width: 2px; height: 100%; margin-left: -1px; background: var(--select); pointer-events: none; }
 .k-list-canvas { position: relative; min-width: 100%; width: var(--total); }
 .k-headless > .k-list-canvas { width: 100%; }
 .k-list-empty { position: absolute; left: 0; right: 0; padding: 8px; color: var(--shadow); text-align: center; pointer-events: none; }
-.k-row { position: absolute; left: 0; display: flex; width: var(--total); contain: layout style; }
+.k-row { position: absolute; inset-inline-start: 0; display: flex; width: var(--total); contain: layout style; }
 .k-headless .k-row { width: 100%; }
 .k-cell { flex: none; display: flex; align-items: center; min-width: 0; padding: 0 6px; overflow: hidden; white-space: nowrap; }
 .k-headless .k-cell:last-child { flex: 1; }
 .k-cell.k-first { padding: 0 2px; gap: 1px; }
 .k-cell.k-right { justify-content: flex-end; }
 .k-cell.k-center { justify-content: center; }
-.k-cell-text { min-width: 0; padding: 1px 2px 2px; overflow: hidden; text-overflow: ellipsis; }
+/* Sizes, dates and paths keep their order in a right-to-left window. */
+.k-cell-text { unicode-bidi: plaintext; min-width: 0; padding: 1px 2px 2px; overflow: hidden; text-overflow: ellipsis; }
 .k-headless .k-cell-text { flex: 1; }
-.k-cell-text:has(> .k-name) { display: flex; }
+/* Also in a right-to-left window the extension follows the name: `about.html` must not turn into `html.about`. */
+.k-cell-text:has(> .k-name), .k-file-name { display: flex; min-width: 0; direction: ltr; }
 /* Spaces are not collapsed: `report.pdf          .exe` has to look like what it is. Each part keeps its place in every script. */
 .k-name, .k-extension { white-space: pre; unicode-bidi: isolate; }
 .k-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -44,14 +46,14 @@
 /* Inline rename */
 .k-rename { position: relative; z-index: 2; flex: 0 1 auto; field-sizing: content; min-width: 40px; max-width: 100%; height: 100%; margin: 0; padding: 0 3px 1px 2px; border: var(--px) solid var(--dkshadow); outline: 0; background: var(--window); color: var(--window-text); }
 /* Tree lines */
-.k-tree { flex: none; align-self: stretch; display: flex; margin: 0 1px 0 -2px; }
+.k-tree { flex: none; align-self: stretch; display: flex; margin-inline: -2px 1px; }
 .k-tree > i { position: relative; flex: none; width: 19px; }
-.k-tree > i::before { content: ''; position: absolute; left: 9px; width: var(--px); top: 0; bottom: 0; background: repeating-linear-gradient(var(--shadow) 0 var(--px), transparent 0 calc(2 * var(--px))) 0 var(--odd, 0px); }
+.k-tree > i::before { content: ''; position: absolute; inset-inline-start: 9px; width: var(--px); top: 0; bottom: 0; background: repeating-linear-gradient(var(--shadow) 0 var(--px), transparent 0 calc(2 * var(--px))) 0 var(--odd, 0px); }
 .k-tree > i.k-none::before, .k-tree > i.k-last.k-top::before { display: none; }
 .k-tree > i.k-last::before { bottom: 50%; }
 .k-tree > i.k-top::before { top: 50%; }
-.k-tree > i.k-node::after { content: ''; position: absolute; left: 9px; right: 0; top: 50%; height: var(--px); background: repeating-linear-gradient(90deg, var(--shadow) 0 var(--px), transparent 0 calc(2 * var(--px))); }
-.k-toggle { position: absolute; z-index: 1; left: 5px; top: calc(50% - 4px); width: 9px; height: 9px; background: linear-gradient(var(--window-text), var(--window-text)) 50% 50% / 5px 1px no-repeat var(--window); box-shadow: inset 0 0 0 var(--px) var(--shadow); }
+.k-tree > i.k-node::after { content: ''; position: absolute; inset-inline: 9px 0; top: 50%; height: var(--px); background: repeating-linear-gradient(90deg, var(--shadow) 0 var(--px), transparent 0 calc(2 * var(--px))); }
+.k-toggle { position: absolute; z-index: 1; inset-inline-start: 5px; top: calc(50% - 4px); width: 9px; height: 9px; background: linear-gradient(var(--window-text), var(--window-text)) 50% 50% / 5px 1px no-repeat var(--window); box-shadow: inset 0 0 0 var(--px) var(--shadow); }
 .k-toggle.k-closed { background: linear-gradient(var(--window-text), var(--window-text)) 50% 50% / 5px 1px no-repeat, linear-gradient(var(--window-text), var(--window-text)) 50% 50% / 1px 5px no-repeat var(--window); }
 /* A little more room to hit than the 9 px box. */
 .k-toggle::before { content: ''; position: absolute; inset: -4px; }

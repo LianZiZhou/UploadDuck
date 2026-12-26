@@ -1,5 +1,5 @@
 import { app, dialog, ipcMain, nativeTheme, powerMonitor, shell } from 'electron'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { SerializedError } from '../core/errors.ts'
 import { toBackendError } from '../core/errors.ts'
@@ -9,6 +9,7 @@ import { layeredOptions } from '../core/util/options.ts'
 import type { ShellReply } from '../preload/client.ts'
 import { DEFAULTS } from '../shared/defaults.ts'
 import { setCatalogue, t } from '../shared/i18n.ts'
+import { createEnding } from './ending.ts'
 import { startEngine } from './engine.ts'
 import type { EngineProcess } from './engine.ts'
 import { availableLocales, chooseLocale, loadCatalogue } from './locale.ts'
@@ -17,29 +18,33 @@ import { createOpener } from './opener.ts'
 import { createPlatform, launchArguments } from './platform.ts'
 import { prepareSecurity, secureSession, trusted } from './security.ts'
 import { createShell } from './shell.ts'
-import { argumentTargets, fileTarget, urlTarget } from './targets.ts'
+import { argumentTargets, fileTarget, targetArguments, urlTarget } from './targets.ts'
 import type { OpenTarget } from './targets.ts'
 import { createUpdates } from './updates.ts'
 import { createWindowStateStore } from './window-state.ts'
-import { createWindowManager } from './windows.ts'
+import { createWindowManager, NEW_WINDOW } from './windows.ts'
 import type { ShellWindow } from './windows.ts'
 
 /** Equals `appId` in electron-builder.yml, so that notifications and pinned icons belong to the installed application. */
 const APP_ID = 'net.uploadduck.app'
-/** A page may ask before it closes; its answer still belongs to the request to quit for this long. */
-const QUIT_PATIENCE = 60_000
+/** Automated tests run without visible windows and questions. */
+const hidden = process.env.UPLOADDUCK_HIDDEN === '1'
 
 const dist = __dirname
 const paths = createAppPaths()
 const log = createFileLogger({ directory: paths.logs, name: 'main' })
 const oauthSchemes = new Set<string>()
 /** Arguments given by the user. Unpackaged, they follow the application folder, which tools may precede with switches of their own. */
-const userArguments = () => process.argv.slice(1 + (app.isPackaged ? 0 : process.argv.findIndex((a, i) => i > 0 && resolve(a) === app.getAppPath())))
+const userArguments = process.argv.slice(1 + (app.isPackaged ? 0 : process.argv.findIndex((a, i) => i > 0 && resolve(a) === app.getAppPath())))
+/** Folder of the first start; relative arguments refer to it. */
+const startFolder = process.cwd()
 
 process.on('uncaughtException', e => log.error('Uncaught exception', { message: e.message, stack: e.stack }))
 process.on('unhandledRejection', e => log.error('Unhandled rejection', { message: String(e), stack: (e as Error | undefined)?.stack }))
 
 app.setName('UploadDuck')
+// The current folder changes below, and a restart takes the environment over.
+if (process.env.UPLOADDUCK_HOME) process.env.UPLOADDUCK_HOME = paths.support
 app.setPath('userData', paths.support)
 // Browser caches stay out of the folder with bookmarks and settings.
 app.setPath('sessionData', join(paths.support, 'Chromium'))
@@ -52,8 +57,28 @@ let openTargets = (targets: OpenTarget[]): void => { queue?.push(...targets) }
 app.on('open-file', (e, path) => { e.preventDefault(); openTargets([fileTarget(path)]) })
 app.on('open-url', (e, url) => { e.preventDefault(); openTargets([urlTarget(url, oauthSchemes)]) })
 
-if (app.requestSingleInstanceLock({ args: userArguments() })) void app.whenReady().then(run)
-else app.quit()
+if (app.requestSingleInstanceLock({ args: userArguments })) {
+  // The start folder can be one with downloads. Windows would look there for programs and libraries first, and nobody could delete it.
+  process.chdir(process.platform === 'win32' ? process.env.SystemRoot ?? 'C:\\Windows' : '/')
+  app.whenReady().then(run).catch((e: Error) => fatal(e.message))
+} else {
+  // Without access to its folder the lock is refused as well, and the application would end without a word.
+  const problem = problemWith(paths.support)
+  if (problem === undefined) app.quit(); else void app.whenReady().then(() => fatal(problem))
+}
+
+function problemWith(folder: string): string | undefined {
+  const probe = join(folder, `probe-${process.pid}.tmp`)
+  try { mkdirSync(folder, { recursive: true }); writeFileSync(probe, ''); rmSync(probe); return undefined } catch (e) { return (e as Error).message }
+}
+
+/** Nothing works without the parts created in `run`. An invisible process that keeps the lock would block every later start. */
+function fatal(detail: string): void {
+  const text = `${t('UploadDuck cannot be started.')}\n\n${detail}`
+  log.error('Start failed', { detail })
+  if (hidden) process.stderr.write(text); else dialog.showErrorBox(app.getName(), text)
+  app.exit(1)
+}
 
 function hasFiles(folder: string): boolean {
   try { return readdirSync(folder).length > 0 } catch { return false }
@@ -74,13 +99,22 @@ function run(): void {
   // The classic controls have fixed light colours; native dialogs and menus follow them.
   nativeTheme.themeSource = 'light'
   secureSession(join(dist, 'ui'))
-  const hidden = process.env.UPLOADDUCK_HIDDEN === '1'
   const icon = join(dist, 'resources', 'icons', process.platform === 'win32' ? 'icon.ico' : '256x256.png')
   const states = createWindowStateStore(join(paths.support, 'windows.json'))
-  const windows = createWindowManager({ dist, prefs, states, log, hidden, ...(process.platform !== 'darwin' && existsSync(icon) && { icon }) })
-  const platform = createPlatform({ dist, prefs, log, oauthSchemes, showTransfers: () => { windows.open('transfers') } })
-  const updates = createUpdates(prefs, paths.support, log)
+  const windows = createWindowManager({ dist, prefs, states, log, hidden, ...(process.platform !== 'darwin' && existsSync(icon) && { icon }),
+    async onHang(w) {
+      const { response } = await dialog.showMessageBox({
+        type: 'warning', title: app.getName(), message: t('The window does not respond.'), detail: w.win.getTitle(),
+        buttons: [t('Wait'), t('Close Window')], defaultId: 0, cancelId: 0, noLink: true,
+      })
+      return response === 1
+    },
+    onCrash() { void report('error', t('A window was closed because it stopped working twice.'), t('Running transfers continue.')) },
+  })
+  const platform = createPlatform({ dist, prefs, log, oauthSchemes, show: transfer => { const recent = windows.list()[0]; if (transfer || !recent) windows.open(transfer ? 'transfers' : 'browser'); else windows.reveal(recent) } })
+  const updates = createUpdates(prefs, paths.support, log, run => ending.endWith(run))
 
+  let reporting: Promise<void> | undefined
   const tell = (state: 'lost' | 'failed', error: SerializedError) => { for (const w of windows.list()) if (w.usesEngine) w.postEngine({ state, error }) }
   const connect = (w: ShellWindow) => {
     w.usesEngine = true
@@ -91,8 +125,9 @@ function run(): void {
     onLost(error) {
       void platform.setProgress(undefined, 0)
       tell('lost', error)
-      void report('warning', t('The background process stopped unexpectedly and has been started again.'),
-        t('Open connections were closed and running transfers were interrupted. You can continue them in the Transfers window.'))
+      // One message is enough while it is open.
+      reporting ??= report('warning', t('The background process stopped unexpectedly and has been started again.'),
+        t('Open connections were closed and running transfers were interrupted. You can continue them in the Transfers window.')).finally(() => { reporting = undefined })
     },
     onRestarted() { for (const w of windows.list()) if (w.usesEngine) connect(w) },
     async onFailed(error) {
@@ -113,12 +148,7 @@ function run(): void {
   }
 
   // ---- pages
-  const relaunch = () => {
-    const [execPath, args] = launchArguments()
-    app.relaunch({ args: args ?? [], ...(execPath && { execPath }) })
-    app.quit()
-  }
-  const shellFor = createShell({ dist, paths, prefs, windows, updates, locale, locales, relaunch })
+  const shellFor = createShell({ dist, paths, prefs, windows, updates, locale, locales, relaunch: () => ending.endWith(() => { restart([]); return false }) })
   ipcMain.on('messages', e => { e.returnValue = trusted(e) && windows.find(e.sender) ? messages ?? null : null })
   ipcMain.on('engine-connect', e => {
     const w = trusted(e) ? windows.find(e.sender) : undefined
@@ -150,46 +180,48 @@ function run(): void {
     engine: engine.client, windows, log,
     onError(e) { const { title, message } = toBackendError(e); void report('error', t(title), t(message)) },
   })
-  openTargets = targets => { void opener.open(targets) }
-  app.on('second-instance', (_, _argv, cwd, data) => {
-    const { args } = data as { args: string[] }
-    const targets = argumentTargets(args, cwd, oauthSchemes)
+  openTargets = targets => { if (!ending.startAgain(targetArguments(targets))) void opener.open(targets) }
+  app.on('second-instance', (_, _argv, folder, data) => {
+    const given = (data as { args?: unknown } | null)?.args
+    const args = Array.isArray(given) ? given.filter(a => typeof a === 'string') : []
+    const targets = argumentTargets(args, folder, oauthSchemes)
+    if (ending.startAgain(targetArguments(targets))) return
     if (targets.length) openTargets(targets)
     const recent = windows.list()[0]
-    if (args.includes(NEW_BROWSER) || !recent) windows.open('browser')
-    else if (!targets.length) { if (recent.win.isMinimized()) recent.win.restore(); recent.win.focus() }
+    if (args.includes(NEW_BROWSER) || !recent) windows.open('browser', recent && NEW_WINDOW)
+    else if (!targets.length) windows.reveal(recent)
   })
 
   installMenus({ engine: engine.client, windows, supportLog: join(paths.logs, 'uploadduck.log') })
 
   // ---- life cycle
-  let quitRequested = 0
-  let quitConfirmed = false
-  let stopped = false
-  app.on('before-quit', e => {
-    quitRequested = Date.now()
-    if (stopped || platform.active === 0 || quitConfirmed || hidden) return
-    e.preventDefault()
-    void dialog.showMessageBox({
-      type: 'question', title: app.getName(), message: t('Transfers are still running.'), detail: t('They are interrupted when you exit now. You can continue them later in the Transfers window.'),
-      buttons: [t('Exit'), t('Cancel')], defaultId: 1, cancelId: 1, noLink: true,
-    }).then(({ response }) => {
-      if (response === 0) { quitConfirmed = true; app.quit() } else { quitRequested = 0; windows.open('transfers') }
-    })
+  const restart = (args: string[]) => {
+    const [execPath, own = []] = launchArguments()
+    app.relaunch({ args: [...own, ...args], ...(execPath && { execPath }) })
+  }
+  const ending = createEnding({
+    quit: () => app.quit(), exit: () => app.exit(), restart,
+    active: () => hidden ? 0 : platform.active,
+    async ask() {
+      const { response } = await dialog.showMessageBox({
+        type: 'question', title: app.getName(), message: t('Transfers are still running.'), detail: t('They are interrupted when you exit now. You can continue them later in the Transfers window.'),
+        buttons: [t('Exit'), t('Cancel')], defaultId: 1, cancelId: 1, noLink: true,
+      })
+      if (response !== 0) windows.open('transfers')
+      return response === 0
+    },
+    stop: () => Promise.allSettled([engine.stop(), states.flush()]),
   })
-  app.on('will-quit', e => {
-    if (stopped) return
-    e.preventDefault()
-    void Promise.allSettled([engine.stop(), states.flush()]).then(() => { stopped = true; app.quit() })
-  })
-  app.on('window-all-closed', () => { if (process.platform !== 'darwin' || Date.now() - quitRequested < QUIT_PATIENCE) app.quit() })
-  app.on('activate', () => { if (!windows.list().length) windows.open('browser') })
-  // Windows ends the session without a regular quit; the engine still gets the chance to save its state.
-  app.on('browser-window-created', (_, win) => { win.on('session-end', () => { void engine.stop() }) })
-  powerMonitor.on('shutdown', () => app.quit())
+  app.on('before-quit', e => ending.beforeQuit(e))
+  app.on('will-quit', e => ending.willQuit(e))
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin' || ending.requested) app.quit() })
+  app.on('activate', () => { if (!windows.list().length && !ending.startAgain([])) windows.open('browser') })
+  // Windows and Linux end the session without a regular quit; the engine still gets the chance to save its state. macOS asks to quit.
+  if (process.platform === 'win32') app.on('browser-window-created', (_, win) => { win.on('session-end', () => ending.shutdown()) })
+  if (process.platform === 'linux') powerMonitor.on('shutdown', ((e: Electron.Event) => { e.preventDefault(); ending.shutdown() }) as () => void)
 
   // ---- first windows
-  const targets = [...queue!, ...argumentTargets(userArguments(), process.cwd(), oauthSchemes)]
+  const targets = [...queue!, ...argumentTargets(userArguments, startFolder, oauthSchemes)]
   queue = undefined
   // A window for the target takes the place of the initial one.
   // Only macOS programs can be used without a window.

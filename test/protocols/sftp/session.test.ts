@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { connect as connectSocket, createServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import ssh2 from 'ssh2'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { ArchiveFormat, Checksum, Session } from '../../../src/core/contracts/index.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
@@ -218,7 +219,7 @@ describe.skipIf(!available || !opensshSftpServer || !posixShell)('SFTP operation
       expect(failed).toEqual(['problem', 'Exit status 3'])
     })
     it('calculates checksums', async () => {
-      const name = "sum's $HOME \\ü.txt"
+      const name = "sum's $HOME \\ü \n\"x\".txt"
       // Backslashes separate folders for the programs of Git for Windows.
       const path = process.platform === 'win32' ? name.replace('\\', '') : name
       await put(path, 'checksum')
@@ -248,7 +249,11 @@ describe.skipIf(!available || !opensshSftpServer || !posixShell)('SFTP operation
       await archive!.expand(moved)
       expect((await listAll(session, folder(at(`${base}/out`)))).map(i => i.name).sort()).toEqual([...items.map(i => i.name), `x1.${format}`, `x[1].${format}`].sort())
       expect(await text(`${base}/out/-dir/sub/ü.txt`)).toBe('inner')
-      await expect(archive!.create([file(at('nowhere'))], target, format)).rejects.toMatchObject({ code: 'not-found' })
+      // A failure costs neither the old archive nor leaves half a new one.
+      await put(`${base}/kept.${format}`, 'previous')
+      await expect(archive!.create([items[0]!, file(at('nowhere'))], file(at(`${base}/kept.${format}`)), format)).rejects.toMatchObject({ code: 'not-found' })
+      expect(await text(`${base}/kept.${format}`)).toBe('previous')
+      expect((await listAll(session, folder(at(base)))).filter(i => i.name.endsWith('.tmp'))).toEqual([])
     })
     it('recognises archives by name', () => {
       const { canExpand } = session.features.archive!
@@ -279,6 +284,28 @@ describe.skipIf(!available || !opensshSftpServer || !posixShell)('SFTP operation
     expect(upload).toBeLessThan(2500)
     expect(download).toBeLessThan(2500)
   })
+  it('continues an upload after the connection broke', async () => {
+    const data = randomBytes(12_000_000)
+    let received = 0
+    const proxy = createServer(client => {
+      const upstream = connectSocket(server.port, '127.0.0.1')
+      client.on('data', d => { upstream.write(d); if ((received += d.length) > 5_000_000) { client.destroy(); upstream.destroy() } }).on('error', () => {}).on('close', () => upstream.destroy())
+      upstream.on('data', d => { if (client.writable) client.write(d) }).on('error', () => {}).on('close', () => client.destroy())
+    })
+    await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
+    const broken = await connect((proxy.address() as AddressInfo).port)
+    await expect(broken.session.features.write!(file(at('broken.bin')), bufferStream(data), { size: data.length })).rejects.toMatchObject({ code: 'connection-lost' })
+    expect(broken.session.connected).toBe(false)
+    await broken.session.close(); proxy.close()
+    // The program of the server may still be writing what it has received.
+    const size = async () => (await session.features.stat(file(at('broken.bin')))).attributes.size!
+    let stored = -1
+    while (stored !== await size()) { stored = await size(); await new Promise(r => setTimeout(r, 300)) }
+    expect(stored).toBeGreaterThan(1_000_000)
+    expect(readFileSync(local('broken.bin')).equals(data.subarray(0, stored))).toBe(true)
+    await session.features.write!(file(at('broken.bin')), bufferStream(data.subarray(stored)), { append: true, offset: stored, size: data.length - stored })
+    expect(md5(readFileSync(local('broken.bin')))).toBe(md5(data))
+  })
   it('writes operations, but no contents, to the transcript', () => {
     expect(context.lines).toContainEqual({ kind: 'request', line: `LIST ${at('many')}` })
   })
@@ -299,6 +326,21 @@ describe.skipIf(!available)('restricted SFTP servers', () => {
       expect(shellFeatures(s)).toEqual([])
       expect(s.features.copy!.recursive).toBe(false)
     })
+  })
+  it('gives up a shell that never stops printing', async () => {
+    const server = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync('ed25519').private] }, client => {
+      client.on('error', () => {}).on('authentication', c => c.accept()).on('session', accept => {
+        accept().on('sftp', open => { const sftp = open(); sftp.on('REALPATH', id => sftp.name(id, [{ filename: '/', longname: '/', attrs: {} as never }])) })
+          .on('exec', open => { const channel = open(); channel.on('error', () => {}); const more = () => { while (!channel.destroyed && channel.write(Buffer.alloc(32_768, 'x'))) sent += 32_768 }; channel.on('drain', more); more() })
+      })
+    })
+    let sent = 0
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+    const { session } = await connect((server.address() as AddressInfo).port)
+    expect(shellFeatures(session)).toEqual([])
+    // The window of the channel alone is 2 MB.
+    expect(sent).toBeLessThan(8_000_000)
+    await session.close(); await new Promise(r => server.close(r))
   })
   it.skipIf(process.platform !== 'win32')('offers commands of a Windows shell, but no archives', async () => {
     await withServer({ shell: 'cmd' }, async s => {
@@ -328,6 +370,13 @@ describe.skipIf(!available)('restricted SFTP servers', () => {
         expect((await listAll(s, folder(home || '/'))).map(i => i.name).filter(n => n.includes(name)).sort()).toEqual([`link-${name}`, target])
       })
     }
+  })
+  it.skipIf(!opensshSftpServer)('leaves nothing behind when a link cannot be created', async () => {
+    await withServer({ sftpServer: opensshSftpServer, options: { server_version: 'Unknown_1.0' } }, async s => {
+      const { path } = await s.features.home()
+      await expect(s.features.symlink!(file(`${path}/no-such-folder/link`), 'stray')).rejects.toMatchObject({ code: 'not-found' })
+      expect((await listAll(s, folder(path))).map(i => i.name)).not.toContain('stray')
+    })
   })
   it('works without extensions and with incomplete reads', async () => {
     await withServer({ extensions: [], longestRead: 10_000 }, async s => {
@@ -388,18 +437,48 @@ describe.skipIf(!available)('restricted SFTP servers', () => {
   })
   it('leaves no gaps after a failed or cancelled upload', async () => {
     const data = randomBytes(2_000_000)
-    await withServer({ failWrite: 98304 }, async s => {
+    await withServer({ failWrite: 261120 }, async s => {
       const { write, read } = s.features
       const stored = async (path: string) => readAll(await read(file(path)))
       await expect(write!(file('/gap.bin'), bufferStream(data), { size: data.length })).rejects.toMatchObject({ name: 'BackendError' })
       // The writes after the failed one have succeeded.
-      expect((await stored('/gap.bin')).length).toBe(98304)
-      expect((await stored('/gap.bin')).equals(data.subarray(0, 98304))).toBe(true)
+      expect((await stored('/gap.bin')).length).toBe(261120)
+      expect((await stored('/gap.bin')).equals(data.subarray(0, 261120))).toBe(true)
       const controller = new AbortController()
       const slow = Readable.from((async function* () { for (let i = 0; i < data.length; i += 100_000) { if (i === 1_000_000) controller.abort(); yield data.subarray(i, i + 100_000) } })(), { objectMode: false })
       await expect(write!(file('/stopped.bin'), slow, { size: data.length, signal: controller.signal })).rejects.toMatchObject({ code: 'canceled' })
       const rest = await stored('/stopped.bin')
       expect(rest.equals(data.subarray(0, rest.length))).toBe(true)
+    })
+  })
+  it('reports a failed write although the source has stopped', async () => {
+    await withServer({ failWrite: 0 }, async s => {
+      const source = new Readable({ read() {} })
+      source.push(Buffer.alloc(300_000))
+      await expect(s.features.write!(file('/stalled.bin'), source, {})).rejects.toMatchObject({ name: 'BackendError', message: 'Disk error' })
+      expect(source.destroyed).toBe(true)
+    })
+  }, 5000)
+  it('does not empty a file that is copied to another name of itself', async () => {
+    for (const extensions of [undefined, ['copy-file']]) {
+      await withServer({ ...(extensions && { extensions }) }, async s => {
+        await s.features.write!(file('/precious'), bufferStream('precious'), { size: 8 })
+        rmSync(join(temporary.path, 'second-name'), { force: true })
+        linkSync(join(temporary.path, 'precious'), join(temporary.path, 'second-name'))
+        await s.features.copy!.run(file('/precious'), file('/second-name'), { overwrite: true })
+        for (const name of ['precious', 'second-name']) expect(readFileSync(join(temporary.path, name), 'utf8')).toBe('precious')
+      })
+    }
+  })
+  it('keeps the old target when a copy fails', async () => {
+    await withServer({}, async s => {
+      mkdirSync(join(temporary.path, 'copy/unreadable'), { recursive: true })
+      writeFileSync(join(temporary.path, 'copy/target'), 'previous')
+      // The server cannot open a folder as a file.
+      await expect(s.features.copy!.run(file('/copy/unreadable'), file('/copy/target'), { overwrite: true })).rejects.toMatchObject({ name: 'BackendError' })
+      await expect(s.features.copy!.run(file('/copy/unreadable'), file('/copy/new'))).rejects.toMatchObject({ name: 'BackendError' })
+      expect(readFileSync(join(temporary.path, 'copy/target'), 'utf8')).toBe('previous')
+      expect((await listAll(s, folder('/copy'))).map(i => i.name).sort()).toEqual(['target', 'unreadable'])
     })
   })
   it('does not continue behind the end of a file', async () => {
@@ -438,6 +517,14 @@ describe.skipIf(!available)('restricted SFTP servers', () => {
       await expect(s.features.stat(file('/close-channel'))).rejects.toMatchObject({ code: 'connection-lost' })
       expect(s.connected).toBe(false)
     })
+  })
+  it('reports free space with the space-available extension', async () => {
+    for (const [space, used, available] of [[[1000, 400, 500, 300], 200, 300], [[1000, 400, 0, 0], 600, 400]] as const) {
+      await withServer({ extensions: ['space-available'], space: [...space] }, async s => {
+        expect(await s.features.quota!()).toEqual({ used, available })
+        await expect(s.features.quota!({ path: folder('/nowhere') })).rejects.toMatchObject({ code: 'not-found' })
+      })
+    }
   })
   it('copies with the copy-file extension', async () => {
     await withServer({ extensions: ['copy-file'] }, async (s, server) => {

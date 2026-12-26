@@ -54,7 +54,7 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
       expect(r).toEqual({ focused: 'INPUT', found: 1, status: expect.stringContaining('1 of 4 transfers'), cleared: '', removed: [], stop: [[['t2', 't1']]], reload: [['t4', 'reload'], ['t3', 'reload']], log: true })
     })
 
-    test('bandwidth and number of parallel transfers', () => {
+    test('bandwidth and number of parallel connections', () => {
       const r = inWindow<Record<string, unknown>>('transfers', `
         const combo = document.querySelector('.transfers-controls .k-combo')
         await rightClick(all('.transfer-row')[2])
@@ -65,7 +65,7 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
         await type(document.querySelector('.transfers-controls [role=spinbutton]'), '3')
         return { items: items.slice(0, 2), bandwidth: did('transfers.setBandwidth'), prefs: did('prefs.set') }
       `)
-      expect(r).toEqual({ items: ['Unlimited Bandwidth', '5 KB/sec'], bandwidth: [['t2', 1_048_576]], prefs: [['queue.maxtransfers', '3']] })
+      expect(r).toEqual({ items: ['Unlimited Bandwidth', '5 KB/sec'], bandwidth: [['t2', 1_048_576]], prefs: [['queue.maxtransfers', '3'], ['queue.connections.limit', '3']] })
     })
 
     test('a missing file is reported instead of opened', () => {

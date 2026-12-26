@@ -4,7 +4,7 @@ import { extname } from '../../../core/util/paths.ts'
 import { language, t, tn } from '../../../shared/i18n.ts'
 
 export const UNKNOWN = '--'
-const UNITS = ['KB', 'MB', 'GB', 'TB', 'PB', 'EB']
+const UNITS = ['{0} KB', '{0} MB', '{0} GB', '{0} TB', '{0} PB', '{0} EB']
 
 const cache = new Map<string, Intl.NumberFormat | Intl.DateTimeFormat>()
 function cached<F extends Intl.NumberFormat | Intl.DateTimeFormat>(kind: string, create: (locale: string) => F): F {
@@ -18,21 +18,21 @@ export function formatNumber(n: number, digits = 0): string {
   return cached(`n${digits}`, l => new Intl.NumberFormat(l, { minimumFractionDigits: digits, maximumFractionDigits: digits })).format(n)
 }
 
-/** `512 B`, `1.8 MB`; units are powers of 1024. */
+/** `512 B`, `1.8 MB`, in French `1,8 Mo`; units are powers of 1024. */
 export function formatSize(bytes: number | undefined): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return UNKNOWN
-  if (bytes < 1024) return `${formatNumber(bytes)} B`
+  if (bytes < 1024) return t('{0} B', formatNumber(bytes))
   let value = bytes / 1024
   let unit = 0
   // 1023.95 would be rounded to `1,024.0`.
   while (value >= 1023.95 && unit < UNITS.length - 1) { value /= 1024; unit++ }
-  return `${formatNumber(value, 1)} ${UNITS[unit]}`
+  return t(UNITS[unit]!, formatNumber(value, 1))
 }
 
 /** `1.8 MB (1,830,112 bytes)` */
 export function formatSizeExact(bytes: number | undefined): string {
   if (bytes === undefined || bytes < 0) return UNKNOWN
-  const exact = bytes === 1 ? t('1 byte') : t('{0} bytes', formatNumber(bytes))
+  const exact = tn(bytes, '1 byte', '{0} bytes')
   return bytes < 1024 ? exact : `${formatSize(bytes)} (${exact})`
 }
 

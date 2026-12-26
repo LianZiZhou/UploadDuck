@@ -77,7 +77,7 @@ export async function replaceFile(session: Session, file: PathRef, current: Remo
   }
 
   // Servers with plain files show half-written content during an upload. Renaming would replace a link by a file.
-  const temporary: PathRef = { type: 'file', path: joinPath(dirname(file.path), temporaryName(basename(file.path), o.options.getString('queue.upload.file.temporary.format', '{0}-{1}'), o.temporaryId)) }
+  const temporary: PathRef = { type: 'file', ...(file.parentId !== undefined && { parentId: file.parentId }), path: joinPath(dirname(file.path), temporaryName(basename(file.path), o.options.getString('queue.upload.file.temporary.format', '{0}-{1}'), o.temporaryId)) }
   const indirect = current?.type === 'file' && (descriptor.category === 'server' || descriptor.category === 'local')
     && o.options.getBoolean('editor.upload.temporary', true) && features.delete && features.move?.supported(temporary, file)
   if (indirect) {

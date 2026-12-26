@@ -9,17 +9,18 @@ import { isMissing } from './errors.ts'
 import { lstatLocal, renameLocal, statLocal } from './files.ts'
 import { relate } from './identity.ts'
 import type { Facts, Unit } from './model.ts'
+import { sibling } from './model.ts'
 import { numbered, renamed } from './names.ts'
 import type { Run } from './run.ts'
 import { attempt } from './run.ts'
-import { LocalNames, findRemote } from './walk.ts'
+import { LocalNames, findRemote, storedChecksum } from './walk.ts'
 
 export const targetPath = (unit: Unit): string => unit.way === 'down' ? unit.local! : (unit.target ?? unit.remote).path
 
 export function redirect(unit: Unit, path: string): void {
   if (unit.way === 'down') unit.local = path
-  else if (unit.target) unit.target = { path, type: unit.target.type }
-  else unit.remote = { path, type: unit.remote.type }
+  else if (unit.target) unit.target = sibling(unit.target, path, unit.target.type)
+  else unit.remote = sibling(unit.remote, path, unit.remote.type)
 }
 
 /** Selected items with the same name, or names that the target cannot tell apart, get distinct targets. */
@@ -53,7 +54,7 @@ export async function resolveConflict(run: Run, unit: Unit): Promise<boolean> {
     // What exists there was written by the interrupted run.
     if (begun !== targetPath(unit)) { redirect(unit, begun); unit.existing = undefined }
     await lookUp(run, unit)
-    // A file that was to be completed got its old name back.
+    // A file that is to be completed keeps its old contents until then, so the decision is the same again.
     if (unit.way !== 'down' || run.action !== 'resume') return true
   }
   const existing = await lookUp(run, unit)
@@ -68,8 +69,8 @@ export async function resolveConflict(run: Run, unit: Unit): Promise<boolean> {
     throw new BackendError('conflict', existing.folder ? 'A folder with the name of the file already exists' : 'A file with the name of the folder already exists', { path: targetPath(unit) })
   }
   const hash = unit.way === 'copy' ? undefined : (algorithm: ChecksumAlgorithm) => hashFile(unit.local!, algorithm, run.signal)
-  const source: Side = { facts: unit.source, ...(unit.way === 'up' && hash && { hash }) }
-  const target: Side = { facts: existing, ...(unit.way === 'down' && hash && { hash }) }
+  const source: Side = { facts: unit.source, ...(unit.way === 'up' ? hash && { hash } : { stored: storedChecksum(run, run.source, unit.remote) }) }
+  const target: Side = { facts: existing, ...(unit.way === 'down' ? hash && { hash } : { stored: storedChecksum(run, run.target, unit.target ?? unit.remote) }) }
   // In a folder that this transfer has created, only an interrupted run can have left files.
   const own = unit.id.includes('/') && run.pending.has(unit.id.slice(0, unit.id.indexOf('/')))
   const decision = own ? 'replace' : await decide(run.action, source, target)
@@ -93,14 +94,14 @@ async function freeName(run: Run, unit: Unit): Promise<string> {
       if (!await lstatLocal(candidate)) return candidate
     } else {
       const candidate = joinPath(dirname(path), renamed(basename(path), format, run.stamp, n).replaceAll('/', '_'))
-      if (!await findRemote(run, run.target, { path: candidate, type: unit.folder ? 'directory' : 'file' })) return candidate
+      if (!await findRemote(run, run.target, sibling(unit.target ?? unit.remote, candidate, unit.folder ? 'directory' : 'file'))) return candidate
     }
   }
 }
 
 async function moveAside(run: Run, unit: Unit, to: string): Promise<boolean> {
   if (unit.way === 'down') { await renameLocal(unit.local!, to); return true }
-  const from = refOf(unit.target ?? unit.remote), target: PathRef = { path: to, type: from.type }
+  const from = refOf(unit.target ?? unit.remote), target = sibling(from, to, from.type)
   const moved = await attempt(run, n => run.target.use(run.signal, async ({ features: { stat, move, copy, delete: remove } }) => {
     const o = { signal: run.signal }
     const missing = (file: PathRef) => stat(file, o).then(() => false, e => { if (isMissing(e)) return true; throw e })

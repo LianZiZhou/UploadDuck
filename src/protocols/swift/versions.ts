@@ -40,7 +40,7 @@ async function versions(store: SwiftStore, file: PathRef, { signal }: OpOptions 
 }
 
 export async function deleteVersion(store: SwiftStore, version: PathRef, signal?: AbortSignal): Promise<void> {
-  const place = await store.locate(version, signal)
+  const place = await store.locate(version, signal, true)
   const info = await inspectObject(store, place, signal)
   const leftovers = info?.large && cleansSegments(store) ? [await exclusiveSegments(store, version, place, signal)] : []
   await store.send(place, { method: 'DELETE', allow: [404], ...(signal && { signal }) })
@@ -69,7 +69,7 @@ export function createVersioning(store: SwiftStore): VersioningFeature | undefin
     versions: (file, options) => versions(store, file, options),
     async revert(version, { signal } = {}) {
       if (version.versionId === undefined) throw new BackendError('invalid-argument', 'Not a previous version', { path: version.path })
-      const from = await store.locate(version, signal)
+      const from = await store.locate(version, signal, true)
       const to = await store.locate({ path: version.path, type: 'file', ...(version.region !== undefined && { region: version.region }) }, signal)
       const info = await inspectObject(store, from, signal)
       if (!info) throw new BackendError('not-found', undefined, { path: version.path, status: 404 })
@@ -83,7 +83,7 @@ export function createVersioning(store: SwiftStore): VersioningFeature | undefin
         return { enabled: mode?.kind === 'objects' ? mode.enabled : mode !== undefined }
       },
       async set(volume, { enabled }, { signal } = {}) {
-        const place = await store.locate(volume, signal)
+        const place = await store.locate(volume, signal, true)
         const { region, container } = place
         store.touch(place)
         const mode = await versioningOf(store, place, signal)

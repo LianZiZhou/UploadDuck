@@ -6,7 +6,7 @@ import { sleep } from '../../core/util/async.ts'
 import { encodePath, refOf } from '../../core/util/paths.ts'
 import { abortable, readAll } from '../../core/util/streams.ts'
 import type { FilesClient } from './client.ts'
-import { LONG_TIMEOUT } from './client.ts'
+import { LONG_TIMEOUT, typeOf } from './client.ts'
 import { checkName, toItem } from './items.ts'
 import type { FilesEntry } from './items.ts'
 
@@ -17,6 +17,8 @@ const PART_SIZE = 8 * MIB
 const MAX_PARTS = 10_000
 /** Larger parts are not kept in memory and therefore not repeated after a failure. */
 const MAX_BUFFER = 64 * MIB
+/** Attempts to find out how the completion of an upload ended. */
+const COMPLETION_RETRIES = 3
 
 /** Permission to send one part. https://developers.files.com/rest/files/files */
 interface Grant {
@@ -103,10 +105,15 @@ export class FilesUploads {
     return grant
   }
 
-  async #sendPart(grant: Grant, body: Buffer | Readable, size: number, signal?: AbortSignal): Promise<string | undefined> {
-    const response = await this.#client.http.send({
+  async #sendPart(path: string, first: Grant, part: number, body: Buffer | Readable, size: number, signal?: AbortSignal): Promise<string | undefined> {
+    const send = (grant: Grant) => this.#client.http.send({
       method: grant.http_method ?? 'PUT', url: grant.upload_uri, headers: { ...grant.headers }, body, contentLength: size, noAuth: true,
       ...(grant.retry_parts === false && { retries: 0 }), ...(signal && { signal }),
+    })
+    const response = await send(first).catch(async e => {
+      // The address is valid for a few minutes only, which may be over when a part is repeated on a slow connection.
+      if (toBackendError(e).status !== 403 || first.retry_parts === false || !Buffer.isBuffer(body)) throw e
+      return send(await this.#grant(path, { ref: first.ref, part }, signal))
     })
     return response.header('etag')
   }
@@ -123,11 +130,12 @@ export class FilesUploads {
       for (let part = 1; ; part++) {
         const planned = grant.send?.file && size !== undefined ? size : grant.partsize || MIN_PART
         const large = size !== undefined && planned > MAX_BUFFER ? Math.min(planned, size - sent) : 0
-        if (large) add(part, await this.#sendPart(grant, cutter.stream(large), large, signal))
+        if (large) add(part, await this.#sendPart(path, grant, part, cutter.stream(large), large, signal))
         const { data, last } = await cutter.take(large ? 0 : Math.min(planned, MAX_BUFFER))
         sent += large + data.length
+        if (grant.send?.file && size === undefined && !last) throw new BackendError('unsupported', 'The storage of this folder needs to know the size of a file in advance', { path })
         if (size !== undefined && (sent > size || last !== (sent === size))) throw wrongSize(size, sent)
-        if (!large) add(part, await this.#sendPart(grant, data, data.length, signal))
+        if (!large) add(part, await this.#sendPart(path, grant, part, data, data.length, signal))
         if (last) return { etags, sent }
         grant = await this.#grant(path, { ref: first.ref, part: part + 1 }, signal)
       }
@@ -139,30 +147,39 @@ export class FilesUploads {
   }
 
   /** Makes the file visible. */
-  async #finish(path: string, ref: string, size: number, etags: Etag[], { modified, metadata }: Completion, signal?: AbortSignal): Promise<WriteResult> {
-    const send = () => this.#client.request({
-      method: 'POST', url: `/files${encodePath(path)}`, timeout: LONG_TIMEOUT, ...(signal && { signal }),
-      json: { action: 'end', ref, size, ...(etags.length && { etags }), ...(modified !== undefined && { provided_mtime: modified }), ...(metadata && { custom_metadata: metadata }), async_finalize: true },
-      // After most failures the upload may be complete nevertheless, and its reference is gone then.
-      retries: 0,
-    })
-    const attempt = () => send().catch(async e => {
-      // A throttled request has certainly not been carried out.
-      if (!(e instanceof BackendError) || e.status !== 429) throw e
-      await sleep(e.retryAfter ?? 1000, signal)
-      return send()
-    })
-    for (let wait = 1; ; wait = Math.min(wait + 1, 3)) {
-      const response = await attempt()
-      if (response.status !== 202) {
-        const item = toItem(await response.json<FilesEntry>())
-        if (item.attributes.size !== undefined && item.attributes.size !== size) throw new BackendError('interoperability', `The server stored ${item.attributes.size} instead of ${size} bytes`, { path })
-        return { ref: refOf(item), attributes: item.attributes }
+  async #finish(path: string, ref: string, size: number, etags: Etag[], completion: Completion, signal?: AbortSignal): Promise<WriteResult> {
+    const { modified, metadata } = completion
+    let uncertain: BackendError | undefined
+    for (let polls = 0, failures = 0; ;) {
+      let wait: number
+      try {
+        const response = await this.#client.request({
+          method: 'POST', url: `/files${encodePath(path)}`, timeout: LONG_TIMEOUT, retries: 0, ...(signal && { signal }),
+          json: { action: 'end', ref, size, ...(etags.length && { etags }), ...(modified !== undefined && { provided_mtime: modified }), ...(metadata && { custom_metadata: metadata }), async_finalize: true },
+        })
+        if (response.status !== 202) return result(path, await response.json<FilesEntry>(), size)
+        // The server passes the file on to a remote mount; the same request asks for the outcome.
+        await response.discard()
+        wait = Math.min(++polls, 3) * 1000
+      } catch (e) {
+        const error = toBackendError(e)
+        // A completion uses up the reference. When it is gone after a lost answer, the file has to be there.
+        if (uncertain && typeOf(e) === 'not-found/file-upload-not-found') return await this.#completed(path, size, completion, signal) ?? fail(uncertain)
+        if (!error.retriable || signal?.aborted || ++failures > COMPLETION_RETRIES) throw error
+        // A throttled request has certainly not been carried out.
+        if (error.status !== 429) uncertain ??= error
+        wait = error.retryAfter ?? 500 * 2 ** (failures - 1)
       }
-      // The server passes the file on to a remote mount; the same request asks for the outcome.
-      await response.discard()
-      await sleep(wait * 1000, signal)
+      await sleep(wait, signal)
     }
+  }
+
+  /** The file at `path`, if it can be the one that was uploaded. */
+  async #completed(path: string, size: number, { modified }: Completion, signal?: AbortSignal): Promise<WriteResult | undefined> {
+    const entry = await this.#client.json<FilesEntry>({ url: `/file_actions/metadata${encodePath(path)}`, ...(signal && { signal }) }).catch(() => undefined)
+    // The server stores whole seconds.
+    const sameTime = modified === undefined || Math.abs(Date.parse(entry?.provided_mtime ?? '') - Date.parse(modified)) < 1000
+    return entry?.size === size && sameTime ? result(path, entry, size) : undefined
   }
 
   async #create(file: PathRef, options: WriteOptions): Promise<MultipartUpload> {
@@ -187,7 +204,7 @@ export class FilesUploads {
     }
     const data = await readAll(abortable(source, signal), size + 1).catch(e => { throw toBackendError(e) })
     if (data.length !== size) throw wrongSize(size, data.length)
-    const etag = await this.#sendPart(grant, data, size, signal)
+    const etag = await this.#sendPart(path, grant, number, data, size, signal)
     return { number, size, ...(etag !== undefined && { etag }) }
   }
 
@@ -197,6 +214,14 @@ export class FilesUploads {
       : [...parts].sort((a, b) => a.number - b.number).flatMap(p => p.etag === undefined ? [] : [{ part: p.number, etag: p.etag }])
     return this.#finish(upload.file.path, upload.id, Number(size), etags, JSON.parse(completion!) as Completion, options?.signal)
   }
+}
+
+function fail(error: BackendError): never { throw error }
+
+function result(path: string, entry: FilesEntry, size: number): WriteResult {
+  const item = toItem(entry)
+  if (item.attributes.size !== undefined && item.attributes.size !== size) throw new BackendError('interoperability', `The server stored ${item.attributes.size} instead of ${size} bytes`, { path })
+  return { ref: refOf(item), attributes: item.attributes }
 }
 
 function modifiedOf(options: WriteOptions): { modified?: string } { return options.modified === undefined ? {} : { modified: new Date(options.modified).toISOString() } }

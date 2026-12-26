@@ -22,7 +22,7 @@ function EditorChoice() {
   return (
     <Field label={t('Default editor:')} labelWidth={150}>
       <div className="pref-row">
-        <ComboBox value={id} items={items} onChange={setId} width={220} />
+        <ComboBox value={id} items={items} onChange={setId} width={260} />
         <Button label={t('Browse...')} onClick={() => { choose().catch(showError) }} />
       </div>
     </Field>

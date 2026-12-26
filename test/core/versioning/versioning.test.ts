@@ -107,3 +107,51 @@ describe('custom versioning', () => {
     expect(server.text('/d/a.txt')).toBe('x')
   })
 })
+
+describe('failures', () => {
+  const failing = (operation: string, code: 'connection-lost' | 'access-denied' | 'not-found', when: (path: string) => boolean = () => true) => (op: string, path: string) => { if (op === operation && when(path)) throw new BackendError(code) }
+
+  it('to delete old versions do not stop a new one from being saved', async () => {
+    const { server, session } = await connect()
+    const v = versioning({ 'versioning.limit': '1' })
+    server.put('/d/.duckversions/a-20230906102017.762.txt', 'v1'); server.put('/d/a.txt', 'v2')
+    server.before = failing('delete', 'access-denied')
+    await v.save(session, file('/d/a.txt'))
+    expect(stored(server).map(p => server.text(p))).toEqual(['v1', 'v2'])
+  })
+
+  it('to restore a version leave the current file at its place', async () => {
+    const { server, session } = await connect()
+    server.put('/d/.duckversions/a-20230906102017.762.txt', 'old'); server.put('/d/a.txt', 'current')
+    const [version] = await versioning().list(session, file('/d/a.txt'))
+    server.before = failing('move', 'access-denied', p => p === version!.path)
+    await expect(versioning().revert(session, version!)).rejects.toMatchObject({ code: 'access-denied' })
+    expect(server.text('/d/a.txt')).toBe('current')
+  })
+
+  it('to save the current file never let a version overwrite it', async () => {
+    const { server, session } = await connect()
+    server.put('/d/.duckversions/a-20230906102017.762.txt', 'old'); server.put('/d/a.txt', 'current')
+    const [version] = await versioning().list(session, file('/d/a.txt'))
+    server.before = failing('move', 'not-found', p => p === '/d/a.txt')
+    await expect(versioning().revert(session, version!)).rejects.toBeInstanceOf(BackendError)
+    expect(server.text('/d/a.txt')).toBe('current')
+  })
+
+  it('do not touch the current file when the version is gone', async () => {
+    const { server, session } = await connect()
+    server.put('/d/a.txt', 'current'); server.dir('/d/.duckversions')
+    await expect(versioning().revert(session, file('/d/.duckversions/a-20230906102017.762.txt'))).rejects.toMatchObject({ code: 'not-found' })
+    expect([server.text('/d/a.txt'), stored(server)]).toEqual(['current', []])
+  })
+})
+
+it('leaves links alone, because the new content is written to the file they lead to', async () => {
+  const { server, session } = await connect()
+  server.put('/d/target.txt', 'x')
+  server.nodes.set('/d/a.txt', { type: 'symlink', data: Buffer.alloc(0), attributes: {}, target: 'target.txt' })
+  expect(versioning().enabled(session, { path: '/d/a.txt', type: 'symlink' })).toBe(false)
+  await versioning().save(session, file('/d/a.txt'))
+  expect(server.nodes.get('/d/a.txt')?.type).toBe('symlink')
+  expect(stored(server)).toEqual([])
+})

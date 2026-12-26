@@ -452,6 +452,8 @@ describe('deepbox', () => {
     expect(await web(INBOX)).toEqual([`${base}/inbox`])
     expect(await web('/Section/Box')).toEqual([base])
     expect(await web('/Section')).toEqual([])
+    // The test server names an address without encryption.
+    await expect(session.features.read(file(`${DOCS}/a.txt`))).rejects.toMatchObject({ code: 'interoperability' })
     await session.close()
   })
 

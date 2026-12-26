@@ -37,6 +37,6 @@ user_folder proftpd-tls
 sudo proftpd --configtest --config /etc/proftpd/interop.conf
 sudo proftpd --config /etc/proftpd/interop.conf
 wait_for port_open 127.0.0.1 2122
-restart="sudo pkill proftpd; sleep 1; sudo proftpd --config /etc/proftpd/interop.conf"
+restart=$(restart_command "sudo pkill proftpd; sleep 1; sudo proftpd --config /etc/proftpd/interop.conf")
 target proftpd PROTOCOL=ftp PORT=2122 USER=$user PASSWORD=$password PATH=/home/$user/proftpd "RESTART=$restart"
 target proftpd-tls PROTOCOL=ftps PORT=2122 USER=$user PASSWORD=$password PATH=/home/$user/proftpd-tls "RESTART=$restart"

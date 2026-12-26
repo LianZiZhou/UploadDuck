@@ -51,6 +51,7 @@ export function CertificatePrompt({ request, onClose }: { request: Extract<Promp
     <PromptFrame width={520} caption={t('Certificate Error - {0}', request.hostname)} icon="warning" heading={t('The identity of {0} cannot be verified.', request.hostname)} message={t(request.reason)} onClose={reject}
       aside={<Button label={details ? t('Hide Certificate') : t('&Show Certificate')} disabled={!request.chain.length} onClick={() => setDetails(!details)} />}
       buttons={[{ label: t('Continue'), onClick: () => onClose({ accept: true, always }) }, { label: t('Disconnect'), default: true, onClick: reject }]}>
+      {request.changed && <div className="ud-text" role="alert"><b>{t('A different certificate was accepted for this server before. It may have been renewed, or someone is intercepting the connection. Ask the operator of the server if you are not sure.')}</b></div>}
       <div className="ud-text">{t('You might be connecting to a server that pretends to be {0}, which could put your confidential information at risk. Do you want to connect to the server anyway?', request.hostname)}</div>
       <CheckBox label={t('&Always trust this certificate when connecting to {0}', request.hostname)} checked={always} onChange={setAlways} />
       {details && <CertificateViewer chain={request.chain} />}

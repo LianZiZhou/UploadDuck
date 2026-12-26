@@ -28,6 +28,13 @@ export const schemeOf = (text: string) => /^([a-z][a-z0-9+.-]+):/i.exec(text)?.[
 /** Error messages must not show a password, not even a part of one. */
 const withoutPassword = (text: string) => text.replace(/:[^:@]*@/, ':********@')
 
+/** `parseHostReference` is made for input fields: it drops spaces around the address, which can be a part of the name here. */
+function literally(input: string, local: boolean): string {
+  const text = input.replace(/^\s+|\s+$/g, spaces => encodeURIComponent(spaces))
+  // A drive letter after `file:` would be taken for a folder in the home folder.
+  return local ? text.replace(/^(file:(?:\/\/)?)(?=[a-z]:(?:[\\/]|$))/i, '$1/') : text
+}
+
 export interface TargetContext {
   profiles: ProfileRegistry
   preferences: PreferenceStore
@@ -49,7 +56,7 @@ export function parseTarget(input: string, { profiles, preferences, bookmarks, d
   const unnamed: PreferenceStore = { ...preferences, getString: (key, fallback) => key === 'connection.login.name' ? '' : preferences.getString(key, fallback) }
   let reference
   try {
-    reference = parseHostReference(input.replace(/%2A/gi, LITERAL_STAR).replace(/%3F/gi, LITERAL_QUESTION), profiles, unnamed, profile ? { descriptor: profile } : {})
+    reference = parseHostReference(literally(input, (profile ?? known[0]!).category === 'local').replace(/%2A/gi, LITERAL_STAR).replace(/%3F/gi, LITERAL_QUESTION), profiles, unnamed, profile ? { descriptor: profile } : {})
   } catch (e) {
     if (shown !== input) throw new UsageError(`${shown} is not a valid URL. Special characters in passwords have to be written in percent-encoding, such as %2F for /`)
     throw new UsageError(toBackendError(e).message)

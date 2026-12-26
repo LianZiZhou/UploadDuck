@@ -37,7 +37,7 @@
 
 每个安装包都包含 `uduck`。deb 和 rpm 包会把它安装为 `/usr/bin/uduck`。其他情况下，请把它所在的文件夹加入 `PATH`，或者创建链接：
 
-- Windows：程序文件夹的 `resources\bin` 中有 `uduck.cmd`。
+- Windows：程序文件夹的 `resources\bin` 中有 `uduck.exe`。
 - macOS：`sudo ln -s /Applications/UploadDuck.app/Contents/Resources/bin/uduck /usr/local/bin/uduck`
 - Linux（解压的归档）：`resources/bin/uduck`
 

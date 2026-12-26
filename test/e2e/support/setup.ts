@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, relative, resolve } from 'node:path'
 import { APP, ROOT, WORK } from './folders.ts'
+
+const DAY = 86_400_000
 
 /** Builds the application and puts a stand-in for the credential store of the system next to it. */
 export default function setup(): void {
@@ -17,5 +19,8 @@ export default function setup(): void {
   cpSync(join(ROOT, 'test', 'e2e', 'support', 'keyring.cjs'), join(keyring, 'index.js'))
   writeFileSync(join(keyring, 'package.json'), JSON.stringify({ name: '@napi-rs/keyring', main: 'index.js' }))
   if (createRequire(join(APP, 'engine.cjs')).resolve('@napi-rs/keyring') !== join(keyring, 'index.js')) throw new Error('The application would use the credential store of the user')
-  rmSync(join(WORK, 'runs'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  // Profiles of failed tests are kept for a while. Newer ones may belong to tests that run at the same time.
+  const runs = join(WORK, 'runs')
+  mkdirSync(runs, { recursive: true })
+  for (const name of readdirSync(runs)) if (Date.now() - statSync(join(runs, name)).birthtimeMs > DAY) rmSync(join(runs, name), { recursive: true, force: true })
 }

@@ -142,7 +142,7 @@ export class StoregateSession extends BaseSession {
       const done = result && (operation === 'move' && result.id === file.id
         // A replaced file may have kept its id.
         || (isSame(result, file) && (operation === 'copy' || !await this.#find(source.path, signal))))
-      if (!done) throw new BackendError('interoperability', `Storegate did not ${operation} the item as requested`)
+      if (!done) throw new BackendError('interoperability', operation === 'move' ? 'Storegate did not move the item as requested' : 'Storegate did not copy the item as requested')
       return toItem(target.path, result)
     } catch (e) { throw withPath(e, source.path) }
   }

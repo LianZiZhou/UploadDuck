@@ -8,10 +8,10 @@ import type { ListOptions, PathRef, RemoteItem, Session, WriteOptions } from '..
 import { privateFolder } from '../core/editor/private-folder.ts'
 import { currentRef } from '../core/editor/replace.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
+import { numbered } from '../core/transfer/names.ts'
 import { Slots } from '../core/transfer/slots.ts'
 import { mapLimit, throwIfAborted } from '../core/util/async.ts'
-import { numbered } from '../core/transfer/names.ts'
-import { basename, isFolder, joinPath, refOf } from '../core/util/paths.ts'
+import { basename, childRef, isFolder, refOf } from '../core/util/paths.ts'
 import { CountingStream } from '../core/util/streams.ts'
 
 /** Access to a server for one task. Every step borrows a connection of its own, so that other tasks can go on in between. */
@@ -27,12 +27,14 @@ export interface Remote {
 }
 
 const DELETE_BATCH = 1000
+/** Time to remove an incomplete copy, also after the user has cancelled. */
+const CLEANUP_MS = 10_000
 /** Files in the temporary folder start with this and the id of the process they belong to. */
 export const COPY_PREFIX = 'copy-'
 
 const codeOf = (e: unknown) => toBackendError(e).code
 /** Without the ids of the file that is there now. */
-const placeOf = ({ path, type, region }: PathRef): PathRef => ({ path, type, ...(region !== undefined && { region }) })
+const placeOf = ({ path, type, region, parentId }: PathRef): PathRef => ({ path, type, ...(region !== undefined && { region }), ...(parentId !== undefined && { parentId }) })
 
 async function find(session: Session, ref: PathRef, signal: AbortSignal): Promise<RemoteItem | undefined> {
   try { return await session.features.stat(ref, { signal }) } catch (e) {
@@ -65,7 +67,7 @@ export function listFolder(remote: Remote, folder: PathRef, options: Pick<ListOp
  * Keeps the steps of an operation on many files within the limit, however deep the folders are. After a failure no further
  * step begins, and the failure is reported when those under way have ended.
  */
-async function together<T>(remote: Remote, fn: (remote: Remote) => Promise<T>): Promise<T> {
+export async function together<T>(remote: Remote, fn: (remote: Remote) => Promise<T>): Promise<T> {
   const slots = new Slots(remote.parallel)
   const running = new Set<Promise<unknown>>()
   let failed = false
@@ -157,7 +159,7 @@ export function create(remote: Remote, target: PathRef, run: (session: Session) 
 
 async function removeBatch(remote: Remote, batch: PathRef[], trash = false): Promise<void> {
   const gone = new Set<string>()
-  const key = (i: PathRef) => `${i.path}\n${i.versionId ?? ''}`
+  const key = (i: PathRef) => JSON.stringify([i.path, i.versionId, i.fileId])
   const onDeleted = (item: PathRef) => { gone.add(key(item)); remote.status(`Deleting ${basename(item.path)}`) }
   let repeated = false
   await remote.use(async s => {
@@ -211,18 +213,18 @@ function reportKept(kept: string[]): void {
 
 // ---- copies
 
-/** Whether the folder was there already, as far as the server tells. */
-async function ensureFolder(remote: Remote, target: PathRef): Promise<boolean> {
+/** Creates a folder. `existed` says whether it was there already, as far as the server tells. */
+async function ensureFolder(remote: Remote, target: PathRef): Promise<{ folder: PathRef; existed: boolean }> {
   try {
-    await remote.use(async s => {
+    const folder = await remote.use(async s => {
       if (!s.features.mkdir) throw new BackendError('unsupported', 'Folders cannot be created on this server')
-      await s.features.mkdir(target, { signal: remote.signal })
+      return s.features.mkdir(target, { signal: remote.signal })
     })
-    return false
+    return { folder, existed: false }
   } catch (e) {
     const existing = await findItem(remote, target).catch(() => undefined)
     if (!existing || !isFolder(existing)) throw e
-    return true
+    return { folder: existing, existed: true }
   }
 }
 
@@ -232,17 +234,17 @@ interface Placed { child: RemoteItem; target: PathRef; overwrite: boolean }
  * children can have the same name, because some providers allow it or because the target ignores case.
  */
 async function placeChildren(remote: Remote, source: PathRef, target: PathRef, overwrite: boolean): Promise<Placed[]> {
-  const existed = await ensureFolder(remote, target) || overwrite
+  const { folder, existed } = await ensureFolder(remote, target)
   const children = await listFolder(remote, source)
   const caseSensitive = await remote.use(async s => s.descriptor.caseSensitive)
   const key = (name: string) => caseSensitive ? name : name.normalize('NFC').toLowerCase()
-  const before = new Set(existed ? (await listFolder(remote, target, { onUnreadable: () => undefined })).map(i => key(i.name)) : [])
+  const before = new Set(existed || overwrite ? (await listFolder(remote, folder, { onUnreadable: () => undefined })).map(i => key(i.name)) : [])
   const used = new Set<string>()
   return children.map(child => {
     let name = child.name
     for (let n = 2; used.has(key(name)) || (n > 2 && before.has(key(name))); n++) name = numbered(child.name, n)
     used.add(key(name))
-    return { child, target: { path: joinPath(target.path, name), type: child.type }, overwrite: before.has(key(name)) }
+    return { child, target: childRef({ ...target, ...(folder.fileId !== undefined && { fileId: folder.fileId }) }, name, child.type), overwrite: before.has(key(name)) }
   })
 }
 
@@ -282,7 +284,8 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
   const { size, modified, mode, contentType, metadata }: RemoteItem['attributes'] = source.type === 'symlink' ? {} : source.attributes
   const attributes: WriteOptions = { signal, ...(modified !== undefined && { modified }), ...(mode !== undefined && { mode }), ...(contentType !== undefined && { contentType }), ...(metadata && { metadata }) }
   const complete = (bytes: number) => {
-    if (size !== undefined && bytes !== size) throw new BackendError('interoperability', `Only ${bytes} of ${size} bytes of ${source.name} could be read`, { path: source.path })
+    if (size === undefined || bytes === size) return
+    throw new BackendError('interoperability', bytes < size ? `Only ${bytes} of ${size} bytes of ${source.name} could be read` : `${source.name} has changed while it was being copied`, { path: source.path })
   }
   /** Writes to `target`, which a lost attempt may have left behind incomplete. */
   const write = async (s: Session, repeated: boolean, content: Readable, length: number | undefined): Promise<void> => {
@@ -291,11 +294,17 @@ async function streamFile(remote: Remote, source: RemoteItem, target: PathRef, e
     pipeline(content, counter, { signal }).catch(() => undefined)
     try {
       await s.features.write!(file, counter, { ...attributes, exists: exists || repeated, ...(length !== undefined && { size: length }) })
+      complete(counter.bytes)
+    } catch (e) {
+      // A part of a file looks like a whole one. With `conflict` it is the file of somebody else.
+      if (!exists && codeOf(e) !== 'conflict') await s.features.delete?.run([file], { signal: AbortSignal.timeout(CLEANUP_MS) }).catch(() => undefined)
+      throw e
     } finally { counter.destroy() }
-    complete(counter.bytes)
     if (!verify) return
     const stored = (await s.features.stat(file, { signal })).attributes.size
-    if (stored !== counter.bytes) throw new BackendError('interoperability', `The copy of ${source.name} has ${stored ?? 'an unknown number of'} instead of ${counter.bytes} bytes. The original was kept`, { path: source.path })
+    if (stored === counter.bytes) return
+    const problem = stored === undefined ? `The server does not tell the size of the copy of ${source.name}` : `The copy of ${source.name} has ${stored} instead of ${counter.bytes} bytes`
+    throw new BackendError('interoperability', `${problem}. The original was kept`, { path: source.path })
   }
   const direct = await change(remote, async (s, repeated) => {
     if (!s.features.write) throw new BackendError('unsupported', 'The connection is read-only')

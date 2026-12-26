@@ -11,7 +11,7 @@ import type { Browsers } from './browsers.ts'
 import type { Connection } from './connection.ts'
 import { sameServer } from './context.ts'
 import type { EngineContext } from './context.ts'
-import { asStored, crossVaults } from './vaults.ts'
+import { asStored, crossVaults, whileOpen } from './vaults.ts'
 
 /** Remembers in the transfer which vaults its files are in, so that it can be started again later. */
 const VAULTS = 'cryptomator.vaults'
@@ -170,12 +170,12 @@ export class Transfers {
     try {
       await this.#openVaults(connection, host, this.#run(transfer))
       const mode = this.#mode(host)
-      /** Without its vault, a file would be stored or read as it is. */
-      const guarded = (use: SessionPool['use']): SessionPool['use'] => isStored(host) ? asStored(connection.vaults.service, use) : async (fn, o) => {
-        const locked = vaultsOf(host).find(v => !connection.vaults.service.find(v))
-        if (locked !== undefined) throw new BackendError('vault-failure', `The vault ${basename(locked)} is locked`, { path: locked })
-        return use(fn, o)
+      const vaults = vaultsOf(host)
+      const check = () => {
+        const closed = vaults.find(v => !connection.vaults.service.find(v))
+        if (closed !== undefined) throw new BackendError('vault-failure', `The vault ${basename(closed)} is not open anymore`, { path: closed })
       }
+      const guarded = (use: SessionPool['use']): SessionPool['use'] => isStored(host) ? asStored(connection.vaults.service, use) : vaults.length ? (fn, o) => use(s => fn(whileOpen(s, check)), o) : use
       if (mode === 'browser' && this.#browsers.all().some(b => b.connection === connection)) {
         const { pool } = connection
         return { host: pool.host, descriptor: pool.descriptor, size: pool.size, use: guarded((fn, o) => connection.pool.use(fn, o)), close: release }

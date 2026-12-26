@@ -20,6 +20,8 @@ export interface KdcOptions {
   keys: Record<string, Key>
   /** Realms to refer to, by the name of the service. */
   referrals?: Record<string, string>
+  /** Other names of services. */
+  aliases?: Record<string, string>
   /** Milliseconds that the clock is ahead. */
   offset?: number
   /** Longest answer over UDP. */
@@ -32,8 +34,8 @@ export interface TestKdc {
   port: number
   /** `<transport> <service>` for each request that was understood. */
   requests: string[]
-  /** Message types of errors sent. */
-  errors: number[]
+  /** Requests that were not valid. */
+  errors: unknown[]
   options: KdcOptions
   close(): Promise<void>
 }
@@ -82,15 +84,14 @@ function answer(request: Buffer, o: KdcOptions, log: (service: string) => void):
     return { ticket: f.read(context(3)), authenticator: f.read(context(4)) }
   })
   // The ticket was issued by this KDC, or by one that refers to it.
-  const { part, granting } = sequence(only(ticket, application(1)), f => {
+  const part = sequence(only(ticket, application(1)), f => {
     f.read(context(0))
     const issuer = readString(f.read(context(1)))
     const name = readNames(f)
     const granting = o.keys[issuer === o.realm ? name.join('/') : `${name.join('/')}@${issuer}`]
     if (!granting) throw new Error(`No key for ${name.join('/')}@${issuer}`)
-    return { part: only(unseal(f.read(context(3)), granting, 2), application(3)), granting }
+    return only(unseal(f.read(context(3)), granting, 2), application(3))
   })
-  void granting
   const session = sequence(part, f => {
     f.read(context(0))
     const key = sequence(f.read(context(1)), k => ({ type: readInteger(k.read(context(0))), value: readOctets(k.read(context(1))) }))
@@ -111,7 +112,7 @@ function answer(request: Buffer, o: KdcOptions, log: (service: string) => void):
   const service = wanted.name.join('/')
   log(service)
   const referral = wanted.options & 0x10000 && o.referrals?.[service]
-  const server: Principal = { type: 2, realm: o.realm, name: referral ? ['krbtgt', referral] : wanted.name }
+  const server: Principal = { type: 2, realm: o.realm, name: referral ? ['krbtgt', referral] : o.aliases?.[service]?.split('/') ?? wanted.name }
   const key = o.keys[server.name.join('/')]
   if (!key) return error(7, o, clock)
   const type = wanted.enctypes.find(t => t === key.type) ?? wanted.enctypes[0]!
@@ -136,9 +137,9 @@ export function error(code: number, o: Pick<KdcOptions, 'realm'>, clock = now())
 }
 
 export async function startKdc(options: KdcOptions): Promise<TestKdc> {
-  const requests: string[] = [], errors: number[] = []
+  const requests: string[] = [], errors: unknown[] = []
   const handle = (request: Buffer, transport: string): Buffer | undefined => {
-    try { return answer(request, options, service => requests.push(`${transport} ${service}`)) } catch (e) { errors.push(1); console.error('KDC:', e); return error(60, options) }
+    try { return answer(request, options, service => requests.push(`${transport} ${service}`)) } catch (e) { errors.push(e); console.error('KDC:', e); return error(60, options) }
   }
   const tcp = net.createServer(socket => {
     let data = Buffer.alloc(0)
@@ -154,15 +155,26 @@ export async function startKdc(options: KdcOptions): Promise<TestKdc> {
       setTimeout(() => socket.end(reply.subarray(10)), 5)
     })
   })
-  await new Promise<void>(done => tcp.listen(0, '127.0.0.1', done))
-  const { port } = tcp.address() as net.AddressInfo
-  const udp = dgram.createSocket('udp4')
+  const { port, udp } = await listen(tcp)
   udp.on('message', (data, from) => {
     const reply = handle(data, 'udp')!
     udp.send(reply.length > (options.udpLimit ?? 65000) ? error(52, options) : reply, from.port, from.address)
   })
-  await new Promise<void>(done => udp.bind(port, '127.0.0.1', done))
   return { port, requests, errors, options, close: async () => { udp.close(); await new Promise(done => tcp.close(done)) } }
+}
+
+/** Listens on a port that is free for TCP and UDP: other programs use the same numbers. */
+async function listen(tcp: net.Server): Promise<{ port: number; udp: dgram.Socket }> {
+  for (let attempt = 0; ; attempt++) {
+    await new Promise<void>(done => tcp.listen(0, '127.0.0.1', done))
+    const { port } = tcp.address() as net.AddressInfo
+    const udp = dgram.createSocket('udp4')
+    const failure = await new Promise<Error | undefined>(done => udp.once('error', done).bind(port, '127.0.0.1', () => done(undefined)))
+    if (!failure) return { port, udp }
+    udp.close()
+    await new Promise(done => tcp.close(done))
+    if (attempt === 10) throw failure
+  }
 }
 
 // ---- files
@@ -179,7 +191,7 @@ export function cacheFile(principal: Principal, entries: CacheEntry[], { version
     name(e.client), name(e.server), u16(e.key.type), ...version === 3 ? [u16(e.key.type)] : [], data32(e.key.value), u32(e.authTime ?? now()), u32(0), u32(e.endTime), u32(0), Buffer.from([0]), u32(e.flags ?? FORWARDABLE),
     u32(1), u16(2), data32(Buffer.from([127, 0, 0, 1])), u32(1), u16(1), data32('data'), data32(e.ticket), data32(''),
   ])
-  const header = version === 4 ? data16(offset === undefined ? '' : Buffer.concat([u16(1), u16(8), u32(Math.floor(offset / 1000)), u32(offset % 1000 * 1000)])) : Buffer.alloc(0)
+  const header = version === 4 ? data16(offset === undefined ? '' : Buffer.concat([u16(1), u16(8), u32(Math.trunc(offset / 1000)), u32(offset % 1000 * 1000)])) : Buffer.alloc(0)
   const setting = entry({ client: principal, server: { type: 0, realm: 'X-CACHECONF:', name: ['krb5_ccache_conf_data', 'fast_avail'] }, key: { type: 0, value: Buffer.alloc(0) }, endTime: 0, authTime: 0, ticket: Buffer.from('yes') })
   return Buffer.concat([Buffer.from([5, version]), header, name(principal), ...settings ? [setting] : [], ...entries.map(entry)])
 }

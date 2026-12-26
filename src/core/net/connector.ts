@@ -51,12 +51,12 @@ export function createConnector(config: ConnectorOptions): Connector {
     proxy, timeout, signal: o.signal, authority: `${o.host.includes(':') ? `[${o.host}]` : o.host}:${o.port}`,
     dial: async () => {
       const socket = await tcp(proxy.host, proxy.port, timeout, o.signal)
-      return proxy.kind === 'https' ? secure(socket, proxy.host, {}, timeout, o.signal) : socket
+      return proxy.kind === 'https' ? secure(socket, proxy.host, {}, timeout, o.signal, proxy.port) : socket
     },
   })
 
   /** TLS handshake; certificates that fail validation are referred to the trust callback. */
-  function secure(socket: Duplex, host: string, t: TlsOptions, timeout: number, signal?: AbortSignal): Promise<tls.TLSSocket> {
+  function secure(socket: Duplex, host: string, t: TlsOptions, timeout: number, signal?: AbortSignal, port = t.port): Promise<tls.TLSSocket> {
     return new Promise((resolve, reject) => {
       const servername = t.servername ?? host
       const s = tls.connect({
@@ -85,7 +85,7 @@ export function createConnector(config: ConnectorOptions): Connector {
           : !s.authorized ? String((s.authorizationError as Error | string | undefined) ?? 'Certificate is not trusted')
           : tls.checkServerIdentity(servername, s.getPeerCertificate(true))?.message
         if (reason === undefined) { cleanup(); return resolve(s) }
-        config.trust.verify(servername, chainOf(s), reason).then(
+        config.trust.verify(servername, chainOf(s), reason, port).then(
           ok => { if (ok) { cleanup(); resolve(s) } else fail(new BackendError('certificate-rejected', reason)) }, fail)
       })
     })
@@ -100,7 +100,7 @@ export function createConnector(config: ConnectorOptions): Connector {
       if (o.signal?.aborted) { socket.destroy(); throw new BackendError('canceled') }
       socket.setNoDelay(true)
       socket.setKeepAlive(true, 30_000)
-      return o.tls ? secure(socket, o.host, o.tls, timeout, o.signal) : socket
+      return o.tls ? secure(socket, o.host, o.tls, timeout, o.signal, o.port) : socket
     },
     upgrade: (socket, host, options) => secure(socket, host, options, defaultTimeout),
   }

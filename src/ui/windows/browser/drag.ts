@@ -25,10 +25,14 @@ export function startDrag(e: DragEvent, controller: Controller, items: RemotePay
   dragged = { browserId: controller.id, host, items }
   writePayload(e.dataTransfer, dragged)
   e.dataTransfer.effectAllowed = 'copyMove'
+  window.addEventListener('dragend', () => { dragged = undefined }, { once: true })
+  hintOutside(controller, t('Hold down Alt while dragging to copy files to other applications.'))
+}
+/** Tells how it works after a drag that ended outside of the window without a result. */
+export function hintOutside(controller: Controller, hint: string): void {
   window.addEventListener('dragend', end => {
-    dragged = undefined
     const outside = end.clientX < 0 || end.clientY < 0 || end.clientX > innerWidth || end.clientY > innerHeight
-    if (outside && end.dataTransfer?.dropEffect === 'none') controller.showHint(t('Hold down Alt while dragging to copy files to other applications.'))
+    if (outside && end.dataTransfer?.dropEffect === 'none') controller.showHint(hint)
   }, { once: true })
 }
 /** Ctrl copies; on the Mac it is the Option key. */

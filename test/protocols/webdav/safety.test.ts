@@ -295,6 +295,7 @@ describe('safety', () => {
     expect(moves).toHaveLength(2)
   })
   it('does not let one canceled upload decide for the others', async () => {
+    serve((req, res) => { req.resume(); root(res) })
     const { session } = await openSession(front.port)
     const files = new Map<string, Buffer>([['/f', Buffer.from('01')], ['/g', Buffer.from('01')]])
     serve(async (req, res) => {
@@ -310,6 +311,71 @@ describe('safety', () => {
     await append('/g')
     await first
     expect([...files].map(([name, data]) => name + data)).toEqual(['/f01', '/g0123'])
+    await session.close()
+  })
+  describe('address of the target', () => {
+    /** Renames on a server that only accepts some forms of its address. */
+    const rename = async (accepts: (destination: string) => boolean, times = 1) => {
+      serve((req, res) => { req.resume(); root(res) })
+      const { session } = await openSession(front.port, { options: { 'connection.retry': '2' } })
+      const seen: string[] = []
+      let name = '/n0'
+      serve((req, res) => {
+        req.resume()
+        if (req.method === 'PROPFIND') return req.url === name ? multistatus(res, [{ href: name }]) : res.writeHead(404).end()
+        const destination = String(req.headers.destination)
+        seen.push(destination)
+        if (!accepts(destination)) return res.writeHead(destination.startsWith('/') ? 400 : 502).end()
+        name = new URL(destination, 'http://x').pathname
+        res.writeHead(201).end()
+      })
+      try { for (let i = 0; i < times; i++) await session.features.move!.run(file(`/n${i}`), file(`/n${i + 1}`)); return seen } finally { await session.close() }
+    }
+    it('tries the path when the server does not know its address, and remembers it', async () => {
+      expect(await rename(d => d.startsWith('/'), 2)).toEqual([`http://127.0.0.1:${front.port}/n1`, '/n1', '/n2'])
+    })
+    it('names the cause when no form is accepted', async () => {
+      await expect(rename(() => false)).rejects.toMatchObject({ code: 'unsupported', message: expect.stringContaining('Destination') })
+    })
+  })
+  it('stores properties that the server left out of its answer', async () => {
+    // Tomcat 11 keeps the last property of each namespace in a request and only mentions that one.
+    const stored = new Map<string, string>()
+    let requests = 0
+    serve(async (req, res) => {
+      const body = (await readAll(req)).toString()
+      if (req.method === 'PROPPATCH') {
+        requests++
+        const last = new Map([...body.matchAll(/<x:([\w-]+) xmlns:x="([^"]+)">([^<]*)</g)].map(m => [m[2]!, m]))
+        for (const [ns, m] of last) stored.set(`${ns} ${m[1]}`, m[3]!)
+        return multistatus(res, [`<D:response><D:href>/f</D:href><D:propstat><D:prop>${[...last.values()].map(m => `<x:${m[1]} xmlns:x="${m[2]}"/>`).join('')}</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`])
+      }
+      multistatus(res, [{ href: req.url!, folder: req.url === '/', props: '<D:getlastmodified>Tue, 05 Mar 2024 10:20:30 GMT</D:getlastmodified>' + [...stored].map(([k, v]) => { const [ns, name] = k.split(' '); return `<x:${name} xmlns:x="${ns}">${v}</x:${name}>` }).join('') }])
+    })
+    const { session } = await openSession(front.port)
+    await session.features.metadata!.set(file('/f'), { first: '1', second: '2', '{urn:x}third': '3' })
+    expect(await session.features.metadata!.get(file('/f'))).toEqual({ first: '1', second: '2', '{urn:x}third': '3' })
+    expect(requests).toBe(2)
+    const modified = Date.UTC(2020, 1, 29, 12, 34, 56)
+    await session.features.timestamps!.set(file('/f'), { modified })
+    expect((await session.features.stat(file('/f'))).attributes.modified).toBe(modified)
+    await session.close()
+  })
+  it('stores dates like the clients of ownCloud where nothing else works', async () => {
+    // rclone refuses every property but this one.
+    let date = 'Tue, 05 Mar 2024 10:20:30 GMT'
+    serve(async (req, res) => {
+      const body = (await readAll(req)).toString()
+      if (req.method !== 'PROPPATCH') return multistatus(res, [{ href: req.url!, folder: req.url === '/', props: `<D:getlastmodified>${date}</D:getlastmodified>` }])
+      const seconds = /<D:lastmodified>(\d+)</.exec(body)?.[1]
+      if (seconds) date = new Date(Number(seconds) * 1000).toUTCString()
+      const names = [...body.matchAll(/<(?:D:prop><)?(D:\w*lastmodified|x:\w+ xmlns:x="[^"]+")>/g)].map(m => `<${m[1]}/>`).join('')
+      multistatus(res, [`<D:response><D:href>/f</D:href><D:propstat><D:prop>${names}</D:prop><D:status>HTTP/1.1 ${seconds ? '200 OK' : '403 Forbidden'}</D:status></D:propstat></D:response>`])
+    })
+    const { session } = await openSession(front.port)
+    const modified = Date.UTC(2020, 1, 29, 12, 34, 56)
+    await session.features.timestamps!.set(file('/f'), { modified })
+    expect((await session.features.stat(file('/f'))).attributes.modified).toBe(modified)
     await session.close()
   })
   it('submits the locks of everything a request changes', async () => {

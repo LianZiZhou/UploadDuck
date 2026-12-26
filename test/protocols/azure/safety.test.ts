@@ -83,6 +83,36 @@ describe('answers that get lost', () => {
   })
 })
 
+describe('moving without hierarchical namespace', () => {
+  let flat: Session
+  beforeEach(async () => { mock.hierarchical = false; flat = (await mock.connect({ options: { 'connection.retry': '1' } })).session; mock.log = []; return async () => { mock.hierarchical = true; await flat.close() } })
+  it('copies and deletes files', async () => {
+    mock.put('fs', 'a', 'content'); mock.put('fs', 'c', 'content')
+    const move = flat.features.move!
+    expect(move.recursive).toBe(false)
+    expect(await move.run(file('/fs/a'), file('/fs/b'))).toMatchObject({ path: '/fs/b', attributes: { size: 7 } })
+    expect(await names('/fs')).toEqual(['b', 'c'])
+    await expect(move.run(file('/fs/b'), file('/fs/c'))).rejects.toMatchObject({ code: 'conflict' })
+    await expect(move.run(file('/fs/b'), file('/fs/b'), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
+    lose('DELETE blob')
+    await move.run(file('/fs/b'), file('/fs/c'), { overwrite: true })
+    expect(await names('/fs')).toEqual(['c'])
+  })
+  it('does not delete a file that was replaced while it was copied', async () => {
+    mock.put('fs', 'a', 'first')
+    mock.lose = o => { if (o === 'PUT copy') { mock.lose = undefined; mock.put('fs', 'a', 'second') } return false }
+    await expect(flat.features.move!.run(file('/fs/a'), file('/fs/b'))).rejects.toMatchObject({ code: 'conflict' })
+    expect([await text(file('/fs/a')), await text(file('/fs/b'))]).toEqual(['second', 'first'])
+  })
+  it('keeps the source until a copy in the background is complete', async () => {
+    mock.put('fs', 'a', 'content')
+    Object.assign(mock, { denySyncCopy: true, copyPolls: 2, failCopy: '500 InternalServerError' })
+    await expect(flat.features.move!.run(file('/fs/a'), file('/fs/b'))).rejects.toMatchObject({ code: 'interoperability' })
+    mock.failCopy = undefined
+    expect(await text(file('/fs/a'))).toBe('content')
+  })
+})
+
 describe('replacing', () => {
   it('keeps the old folder when the new one cannot take its place', async () => {
     mock.put('fs', 'old/precious', 'data')
@@ -95,9 +125,18 @@ describe('replacing', () => {
     await expect(s.features.move!.run(folder('/fs/a/a'), folder('/fs/a'), { overwrite: true })).rejects.toMatchObject({ code: 'conflict' })
     expect(await text(file('/fs/a/a/x'))).toBe('x')
   })
+  it('does not delete a file that somebody else completes while an upload is aborted', async () => {
+    const mp = s.features.multipart!, upload = await mp.create(file('/fs/x'), {})
+    await mp.uploadPart(upload, 1, bufferStream('part'), { offset: 0, size: 4 })
+    // After the look at the file, before the staged blocks are deleted.
+    mock.lose = o => { if (o === 'HEAD blob') { mock.lose = undefined; mock.put('fs', 'x', 'theirs') } return false }
+    await mp.abort(upload)
+    expect(await text(file('/fs/x'))).toBe('theirs')
+  })
   it('leaves files alone that cannot take blocks until the upload is complete', async () => {
     // Written by an analytics job with the Data Lake Storage API.
-    mock.put('fs', 'dir/table.csv', 'old', { dfs: true })
+    const acl = 'user::rw-,user:11059fcc-5514-4800-b5f8-49808b9cfab6:r--,group::---,mask::r--,other::---'
+    mock.put('fs', 'dir/table.csv', 'old', { dfs: true, acl })
     const mp = s.features.multipart!
     const cancelled = await mp.create(file('/fs/dir/table.csv'), {})
     await mp.uploadPart(cancelled, 1, bufferStream('part'), { offset: 0, size: 4 })
@@ -108,6 +147,7 @@ describe('replacing', () => {
     expect(await text(file('/fs/dir/table.csv'))).toBe('old')
     expect(await mp.complete(structuredClone(upload), parts)).toMatchObject({ ref: { path: '/fs/dir/table.csv' }, attributes: { size: 3 } })
     expect(await text(file('/fs/dir/table.csv'))).toBe('new')
+    expect(mock.node('fs', 'dir/table.csv')!.acl).toBe(acl)
     expect(await names('/fs/dir')).toEqual(['table.csv'])
   })
 })

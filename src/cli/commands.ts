@@ -1,14 +1,16 @@
-import { mkdir, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ExistsAction, PathRef, RemoteItem, SyncAction, TransferRoot } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import { sanitizeLocalName } from '../core/transfer/index.ts'
 import { throwIfAborted } from '../core/util/async.ts'
-import { isDescendant, isFolder, joinPath, normalizePath, refOf, volumeOf } from '../core/util/paths.ts'
+import { basename, dirname, isDescendant, isFolder, joinPath, normalizePath, refOf, volumeOf } from '../core/util/paths.ts'
 import { emptyStream } from '../core/util/streams.ts'
 import { createCustomOriginCdn } from '../protocols/cdn/index.ts'
 import { customOrigin } from '../engine/capabilities.ts'
-import { deleteTree, moveTree } from '../engine/tree.ts'
+import { relocate } from '../engine/relocate.ts'
+import { deleteTree, listFolder } from '../engine/tree.ts'
+import { crossVaults } from '../engine/vaults.ts'
 import { SYNC_ACTIONS, UsageError } from './arguments.ts'
 import type { Command } from './arguments.ts'
 import { defaultDirection } from './context.ts'
@@ -16,6 +18,7 @@ import type { Context, Opened } from './context.ts'
 import { edit } from './edit.ts'
 import { formatLong, printable } from './format.ts'
 import { expandLocal, localName, parseLocal } from './local.ts'
+import type { Server } from './server.ts'
 import { transfer } from './transfers.ts'
 
 type Run = (context: Context, args: string[]) => Promise<void>
@@ -69,6 +72,13 @@ const list = (long: boolean): Run => async (context, args) => {
 const existsAction = ({ options }: Context): { exists?: ExistsAction } => options.existing === undefined ? {} : { exists: options.existing === 'cancel' ? 'ask' : options.existing as ExistsAction }
 const isDirectory = async (path: string) => (await stat(path).catch(() => undefined))?.isDirectory() === true
 
+/** Files that would replace each other get different names, which nobody would notice otherwise. */
+function announceNumbers(context: Context, names: string[]): void {
+  const seen = new Set<string>(), twice = new Set<string>()
+  for (const name of names) (seen.has(name) ? twice : seen).add(name)
+  if (twice.size) info(context, `Several files have the same name, and all but the first get a number: ${[...twice].map(printable).join(', ')}`)
+}
+
 const download: Run = async (context, args) => {
   const local = parseLocal(args[1] ?? '.', context.profiles)
   const { target, server } = await one(context, args)
@@ -80,6 +90,7 @@ const download: Run = async (context, args) => {
     const contents = !target.pattern && (target.folder || item.path === '/')
     return { remote: refOf(item), local: contents || !inside ? local.path : join(local.path, sanitizeLocalName(item.name)) }
   })
+  announceNumbers(context, roots.map(r => r.local!))
   await transfer(context, { kind: 'download', server, roots, ...existsAction(context) })
 }
 
@@ -97,6 +108,7 @@ const upload: Run = async (context, args) => {
     const whole = !target.folder || (local.isFolder && local.folder)
     return { remote: server.ref(whole ? path : joinPath(path, localName(local.path)), local.isFolder ? 'directory' : 'file'), local: local.path }
   })
+  announceNumbers(context, roots.map(r => r.remote.path))
   await transfer(context, { kind: 'upload', server, roots, ...existsAction(context) })
 }
 
@@ -108,12 +120,14 @@ const synchronize: Run = async (context, args) => {
   const choice = existing === undefined ? undefined : SYNC_ACTIONS[existing as keyof typeof SYNC_ACTIONS][0]
   const sync: SyncAction | undefined = choice === 'default' ? defaultDirection(context.preferences) : choice
   if (sync === 'cancel') return
-  if (!await isDirectory(local.path)) {
-    if (sync === 'upload') throw new BackendError('local-not-found', 'The folder does not exist', { path: local.path })
-    await mkdir(local.path, { recursive: true }).catch(e => { throw toBackendError(e, { path: local.path, fallback: 'local-io' }) })
-  }
+  const here = await stat(local.path).catch((e: unknown) => { if (toBackendError(e).code === 'local-not-found') return undefined; throw toBackendError(e, { path: local.path, fallback: 'local-io' }) })
+  if (here && !here.isDirectory()) throw new UsageError(`${printable(local.path)} is a file. Only folders can be synchronized`)
+  if (!here && sync === 'upload') throw new BackendError('local-not-found', 'The folder does not exist', { path: local.path })
   const path = await server.path(target)
   await server.prepare(joinPath(path, '-'))
+  const there = await server.look(path)
+  if (there && !isFolder(there) && there.linkTargetType !== 'directory') throw new UsageError(`${printable(path)} is a file. Only folders can be synchronized`)
+  if (!there && sync === 'download') throw new BackendError('not-found', 'The folder does not exist', { path })
   await transfer(context, { kind: 'sync', server, roots: [{ remote: server.ref(path, 'directory'), local: local.path }], ...(sync && { sync }) })
 }
 
@@ -130,13 +144,16 @@ async function pair(context: Context, args: string[]) {
   }
   await to.server.prepare(path)
   const { vault } = context.options
-  if (vault !== undefined && !from.server.unlocked && !to.server.unlocked) throw new UsageError(`Neither the source nor the target is in the vault ${vault}`)
+  if (vault !== undefined && !from.server.vaults.containing([source.path]).length && !to.server.vaults.containing([path]).length) throw new UsageError(`Neither the source nor the target is in the vault ${vault}`)
   return { from: from.server, to: to.server, source, target: to.server.ref(path, isFolder(source) ? 'directory' : 'file') }
 }
 
 const copy: Run = async (context, args) => {
   const { from, to, source, target } = await pair(context, args)
-  await transfer(context, { kind: 'copy', server: from, target: to, roots: [{ remote: refOf(source), target }], ...existsAction(context) })
+  const { prompts, signal } = context
+  // Decides whether the files of an unlocked vault are copied as they are stored.
+  const stored = await crossVaults([{ source: refOf(source), target }], from.vaults, to.vaults, { prompts, signal })
+  await transfer(context, { kind: 'copy', server: from, target: to, roots: [{ remote: refOf(source), target }], asStored: stored.size > 0, ...existsAction(context) })
 }
 
 // ---- changes on the server
@@ -144,16 +161,29 @@ const copy: Run = async (context, args) => {
 const move: Run = async (context, args) => {
   const { from, to, source, target } = await pair(context, args)
   if (from !== to) throw new UsageError('Files can only be moved on one server. Use --copy, then --delete')
+  const { caseSensitive } = from.pool.descriptor
   const existing = await from.look(target.path)
-  // On servers that ignore case, a new spelling leads to the file itself.
-  const same = !from.pool.descriptor.caseSensitive && source.path.toLowerCase() === target.path.toLowerCase()
-  if (existing && !same) {
+  if (existing && !await isRespelled(from, source.path, target.path)) {
     const { existing: action } = context.options
     if (action === 'skip') return info(context, `${printable(target.path)} exists, nothing was moved`)
+    // Some servers would delete everything in the folder first.
+    if (isFolder(existing)) throw new BackendError('conflict', 'A folder with this name already exists, and folders are never replaced. The target has to be the new path including the name', { path: target.path })
+    if (isFolder(source)) throw new BackendError('conflict', 'A file with the name of the folder already exists', { path: target.path })
     if (action === 'cancel' || (action === undefined && !await mayReplace(context, target.path))) throw new BackendError('conflict', 'The target already exists', { path: target.path })
   }
-  await moveTree(from.remote, source, target, { overwrite: existing !== undefined && !same, same })
+  // Keeps vaults encrypted, and asks before files leave one.
+  await relocate({ remote: from.remote, vaults: from.vaults, prompts: context.prompts, caseSensitive, replace: true }, 'move', [{ source: refOf(source), target }])
   info(context, `Moved ${printable(source.path)} to ${printable(target.path)}`)
+}
+
+/** Whether the target is the source itself, because the server ignores case or the form of accents. */
+async function isRespelled({ remote, pool }: Server, source: string, target: string): Promise<boolean> {
+  const fold = (path: string) => path.normalize('NFC').toLowerCase()
+  if (fold(source) !== fold(target)) return false
+  if (!pool.descriptor.caseSensitive) return true
+  // The protocol does not tell what the disk of the server does.
+  const names = await listFolder(remote, { path: dirname(target), type: 'directory' }, { onUnreadable: () => undefined })
+  return !names.some(i => i.name === basename(target))
 }
 
 async function mayReplace({ options, terminal, prompts, signal }: Context, path: string): Promise<boolean> {

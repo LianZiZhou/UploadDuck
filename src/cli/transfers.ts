@@ -1,28 +1,42 @@
 import type { TransferRequest, TransferSnapshot } from '../core/contracts/index.ts'
 import { BackendError } from '../core/errors.ts'
 import { createTransferQueue } from '../core/transfer/index.ts'
+import { asStored } from '../engine/vaults.ts'
 import type { Context } from './context.ts'
 import { formatDuration, formatSize, printable } from './format.ts'
-import { createTransferPrompter } from './prompts.ts'
+import { createTransferPrompter, describeUnresolved } from './prompts.ts'
 import type { Server } from './server.ts'
 
 /** Time between two lines of progress when the output is not a terminal. */
 const LINE_MS = 10_000
 const DONE = { download: 'Downloaded', upload: 'Uploaded', sync: 'Synchronized', copy: 'Copied' }
 
-export type TransferWork = Omit<TransferRequest, 'host' | 'targetHost' | 'bandwidth'> & { server: Server; target?: Server }
+export type TransferWork = Omit<TransferRequest, 'host' | 'targetHost' | 'bandwidth'> & {
+  server: Server
+  target?: Server
+  /** Show the files of vaults encrypted, even of unlocked ones. */
+  asStored?: boolean
+}
 
 /** Runs one transfer to its end. Rejects unless every file was transferred or skipped on purpose. */
-export async function transfer(context: Context, { server, target, ...work }: TransferWork): Promise<void> {
+export async function transfer(context: Context, { server, target, asStored: encrypted = false, ...work }: TransferWork): Promise<void> {
   const { options, terminal, preferences, profiles, paths, log, versioning, prompts, signal } = context
   const servers = target && target !== server ? [server, target] : [server]
   const resumable = new Map<string, boolean>()
   for (const { pool: { host } } of servers) resumable.set(host.protocol, (await profiles.module(host.protocol)).resumeUpload)
+  let unresolved = 0
   const queue = createTransferQueue({
     preferences, paths, log, versioning, persistent: false, prompter: createTransferPrompter({ prompts, terminal, log, cancelExisting: options.existing === 'cancel' }),
+    unresolved(_, items) {
+      unresolved = items.length
+      terminal.message(describeUnresolved(items))
+    },
     resumeSupported: protocol => resumable.get(protocol) === true,
     // The connection is closed at the end of the program, not of the transfer.
-    pool: async host => { const { pool } = servers.find(s => s.pool.host.uuid === host.uuid)!; return { host: pool.host, descriptor: pool.descriptor, size: pool.size, use: pool.use, close: async () => undefined } },
+    pool: async host => {
+      const { pool, vaults } = servers.find(s => s.pool.host.uuid === host.uuid)!
+      return { host: pool.host, descriptor: pool.descriptor, size: pool.size, use: encrypted ? asStored(vaults.service, pool.use) : pool.use, close: async () => undefined }
+    },
   })
   const started = Date.now()
   let printed = started
@@ -44,6 +58,7 @@ export async function transfer(context: Context, { server, target, ...work }: Tr
     terminal.status(undefined)
     if (!options.quiet && result.state !== 'stopped') terminal.message(summary(result, Date.now() - started))
     check(result, signal)
+    if (unresolved) throw new BackendError('conflict', unresolved === 1 ? 'One file still differs' : `${unresolved} files still differ`, { title: 'Incomplete' })
   } finally { await queue.close() }
 }
 
@@ -69,6 +84,6 @@ function check({ state, error, files }: TransferSnapshot, signal: AbortSignal): 
   if (signal.aborted) throw new BackendError('canceled')
   if (state === 'stopped') throw new BackendError('canceled', 'Nothing was transferred')
   // The reason of every failed file has been printed already.
-  if (files.failed && files.total > 1) throw new BackendError('unknown', `${files.failed} of ${files.total} files were not transferred`)
+  if (files.failed && files.total > 1) throw new BackendError('unknown', `${files.failed} of ${files.total} files were not transferred`, { title: 'Incomplete' })
   if (error) throw BackendError.fromJSON(error)
 }

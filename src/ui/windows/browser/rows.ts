@@ -57,7 +57,8 @@ export function buildRows(options: RowOptions): Row[] {
     let any = false
     for (const { key, item } of entriesOf(listing.items, sort)) {
       if (!showHidden && isHidden(item)) continue
-      const expandable = outline && isNavigable(item)
+      // A faulty server may list a folder inside itself; opened there, the tree would never end.
+      const expandable = outline && isNavigable(item) && isDescendant(item.path, directory)
       const open = expandable && expanded.has(item.path)
       const row: Row = { key, item, level, expandable, expanded: open, loading: open && (listings.get(item.path)?.loading ?? false) }
       const at = rows.push(row) - 1

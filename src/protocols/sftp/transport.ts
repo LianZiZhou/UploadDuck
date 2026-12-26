@@ -5,6 +5,7 @@ import type { SessionContext } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { keyType } from './keys.ts'
 import { UserAuth } from './userauth.ts'
+import { printable } from './wire.ts'
 
 export interface TransportOptions {
   /** Name and port under which the host key is known. */
@@ -40,10 +41,14 @@ export async function openTransport(socket: Duplex, options: TransportOptions): 
   let failure: BackendError | undefined
   let ended = false
   let rejected: BackendError | undefined
+  let asked = false
   let accepted: Buffer | undefined
   let ready = () => {}
+  let closing: NodeJS.Timeout | undefined
+  /** For servers that do not close their side. */
+  const closeSoon = () => { closing ??= setTimeout(() => socket.destroy(), CLOSE_TIMEOUT) }
 
-  client.on('error', (e: Error & { level?: string; code?: unknown }) => { failure ??= rejected ?? describe(e) })
+  client.on('error', (e: Error & { level?: string; code?: unknown }) => { failure ??= rejected ?? describe(e); if (!ended) closeSoon() })
   client.on('greeting', message => transcribe(context, message))
   client.on('banner', message => transcribe(context, message))
   client.on('handshake', n => {
@@ -57,10 +62,11 @@ export async function openTransport(socket: Duplex, options: TransportOptions): 
     authHandler: (() => { ready() }) as never,
     hostVerifier: (key: Buffer, verify: (ok: boolean) => void) => {
       // The server proves its key again when the session keys are renewed.
-      if (accepted) return verify(accepted.equals(key))
+      if (asked) return verify(accepted?.equals(key) ?? false)
+      asked = true
       deadline.pause()
       context.hostKeys.verify(server, { type: keyType(key), blob: key }).then(ok => {
-        deadline.resume()
+        if (!ended) deadline.resume()
         if (ok) accepted = Buffer.from(key)
         else rejected = new BackendError('host-key-rejected', `The host key of ${server.hostname} was not accepted`)
         verify(ok)
@@ -70,6 +76,7 @@ export async function openTransport(socket: Duplex, options: TransportOptions): 
   const auth = new UserAuth(client)
   client.on('close', () => {
     ended = true
+    clearTimeout(closing)
     failure ??= new BackendError('connection-lost', 'The server closed the connection')
     auth.fail(failure)
     for (const listener of listeners) listener(failure)
@@ -77,8 +84,8 @@ export async function openTransport(socket: Duplex, options: TransportOptions): 
 
   const close = () => new Promise<void>(resolve => {
     if (ended) return resolve()
-    const timer = setTimeout(() => socket.destroy(), CLOSE_TIMEOUT)
-    client.once('close', () => { clearTimeout(timer); resolve() })
+    client.once('close', () => resolve())
+    closeSoon()
     // Throws when ssh2 has given up the connection after an error.
     try { client.end() } catch { socket.destroy() }
   })
@@ -110,31 +117,32 @@ function createDeadline(milliseconds: number, expired: () => void) {
   return { pause: () => clearTimeout(timer), resume: () => { timer = setTimeout(expired, milliseconds) } }
 }
 
-const HOST_KEY_ALGORITHMS: Record<string, string[]> = { 'ssh-rsa': ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'] }
+const HOST_KEY_ALGORITHMS: Record<string, string[]> = { 'ssh-rsa': ['rsa-sha2-512', 'rsa-sha2-256'] }
 /** Everything that ssh2 implements; the lists of ssh2 are ordered by strength. */
 const ALL = { append: /./ }
 
 function selectAlgorithms(options: TransportOptions): Algorithms {
-  const known = options.knownTypes.flatMap(t => HOST_KEY_ALGORITHMS[t] ?? [t]).filter(a => /^(ssh-ed25519|ecdsa-sha2-nistp\d+|rsa-sha2-\d+|ssh-rsa)$/.test(a)) as ServerHostKeyAlgorithm[]
+  const known = options.knownTypes.flatMap(t => HOST_KEY_ALGORITHMS[t] ?? [t]).filter(a => /^(ssh-ed25519|ecdsa-sha2-nistp\d+|rsa-sha2-\d+)$/.test(a)) as ServerHostKeyAlgorithm[]
   // A type that is already known comes first, so that the user is not asked about another key of the same server.
-  const serverHostKey = { ...known.length && { remove: known, prepend: known }, ...options.legacy && ALL }
+  // `ssh-rsa` stands for signatures with SHA-1, which ssh2 would accept without being asked.
+  const serverHostKey = { remove: ['ssh-rsa', ...known] as ServerHostKeyAlgorithm[], prepend: known, ...options.legacy && ALL }
   return {
     serverHostKey, ...options.legacy && { kex: ALL, cipher: ALL, hmac: ALL },
     ...options.compression && { compress: ['zlib@openssh.com', 'zlib', 'none'] },
-  } as Algorithms
+  } as unknown as Algorithms // whose types demand all operations
 }
 
 function transcribe(context: SessionContext, message: string): void {
-  // Control characters could imitate other log lines or terminal output.
-  for (const line of message.trimEnd().split(/\r?\n/)) context.transcript('response', line.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ''))
+  for (const line of message.trimEnd().split(/\r?\n/)) context.transcript('response', printable(line))
 }
 
 function describe(e: Error & { level?: string; code?: unknown }): BackendError {
+  if (e instanceof BackendError) return e
   if (e.level === 'client-socket') return toBackendError(e, { fallback: 'connection-lost' })
   if (e.level === 'client-timeout') return new BackendError('connection-timeout', 'The server does not answer any more', { cause: e })
   if (/no matching (?!compression)/.test(e.message)) return new BackendError('interoperability', e.message.replace('Handshake failed: ', 'The server supports '), { status: NO_COMMON_ALGORITHM, cause: e })
   // Reason given by the server (RFC 4253, section 11.1).
-  if (typeof e.code === 'number') return new BackendError(/authentication failures|auth fail/i.test(e.message) ? 'login-failure' : 'connection-lost', e.message, { status: e.code, cause: e })
+  if (typeof e.code === 'number') return new BackendError(/authentication failures|auth fail/i.test(e.message) ? 'login-failure' : 'connection-lost', printable(e.message), { status: e.code, cause: e })
   if (/before handshake/.test(e.message)) return new BackendError('connection-lost', 'The server closed the connection without answering', { cause: e })
   return new BackendError('interoperability', e.message, { cause: e })
 }

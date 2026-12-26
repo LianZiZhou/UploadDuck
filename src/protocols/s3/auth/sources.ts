@@ -82,12 +82,18 @@ export async function webIdentityCredentials(env: AuthEnv, signal: AbortSignal):
     return assumeRoleWithWebIdentity(env, token, roleRequest(env, arn, name), { signal, ...(region && { region }) })
   }
   // `expiresAt` describes the access token; the ID token has its own lifetime.
-  const { exp } = claims(tokenOf())
-  const stale = typeof exp === 'number' && exp * 1000 < Date.now() + 30_000
-  if (stale) tokens = await context.oauth.refresh(host, descriptor, config, tokens, signal)
+  const isStale = () => { const { exp } = claims(tokenOf()); return typeof exp === 'number' && exp * 1000 < Date.now() + 30_000 }
+  const renew = async () => {
+    const old = tokenOf()
+    tokens = await context.oauth.refresh(host, descriptor, config, tokens, signal)
+    // Not every provider issues another ID token without a new sign-in.
+    if (tokenOf() === old || isStale()) tokens = await context.oauth.authorize(host, descriptor, config, { signal, force: true })
+  }
+  const stale = isStale()
+  if (stale) await renew()
   try { return { credentials: await exchange() } } catch (e) {
     if (stale || !/^(ExpiredToken|InvalidIdentityToken)/.test(awsCodeOf(e) ?? '')) throw e
-    tokens = await context.oauth.refresh(host, descriptor, config, tokens, signal)
+    await renew()
     return { credentials: await exchange() }
   }
 }

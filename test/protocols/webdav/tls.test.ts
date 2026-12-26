@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { TLSSocket } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { conformance, folder, listAll } from '../../support/conformance.ts'
+import { conformance, file, folder, listAll } from '../../support/conformance.ts'
 import { createSession, hasPython, multistatus, openSession, python, startMock, startWsgidav, temporary } from './servers.ts'
 import type { MockServer, TestServer } from './servers.ts'
 
@@ -48,6 +48,25 @@ describe.skipIf(!hasPython)('TLS', () => {
     const downgrade = await startMock((_, res) => void res.writeHead(301, { location: `http://127.0.0.1:${plain.port}/` }), l => https.createServer({ cert: pem('server.pem'), key: pem('server.key') }, l))
     await expect(openSession(downgrade.port, { secure: true, credentials })).rejects.toMatchObject({ code: 'ssl-failure' })
     await downgrade.stop(); await plain.stop(); await target.stop()
+  })
+  it('renames on a server that does not know about the TLS of its proxy', async () => {
+    // Apache httpd 2.4 behind nginx: another scheme in the address is a foreign server, and a path alone a bad request.
+    let name = '/a'
+    const seen: string[] = []
+    const mock = await startMock((req, res) => {
+      if (req.method !== 'MOVE') return req.url === '/' || req.url === name ? multistatus(res, [{ href: req.url!, folder: req.url === '/' }]) : void res.writeHead(404)
+      const destination = String(req.headers.destination)
+      seen.push(destination)
+      if (!destination.startsWith('http://')) return void res.writeHead(destination.startsWith('/') ? 400 : 502)
+      name = new URL(destination).pathname
+      res.writeHead(201)
+    }, l => https.createServer({ cert: pem('server.pem'), key: pem('server.key') }, l))
+    const { session } = await openSession(mock.port, { secure: true })
+    await session.features.move!.run(file('/a'), file('/b'))
+    await session.features.move!.run(file('/b'), file('/c'))
+    expect(name).toBe('/c')
+    expect(seen).toEqual([`https://127.0.0.1:${mock.port}/b`, `http://127.0.0.1:${mock.port}/b`, `http://127.0.0.1:${mock.port}/c`])
+    await session.close(); await mock.stop()
   })
   it('rejects an untrusted certificate', async () => {
     const mock = await startMock((_, res) => multistatus(res, []), l => https.createServer({ cert: pem('server.pem'), key: pem('server.key') }, l))

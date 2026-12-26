@@ -15,7 +15,7 @@ export interface Capabilities {
   permissions: boolean; owner: boolean; group: boolean; timestamps: boolean; acl: boolean; metadata: boolean
   storageClass: boolean; encryption: boolean; location: boolean; versions: boolean; revert: boolean; versioningConfig: boolean
   lifecycle: boolean; logging: boolean; transferAcceleration: boolean; serverSearch: boolean; quota: boolean
-  shareDownload: boolean; shareUpload: boolean; sharePassword: boolean; command: boolean; restore: boolean; cdn: boolean
+  shareDownload: boolean; shareUpload: boolean; sharePassword: boolean; shareSearch: boolean; command: boolean; restore: boolean; cdn: boolean
   archive: ArchiveFormat[]
   regions: Choice[]; defaultRegion?: string
 }
@@ -66,7 +66,7 @@ export type PromptRequest = { id: string; browserId?: BrowserId } & (
   }
   | { kind: 'text'; title: string; message: string; value?: string; secret?: boolean; save?: boolean; optional?: boolean; confirmSecret?: boolean }
   | { kind: 'host-key'; hostname: string; port: number; type: string; fingerprint: string; changed: boolean }
-  | { kind: 'certificate'; hostname: string; reason: string; chain: CertificateInfo[] }
+  | { kind: 'certificate'; hostname: string; reason: string; chain: CertificateInfo[]; /** Another certificate was accepted for this server before. */ changed?: boolean }
   | { kind: 'exists'; transfer: TransferSnapshot; items: TransferPromptItem[] }
   | { kind: 'sync'; transfer: TransferSnapshot; items: Record<Exclude<SyncAction, 'cancel'>, TransferPromptItem[]> }
   | { kind: 'transfer-error'; transfer: TransferSnapshot; file: string; error: SerializedError }
@@ -151,7 +151,8 @@ export interface EngineMethods {
   'files.expand'(browser: BrowserId, items: PathRef[]): P<void>
   'files.size'(browser: BrowserId, items: PathRef[]): P<{ size: number; files: number }>
   'files.urls'(browser: BrowserId, item: RemoteItem): P<UrlEntry[]>
-  'files.shareRecipients'(browser: BrowserId, item: PathRef): P<Choice[]>
+  /** `query` is needed when `capabilities.shareSearch` is set. */
+  'files.shareRecipients'(browser: BrowserId, item: PathRef, query?: string): P<Choice[]>
   'files.share'(browser: BrowserId, item: PathRef, options: { direction: 'download' | 'upload'; password?: string; expires?: number; recipient?: string }): P<UrlEntry>
   /** Downloads to the temp folder and returns the local path (Quick Look, open version, drag-out). */
   'files.preview'(browser: BrowserId, item: PathRef): P<string>
@@ -221,6 +222,8 @@ export interface EngineEvents {
   'prompt': PromptRequest
   /** Answered elsewhere or obsolete. */
   'prompt.closed': { id: string }
+  /** Emitted by the bridge itself: a new engine process has replaced a crashed one. State read before is stale, read it again. */
+  'engine.restarted': null
 }
 
 export type WindowKind = 'browser' | 'transfers' | 'info' | 'preferences' | 'bookmark' | 'activity' | 'about'
@@ -244,6 +247,8 @@ export interface ShellMethods {
   'shell.openExternal'(url: string): P<void>
   'shell.openPath'(path: string): P<void>
   'shell.showItem'(path: string): P<void>
+  /** Shows the file in Quick Look (macOS only; rejects with `unsupported` elsewhere). */
+  'shell.quickLook'(path: string): P<void>
   'shell.openTerminal'(host: Host, directory: string): P<void>
   'clipboard.writeText'(text: string): P<void>
   /** Local files copied in the system's file manager. */

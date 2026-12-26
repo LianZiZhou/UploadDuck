@@ -3,6 +3,7 @@ import { throwIfAborted } from '../../core/util/async.ts'
 import { joinPath } from '../../core/util/paths.ts'
 import { FILES, isNotFound, located } from './api.ts'
 import { revisionItem } from './items.ts'
+import { parentIdOf } from './tree.ts'
 import type { DriveTree } from './tree.ts'
 import { FOLDER, GOOGLE_TYPE } from './types.ts'
 import type { DriveFile, Revision } from './types.ts'
@@ -33,7 +34,8 @@ export async function previousVersions(tree: DriveTree, parent: string, files: D
   const items: RemoteItem[] = []
   for (const [i, { value, error }] of results.entries()) {
     const file = wanted[i]!
-    const ref: PathRef = { path: joinPath(parent, tree.segment(file)), type: 'file', fileId: file.id }
+    const path = joinPath(parent, tree.segment(file)), parentId = parentIdOf(path, file)
+    const ref: PathRef = { path, type: 'file', fileId: file.id, ...(parentId !== undefined && { parentId }) }
     if (value) items.push(...value.nextPageToken ? await versions(tree, ref, signal && { signal }) : previous(ref, file, value.revisions ?? []))
     // Deleted or no longer shared since the folder was read.
     else if (error && !isNotFound(error) && error.code !== 'access-denied') throw error

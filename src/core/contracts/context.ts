@@ -42,7 +42,14 @@ export interface LoginCallback {
   /** Stop offering stored credentials that were rejected; they are deleted once others work. */
   rejected?(host: Host, descriptor: ProtocolDescriptor): Promise<void>
   /** Generic yes/no question, e.g. an insecure plain FTP login. Resolves false when declined. */
-  confirm(title: string, message: string, options?: { ok?: string; cancel?: string; suppressKey?: string }): Promise<boolean>
+  confirm(title: string, message: string, options?: {
+    ok?: string; cancel?: string; suppressKey?: string
+    /**
+     * For answers that can do harm: Cancel is the default, only a person can agree, and a suppressed question counts only in
+     * the preferences of the user, not in a bookmark or profile, which may come from somebody else.
+     */
+    cautious?: boolean
+  }): Promise<boolean>
 }
 
 export interface HostKeyCallback {
@@ -54,7 +61,7 @@ export interface HostKeyCallback {
 
 export interface CertificateCallback {
   /** Called for server certificates that failed validation. `chain` holds DER certificates, leaf first. */
-  verify(hostname: string, chain: Uint8Array[], reason: string): Promise<boolean>
+  verify(hostname: string, chain: Uint8Array[], reason: string, port?: number): Promise<boolean>
 }
 
 export type TranscriptKind = 'request' | 'response' | 'info'
@@ -80,6 +87,8 @@ export interface ConnectOptions {
   tls?: TlsOptions
 }
 export interface TlsOptions {
+  /** For `upgrade`: port of the server, which tells its certificate from those of other services on the host. */
+  port?: number
   servername?: string
   alpn?: string[]
   /** PKCS#12 client certificate. */

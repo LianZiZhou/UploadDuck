@@ -103,7 +103,7 @@ export class KeyCdn {
     if (urls.length && Buffer.byteLength(JSON.stringify({ urls })) <= BODY_LIMIT) {
       return void await this.#call({ method: 'DELETE', url: `/zones/purgeurl/${zone.id}.json`, json: { urls }, ...(signal && { signal }) })
     }
-    if (paths) this.#context.transcript('info', 'KeyCDN clears the cache of the whole zone, because single files cannot be addressed')
+    if (paths && !await this.#context.login.confirm('Clear cache', `KeyCDN cannot remove single files from the cache of the zone ${zone.name}. Clear the cache of the whole zone?`, { ok: 'Clear' })) throw new BackendError('canceled')
     await this.#call({ url: `/zones/purge/${zone.id}.json`, ...(signal && { signal }) })
   }
 }

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import type { Host, Session } from '../../../src/core/contracts/index.ts'
 import { descriptors } from '../../../src/protocols/nextcloud/descriptor.ts'
 import { protocol } from '../../../src/protocols/nextcloud/index.ts'
@@ -7,6 +8,9 @@ import { createTestContext, testHost } from '../../support/context.ts'
 import type { TestContext, TestContextOptions } from '../../support/context.ts'
 import { LOGIN, PASSWORD } from './server.ts'
 import type { Cloud } from './server.ts'
+
+// The login must not use the ticket of whoever runs the tests.
+process.env.KRB5CCNAME = resolve('.tmp/nextcloud/no-ticket')
 
 export const MIB = 1024 * 1024
 export const SMALL_PARTS = { 'nextcloud.upload.multipart.threshold': String(6 * MIB), 'nextcloud.upload.multipart.size': String(5 * MIB) }

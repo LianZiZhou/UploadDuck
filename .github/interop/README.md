@@ -1,6 +1,6 @@
 # Servers for the interoperability tests
 
-Every script starts one kind of server on the runner and describes it for `test/interop/external.test.ts` in environment variables. `interop.yml` runs them:
+Every script starts one kind of server on the runner and describes it for `test/interop/external.test.ts` in environment variables, which are documented at the top of that file. `interop.yml` runs them:
 
 ```sh
 bash .github/interop/start.sh openssh

@@ -17,6 +17,9 @@ export const python = resolve(process.platform === 'win32' ? '.venv-test/Scripts
 export const hasPython = existsSync(python)
 if (!hasPython) console.warn('Skipping WebDAV tests against wsgidav: .venv-test is missing')
 
+// The login must not use the ticket of whoever runs the tests.
+process.env.KRB5CCNAME = resolve('.tmp/webdav/no-ticket')
+
 export const temporary = async (): Promise<string> => {
   const base = resolve('.tmp/webdav')
   await mkdir(base, { recursive: true })

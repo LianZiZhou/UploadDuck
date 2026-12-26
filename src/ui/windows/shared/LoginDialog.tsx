@@ -8,6 +8,9 @@ import { CERTIFICATE_FILTERS, KEY_FILTERS, keyTexts, PathField } from './PathFie
 import { cancelButton, PromptFrame } from './PromptFrame.tsx'
 import { protocolIcon } from './protocols.ts'
 
+/** The protocols name their fields without a colon. */
+const fieldLabel = (label: string): string => /\p{P}$/u.test(label) ? t(label) : t('{0}:', t(label))
+
 export function LoginDialog({ request, onClose }: { request: Extract<PromptRequest, { kind: 'login' }>; onClose: (answer: Credentials | null) => void }) {
   const { host, descriptor, prompt } = request
   const { fields } = prompt
@@ -30,14 +33,14 @@ export function LoginDialog({ request, onClose }: { request: Extract<PromptReque
       buttons={[{ label: t('Login'), default: true, disabled: incomplete, onClick: () => onClose(loginAnswer(fields, state)) }, cancelButton(() => onClose(null))]}
       aside={fields.save && <CheckBox label={t('&Save Password')} checked={state.save && !state.anonymous} disabled={state.anonymous} onChange={save => set({ save })} />}>
       {fields.username && (
-        <Field label={t(fields.username.label)} {...label}>
+        <Field label={fieldLabel(fields.username.label)} {...label}>
           {choices
             ? <ComboBox width="100%" value={state.username} items={choices.map(c => ({ value: c.id, label: c.label }))} onChange={username => set({ username })} />
             : <TextBox width="100%" value={state.anonymous ? 'anonymous' : state.username} disabled={state.anonymous} autoFocus={!state.username} placeholder={descriptor.usernamePlaceholder && t(descriptor.usernamePlaceholder)} onChange={username => set({ username })} />}
         </Field>
       )}
       {fields.password && (
-        <Field label={t(fields.password.label)} {...label}>
+        <Field label={fieldLabel(fields.password.label)} {...label}>
           <TextBox width="100%" value={state.anonymous ? '' : state.password} password={fields.password.secret !== false} disabled={state.anonymous}
             autoFocus={!fields.username || Boolean(state.username)} onChange={password => set({ password })} />
         </Field>

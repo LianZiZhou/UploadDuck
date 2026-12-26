@@ -70,6 +70,42 @@ export function useInfo(browserId: string | undefined, items: PathRef[], tab: In
   }
 }
 
+/** Key of an entry that the server does not know yet. */
+const NEW = '\0new'
+/**
+ * List of which one entry is edited. The entry is remembered by its key instead of its position, and what is typed is kept
+ * apart from the list: while the user is typing, the answer to an earlier change can bring another order or other values.
+ */
+export function useEntries<T extends object>(source: T[], epoch: number, keyOf: (entry: T) => string) {
+  const [list, setList] = useEdited(source, epoch)
+  const [key, setKey] = useState(source[0] && keyOf(source[0]))
+  const [draft, setDraft] = useState<T>()
+  const at = list.findIndex(e => keyOf(e) === key)
+  const position = draft && at < 0 ? list.length : at
+  const place = (entry: T) => at < 0 ? [...list, entry] : list.with(at, entry)
+  const pick = (entry: T | undefined) => { setKey(entry && keyOf(entry)); setDraft(undefined) }
+  return {
+    /** What is shown, with the edited entry at its place. */
+    entries: draft ? place(draft) : list,
+    position, draft, entry: draft ?? list[at],
+    select(index: number) { pick(list[index]) },
+    edit(change: Partial<T>) { setDraft({ ...(draft ?? list[at])!, ...change }) },
+    /** Starts an entry that is not complete yet. */
+    start(entry: T) { setKey(NEW); setDraft(entry) },
+    add(entry: T): T[] { const next = [...list, entry]; setList(next); pick(entry); return next },
+    /** Takes the edited entry over into the list and returns that. */
+    apply(entry: T): T[] { const next = place(entry); setList(next); pick(entry); return next },
+    /** Undefined when the entry only existed here. */
+    remove(): T[] | undefined {
+      const next = list.filter((_, i) => i !== at)
+      pick(next[Math.max(0, position - 1)])
+      if (at < 0) return undefined
+      setList(next)
+      return next
+    },
+  }
+}
+
 /** Local copy of a server value: edits stay until the server reports something else or `epoch` changes. */
 export function useEdited<T>(source: T, epoch: number): [value: T, set: (value: T) => void] {
   const key = `${epoch}/${JSON.stringify(source)}`

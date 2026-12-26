@@ -76,12 +76,16 @@ export class SwiftMock {
   lose: ((r: Request) => boolean) | undefined
   /** Objects that nobody can delete. */
   refuse: ((path: string) => boolean) | undefined
+  /** Sends another range than asked for. */
+  shiftRange = 0
   /** Sends the next storage request elsewhere. */
   redirect: string | undefined
   /** Reported instead of the real storage address. */
   storageAddress: ((url: string) => string) | undefined
   identityVersions = ['v3', 'v2.0']
   versionDocument: ((id: string) => object) | undefined
+  /** Of the Rackspace account. */
+  defaultRegion: string | undefined
   #clock = 0
 
   constructor(tcp = false) { this.#tcp = tcp }
@@ -141,7 +145,9 @@ export class SwiftMock {
   expireTokens(): void { this.tokens.clear() }
   /** Strictly increasing, in ms with a fraction. */
   #now(): number { return this.#clock = Math.max(Date.now(), this.#clock + 0.01) }
-  #valid(token: string | undefined): boolean { return token !== undefined && (this.tokens.get(token)?.expires ?? 0) > Date.now() }
+  /** Decides instead of the mock's own identity service. */
+  acceptToken: ((token: string) => boolean) | undefined
+  #valid(token: string | undefined): boolean { return token !== undefined && (this.acceptToken?.(token) ?? (this.tokens.get(token)?.expires ?? 0) > Date.now()) }
   #issue(user: string, project?: string): { id: string; expires: string } {
     const id = 'gAAAA' + randomUUID().replaceAll('-', '')
     const expires = Date.now() + this.tokenLifetime
@@ -191,7 +197,7 @@ export class SwiftMock {
         const token = this.#issue('racker', 'rax')
         catalog[1]!.name = 'cloudFiles'
         catalog.push({ type: 'rax:object-cdn', name: 'cloudFilesCDN', endpoints: regions.map(x => ({ publicURL: x.cdnUrl, region: x.name, tenantId: 'x' })) } as never)
-        return send(200, { access: { token: { id: token.id, expires: token.expires, tenant: { id: '110011', name: '110011' }, 'RAX-AUTH:authenticatedBy': ['APIKEY'] }, serviceCatalog: catalog, user: { id: '1', name: 'racker', roles: [], 'RAX-AUTH:defaultRegion': regions[0]!.name } } })
+        return send(200, { access: { token: { id: token.id, expires: token.expires, tenant: { id: '110011', name: '110011' }, 'RAX-AUTH:authenticatedBy': ['APIKEY'] }, serviceCatalog: catalog, user: { id: '1', name: 'racker', roles: [], 'RAX-AUTH:defaultRegion': this.defaultRegion ?? regions[0]!.name } } })
       }
       if (auth?.tenantId && auth?.tenantName) return deny(400, 'Expecting either tenantId or tenantName')
       const user = auth?.passwordCredentials ? this.users.find(u => u.name === auth.passwordCredentials.username && u.password === auth.passwordCredentials.password)
@@ -469,7 +475,7 @@ export class SwiftMock {
       out.push({
         name, bytes: o.dlo !== undefined || o.symlink ? 0 : size, hash: o.slo ? md5(JSON.stringify(o.slo)) : o.etag, content_type: o.marker ? 'application/x-deleted;swift_versions_deleted=1' : o.type,
         last_modified: new Date(o.time).toISOString().slice(0, -1) + '000', ...(o.slo && region.info.swift.version !== '2.10.0' && { slo_etag: `"${o.etag}"` }),
-        ...(o.symlink && { symlink_path: `/v1/AUTH_test/${o.symlink}` }), ...(history && { version_id: o.versionId ?? 'null', is_latest: latest }),
+        ...(o.versionId && !history ? { symlink_path: `/v1/AUTH_test/x?version-id=${o.versionId}`, version_symlink: true } : o.symlink && { symlink_path: `/v1/AUTH_test/${o.symlink}` }), ...(history && { version_id: o.versionId ?? 'null', is_latest: latest }),
       } as object)
     }
     return this.#page(r, out, region.info.swift.container_listing_limit)
@@ -590,6 +596,8 @@ export class SwiftMock {
       case 'GET': case 'HEAD': {
         let o = find()
         const own = r.query.get('symlink') === 'get'
+        // The current object of a container with versioning is stored as a link to its version.
+        if (own && id === null && o.versionId) return send(200, { 'content-type': o.type, etag: md5(''), 'content-length': 0, 'x-timestamp': (o.time / 1000).toFixed(5), 'x-object-version-id': o.versionId, 'x-symlink-target': `${encodeURIComponent(container)}/${encodeURIComponent(key)}?version-id=${o.versionId}`, 'x-symlink-target-bytes': o.data.length })
         const raw = manifest === 'get'
         const headers: Record<string, string | number> = {}
         if (o.symlink && !own) { const [n = '', ...k] = decodeURIComponent(o.symlink).split('/'); o = region.containers.get(n)?.objects.get(k.join('/')) ?? (() => { throw new Failure(404) })() }
@@ -606,7 +614,7 @@ export class SwiftMock {
         if (range) {
           const [, a = '', b = ''] = /^bytes=(\d*)-(\d*)$/.exec(range) ?? []
           if (!a && !b || b && Number(b) < Number(a)) throw new Failure(400, `Malformed range ${range}`)
-          const from = Number(a), to = Math.min(b ? Number(b) : Infinity, shape.size - 1)
+          const from = Number(a) + this.shiftRange, to = Math.min(b ? Number(b) : Infinity, shape.size - 1)
           if (from >= shape.size) throw new Failure(416, 'The Range requested is not available.', { 'content-range': `bytes */${shape.size}` })
           return send(206, { ...headers, 'content-range': `bytes ${from}-${to}/${shape.size}`, 'content-length': to - from + 1 }, shape.data.subarray(from, to + 1))
         }
@@ -674,10 +682,13 @@ export class SwiftMock {
     const c = region.containers.get(from.container)
     const source = id === null ? c?.objects.get(from.key) : [c?.objects.get(from.key), ...c?.versions.get(from.key) ?? []].find(o => o?.versionId === id && !o.marker)
     if (!source || !region.containers.has(to.container)) throw new Failure(404, 'The resource could not be found.')
-    const { data } = manifest === 'get' ? { data: source.data } : this.#shape(region, source)
+    const link = r.query.get('symlink') === 'get'
+    if (link && id === null && source.versionId) throw new Failure(409, 'X-Symlink-Target does not exist')
+    const { data } = manifest === 'get' || link ? { data: source.data } : this.#shape(region, source)
     if (data.length > (region.info.swift.max_file_size)) throw new Failure(413, 'Your request is too large.')
     const copy: StoredObject = { data, etag: md5(data), type: String(r.headers['content-type'] ?? source.type), meta: { ...source.meta }, system: { ...source.system, ...systemHeaders(r.headers) }, time: this.#now() }
     if (manifest === 'get') { if (source.slo) { copy.slo = source.slo; copy.etag = source.etag } if (source.dlo !== undefined) copy.dlo = source.dlo }
+    if (link && source.symlink) copy.symlink = source.symlink
     updateMeta(copy.meta, r.headers, 'object')
     this.#store(region, to.container, to.key, copy)
     send(201, { etag: copy.etag, 'x-copied-from': `${encodeURIComponent(from.container)}/${encodeURIComponent(from.key)}` })

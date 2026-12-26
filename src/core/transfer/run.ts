@@ -97,8 +97,10 @@ export async function guard(run: Run, path: string, step: () => Promise<void>): 
   }
 }
 
-/** State of an unfinished upload. The name depends only on source and target, so that a new transfer finds it too. */
-export function uploadRecordPath(run: Run, unit: Unit, target: string): string {
-  const key = createHash('sha256').update(JSON.stringify([unit.way === 'copy' ? run.source.key : '', run.target.key, unit.way === 'copy' ? unit.remote.path : unit.local, target])).digest('hex')
-  return join(run.deps.paths.transfers, 'uploads', key.slice(0, 40) + '.json')
-}
+const digest = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex').slice(0, 40)
+
+/** State of an unfinished upload. The name depends only on the target, so that every later transfer to it finds the state. */
+export function uploadRecordPath(run: Run, target: string): string { return join(run.deps.paths.transfers, 'uploads', digest(run.target.key, target) + '.json') }
+
+/** Identifies the file that an upload reads. */
+export function sourceKey(run: Run, unit: Unit): string { return unit.way === 'copy' ? digest(run.source.key, unit.remote.path) : digest(unit.local) }

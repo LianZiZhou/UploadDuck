@@ -1,4 +1,5 @@
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { uptime } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EditorApp, PreferenceStore, RemoteItem, SessionFeatures, SessionPool } from '../../../src/core/contracts/index.ts'
@@ -113,7 +114,7 @@ describe('uploading', () => {
     await writeFile(e.localPath, 'two')
     await until(() => expect(server.text('/e/b.txt')).toBe('two'))
     expect([...server.nodes.keys()]).toEqual(['/', '/e', '/e/b.txt'])
-    expect(e.uploaded.map(f => f.path)).toEqual(['/e/b.txt'])
+    await until(() => expect(e.uploaded.map(f => f.path)).toEqual(['/e/b.txt']))
   })
 
   it('leaves no temporary file on the server when the connection breaks', async () => {
@@ -179,6 +180,26 @@ describe('after a crash', () => {
     const file = await leave('damaged', 'unsent', '{"pid": 1, "fi')
     expect(await start()).toEqual([file])
     expect(await readFile(file, 'utf8')).toBe('unsent')
+  })
+
+  it('tells about unsent changes before they are removed, however old they are', async () => {
+    const day = 86_400_000, old = new Date(Date.now() - 40 * day)
+    const file = await leave('late', 'unsent', JSON.stringify({ pid: dead, file: join(temp, 'late', 'a.txt'), hash: 'x' })), bare = await leave('bare', 'unsent', undefined)
+    for (const f of [file, bare]) await utimes(f, old, old)
+    expect((await start()).sort()).toEqual([bare, file])
+    // They are kept for a month after that.
+    expect((await start()).sort()).toEqual([bare, file])
+    for (const id of ['late', 'bare']) { const path = join(temp, id + '.json'); await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')) as object, reported: Date.now() - 31 * day })) }
+    expect(await start()).toEqual([])
+    expect(await readdir(temp)).toEqual([])
+  })
+
+  it('does not take another program for the owner after the computer was started again', async () => {
+    // The number of the old process belongs to somebody else now.
+    const file = await leave('reused', 'unsent', JSON.stringify({ pid: process.ppid, file: join(temp, 'reused', 'a.txt'), hash: 'x' }))
+    const before = new Date(Date.now() - uptime() * 1000 - 3_600_000)
+    await utimes(join(temp, 'reused.json'), before, before)
+    expect(await start()).toEqual([file])
   })
 
   it('removes downloads that were never finished and forgotten snapshots', async () => {

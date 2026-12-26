@@ -1,19 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import type { Readable } from 'node:stream'
-import iconv from 'iconv-lite'
 import type { Host, ItemAttributes, ListOptions, OpOptions, PathRef, ProtocolDescriptor, ReadOptions, RemoteItem, SessionContext, SessionFeatures, WriteOptions, WriteResult } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import { BaseSession } from '../../core/session/base.ts'
 import { mapLimit, throwIfAborted } from '../../core/util/async.ts'
-import { dirname, isDescendant, isFolder, joinPath, makeItem, normalizePath } from '../../core/util/paths.ts'
+import { basename, dirname, isDescendant, isFolder, joinPath, makeItem, normalizePath } from '../../core/util/paths.ts'
 import { connectSsh } from './connect.ts'
+import { createNameCodec } from './names.ts'
+import type { NameCodec } from './names.ts'
 import { OPEN, SftpClient, STATUS, TYPE_DIRECTORY, TYPE_LINK, TYPE_MASK } from './sftp.ts'
-import type { Attributes, DirectoryEntry } from './sftp.ts'
+import type { Attributes, DirectoryEntry, RequestOptions } from './sftp.ts'
 import { probeShell, Shell } from './shell.ts'
 import { SftpReadStream, writeAll } from './transfer.ts'
 import { openChannel } from './transport.ts'
 import type { Transport } from './transport.ts'
-import { string, uint32, uint64, uint8, WireReader } from './wire.ts'
+import { printable, string, uint32, uint64, uint8, WireReader } from './wire.ts'
 
 /** Unanswered requests for operations on many files. */
 const PARALLEL = 32
@@ -22,7 +23,7 @@ const MAX_READDIR = 8
 const REQUEST_TIMEOUT = 60_000
 
 export class SftpSession extends BaseSession {
-  readonly #encoding: string
+  #names: NameCodec | undefined
   #transport: Transport | undefined
   #sftp: SftpClient | undefined
   #shell: Shell | undefined
@@ -32,11 +33,8 @@ export class SftpSession extends BaseSession {
   readonly #users = new Map<number, string>()
   readonly #groups = new Map<number, string>()
 
-  constructor(host: Host, descriptor: ProtocolDescriptor, context: SessionContext) {
-    super(host, descriptor, context)
-    this.#encoding = host.encoding || 'UTF-8'
-  }
-
+  /** The server can end SFTP alone. */
+  override get connected(): boolean { return super.connected && !this.#sftp?.failure }
   /** Requests carry numbers, so that any number of operations can share the connection. */
   override get concurrent(): boolean { return true }
   get features(): SessionFeatures {
@@ -45,7 +43,7 @@ export class SftpSession extends BaseSession {
   }
 
   protected async open(signal?: AbortSignal): Promise<void> {
-    if (!iconv.encodingExists(this.#encoding)) throw new BackendError('invalid-argument', `Unknown character set ${this.#encoding}`)
+    this.#names = createNameCodec(this.host.encoding || 'UTF-8')
     const options = signal ? { signal } : {}
     const transport = this.#transport = await connectSsh(this.host, this.descriptor, this.context, signal)
     transport.onClose(reason => { this.markDisconnected(); this.#sftp?.fail(reason) })
@@ -80,15 +78,11 @@ export class SftpSession extends BaseSession {
   }
 
   // ---- names
-  #encode(path: string): Buffer {
-    const encoded = iconv.encode(path, this.#encoding)
-    if (path.includes('\0') || this.#decode(encoded) !== path) throw new BackendError('invalid-filename', `The name cannot be represented in the character set ${this.#encoding}`, { path })
-    return encoded
-  }
-  #decode(name: Buffer): string { return iconv.decode(name, this.#encoding, { stripBOM: false }) }
+  #encode(path: string): Buffer { return this.#names!.encode(path) }
+  #decode(name: Buffer): string { return this.#names!.decode(name) }
   /** Encodes the path of a request and notes it in the transcript. */
   #path(operation: string, path: string): Buffer {
-    this.context.transcript('request', `${operation} ${path}`)
+    this.context.transcript('request', printable(`${operation} ${path}`))
     return this.#encode(path)
   }
 
@@ -200,7 +194,7 @@ export class SftpSession extends BaseSession {
         if (modified === undefined) return
         await sftp.setstat(this.#path('UTIME', path), timesOf(modified), { ...options, path })
       } },
-      ...extensions.has('statvfs@openssh.com') && { quota: options => this.#quota(sftp, options?.path?.path ?? this.#home, signalOf(options)) },
+      ...(extensions.has('statvfs@openssh.com') || extensions.has('space-available')) && { quota: options => this.#quota(sftp, options?.path?.path ?? this.#home, signalOf(options)) },
       ...shell && { command: (command, onOutput, options) => shell.command(command, onOutput, options) },
       ...shell?.checksums.length && { checksum: (file, algorithm, options) => shell.checksum(file, algorithm, options?.signal) },
       ...archive && { archive },
@@ -223,12 +217,23 @@ export class SftpSession extends BaseSession {
         }
         const entries = await requests.shift()
         if (!entries) return
-        const items = await mapLimit(entries.filter(e => !['.', '..'].includes(e.name.toString('latin1'))), PARALLEL, e => this.#entry(sftp, path, e, signalOf(options)))
+        const items = await mapLimit(entries.filter(e => this.#isChild(path, e, options)), PARALLEL, e => this.#entry(sftp, path, e, signalOf(options)))
         if (items.length) yield items
       }
     } finally {
       sftp.close(handle).catch(() => {})
     }
+  }
+
+  /** Names with a slash lead to other folders, on the server and, after a download, on this computer. No honest server sends them. */
+  #isChild(directory: string, { name }: DirectoryEntry, options?: ListOptions): boolean {
+    const text = this.#decode(name)
+    if (text === '.' || text === '..') return false
+    if (text && !text.includes('/')) return true
+    const reason = 'The server sent an invalid name'
+    this.context.log.warn(reason, { path: directory, name: text })
+    options?.onUnreadable?.({ path: joinPath(directory, text), reason })
+    return false
   }
 
   async #read(sftp: SftpClient, file: PathRef, options: ReadOptions = {}): Promise<Readable> {
@@ -252,7 +257,12 @@ export class SftpSession extends BaseSession {
       // Appending uses explicit offsets, as some servers do not implement the flag.
       const handle = await sftp.open(encoded, OPEN.write | OPEN.create | (append ? 0 : OPEN.truncate), mode === undefined ? {} : { mode: mode & 0o7777 }, o)
       try {
-        if (append && ((await sftp.fstat(handle, o)).size ?? 0) > offset) await sftp.fsetstat(handle, { size: offset }, o)
+        if (append) {
+          const { size: stored = 0 } = await sftp.fstat(handle, o)
+          // Would leave a gap. The status tells the caller where it can go on.
+          if (stored < offset) throw new BackendError('conflict', 'The file on the server is shorter than expected, so that the upload cannot be continued there', { path, status: `resume:${stored}` })
+          if (stored > offset) await sftp.fsetstat(handle, { size: offset }, o)
+        }
         const written = await writeAll(sftp, handle, source, { path, offset, pending: this.context.options.getNumber('sftp.write.maxunconfirmed', 64), ...(signal && { signal }) })
         if (size !== undefined && written !== size) throw new BackendError('interoperability', `Expected ${size} bytes, got ${written}`, { path })
       } catch (e) {
@@ -285,9 +295,13 @@ export class SftpSession extends BaseSession {
     if (STANDARD_SYMLINK.test(version)) return create(true)
     const result = await create(false).then(() => undefined, e => { throwIfAborted(options.signal); return toBackendError(e) })
     if (OPENSSH.test(version) || await this.#exists(sftp, path, o)) { if (result) throw result; return }
-    // The server follows the draft and has created a link with the name of the target, unless that exists.
-    if (!result && (await sftp.readlink(encodedTarget, o).catch(() => undefined))?.equals(link)) await sftp.remove(encodedTarget, o)
+    // In the wrong order the server creates a link with the name of the target, unless that exists.
+    const undo = async () => { if ((await sftp.readlink(encodedTarget).catch(() => undefined))?.equals(link)) await sftp.remove(encodedTarget) }
+    if (!result) await undo()
     await create(true)
+    if (await this.#exists(sftp, path)) return
+    await undo()
+    throw result ?? new BackendError('interoperability', 'The server has not created the link', { path })
   }
 
   async #move(sftp: SftpClient, source: PathRef, target: PathRef, options: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
@@ -296,54 +310,87 @@ export class SftpSession extends BaseSession {
     const same = await this.#isSameFile(sftp, source.path, target.path, o)
     const existing = same ? undefined : await this.#exists(sftp, target.path, o)
     if (existing && !options.overwrite) throw this.#conflict(target.path)
-    // Replaces a file in one step. The request of the protocol itself fails when the target exists.
-    if ((existing || same) && sftp.extensions.has('posix-rename@openssh.com')) await sftp.extendedStatus('posix-rename@openssh.com', [string(from), string(to)], o)
-    else if (!existing) await sftp.rename(from, to, o)
-    else await this.#replace(sftp, to, target.path, existing, o, () => sftp.rename(from, to, o))
+    if (same && sftp.extensions.has(POSIX_RENAME)) await this.#posixRename(sftp, from, to, o)
+    else if (existing) await this.#replace(sftp, from, to, target.path, existing, o)
+    else await sftp.rename(from, to, o)
     return this.#stat(sftp, target.path, signalOf(options))
   }
+  #posixRename(sftp: SftpClient, from: Buffer, to: Buffer, options: RequestOptions): Promise<void> { return sftp.extendedStatus(POSIX_RENAME, [string(from), string(to)], options) }
 
-  /** Puts the existing file aside until `create` has succeeded. */
-  async #replace(sftp: SftpClient, target: Buffer, path: string, existing: Attributes, options: OpOptions, create: () => Promise<void>): Promise<void> {
+  /** Renames over an existing target, in one step if the server can. The request of the protocol itself fails when the target exists. */
+  async #replace(sftp: SftpClient, from: Buffer, target: Buffer, path: string, existing: Attributes, options: RequestOptions): Promise<void> {
+    if (sftp.extensions.has(POSIX_RENAME)) return this.#posixRename(sftp, from, target, options)
+    await sftp.lstat(from, options)
     // Fails unless the folder is empty.
-    if (typeOf(existing) === 'directory') { await sftp.rmdir(target, options); return create() }
-    const aside = this.#encode(temporaryName(path))
-    await sftp.rename(target, aside, options)
-    try { await create() } catch (e) {
-      await sftp.rename(aside, target)
+    if (typeOf(existing) === 'directory') { await sftp.rmdir(target, options); return sftp.rename(from, target, options) }
+    throwIfAborted(options.signal)
+    // The existing file is put aside until the other one has taken its place. This is not cancelled halfway, as the file would
+    // stay under its temporary name.
+    const name = temporaryName(path)
+    const aside = this.#encode(name)
+    await sftp.rename(target, aside, { path })
+    try { await sftp.rename(from, target, { ...options, signal: undefined }) } catch (e) {
+      await sftp.rename(aside, target, { path }).catch(() => { throw new BackendError(toBackendError(e).code, `${toBackendError(e).message}. The previous file is now called ${basename(name)}`, { path, cause: e }) })
       throw e
     }
-    await sftp.remove(aside)
+    // The replacement is complete, whatever happens to the old file.
+    await sftp.remove(aside, { path }).catch(e => this.context.log.warn('Cannot delete a replaced file', { path: name, reason: toBackendError(e).message }))
   }
 
   async #copy(sftp: SftpClient, shell: Shell | undefined, source: PathRef, target: PathRef, options: OpOptions & { overwrite?: boolean } = {}): Promise<RemoteItem> {
+    const { path } = target
     const o = { ...signalOf(options), path: source.path }
-    const [from, to] = [this.#path('COPY', source.path), this.#path('  TO', target.path)]
-    if (await this.#isSameFile(sftp, source.path, target.path, o)) throw new BackendError('conflict', 'Source and target are the same file', { path: target.path })
-    if (isDescendant(target.path, source.path) || isDescendant(source.path, target.path)) throw new BackendError('conflict', 'A folder cannot be copied into itself', { path: target.path })
-    const existing = await this.#exists(sftp, target.path, o)
-    if (existing && (!options.overwrite || (typeOf(existing) === 'directory') !== isFolder(source))) throw this.#conflict(target.path)
-    // Writing to a link would change its target, which may be the source.
-    if (existing && typeOf(existing) === 'symlink') await sftp.remove(to, { ...o, path: target.path })
-    if (isFolder(source) || !(sftp.extensions.has('copy-data') || sftp.extensions.has('copy-file'))) {
-      if (!shell?.has('cp')) throw new BackendError('unsupported', undefined, { path: source.path })
-      const [a, b, t] = [source.path, target.path, temporaryName(target.path)].map(p => shell.quote(p))
-      // The old folder is kept until the copy is complete.
-      await shell.run(existing && isFolder(source) ? `cp -R ${a} ${t} && rm -rf ${b} && mv ${t} ${b} || { rm -rf ${t}; exit 1; }` : `cp -R ${a} ${b}`, o)
-    } else if (sftp.extensions.has('copy-data')) {
-      const { mode } = await sftp.stat(from, o)
-      const input = await sftp.open(from, OPEN.read, {}, o)
-      try {
-        const output = await sftp.open(to, OPEN.write | OPEN.create | OPEN.truncate, mode === undefined ? {} : { mode: mode & 0o7777 }, { ...o, path: target.path })
-        // A length of 0 stands for the rest of the file.
-        const copied = sftp.extendedStatus('copy-data', [string(input), uint64(0), uint64(0), string(output), uint64(0)], { ...o, slow: true })
-        const closed = sftp.close(output, target.path)
-        closed.catch(() => {})
-        await copied
-        await closed
-      } finally { sftp.close(input).catch(() => {}) }
-    } else await sftp.extendedStatus('copy-file', [string(from), string(to), uint8(options.overwrite ? 1 : 0)], { ...o, slow: true })
-    return this.#stat(sftp, target.path, signalOf(options))
+    const [from, to] = [this.#path('COPY', source.path), this.#path('  TO', path)]
+    if (await this.#isSameFile(sftp, source.path, path, o)) throw new BackendError('conflict', 'Source and target are the same file', { path })
+    if (isDescendant(path, source.path) || isDescendant(source.path, path)) throw new BackendError('conflict', 'A folder cannot be copied into itself', { path })
+    const existing = await this.#exists(sftp, path, o)
+    if (existing && (!options.overwrite || (typeOf(existing) === 'directory') !== isFolder(source))) throw this.#conflict(path)
+    if (isFolder(source)) await this.#copyFolder(shell, source.path, path, existing !== undefined, o)
+    else if (!existing) await this.#copyFile(sftp, shell, source.path, path, undefined, o)
+    else {
+      // Never written to directly: a link may lead from there to the source, which would be emptied.
+      const copy = temporaryName(path)
+      await this.#copyFile(sftp, shell, source.path, copy, typeOf(existing) === 'file' ? existing.mode : undefined, o)
+      await this.#replace(sftp, this.#encode(copy), to, path, existing, o).catch(async e => { await sftp.remove(this.#encode(copy)).catch(() => {}); throw e })
+    }
+    return this.#stat(sftp, path, signalOf(options))
+  }
+
+  async #copyFolder(shell: Shell | undefined, source: string, target: string, existing: boolean, options: RequestOptions): Promise<void> {
+    if (!shell?.has('cp')) throw new BackendError('unsupported', undefined, { path: source })
+    const [a, b, copy, old] = [source, target, temporaryName(target), temporaryName(target)].map(p => shell.quote(p))
+    // The old folder is deleted when the new one has taken its place, not before.
+    const swap = `cp -R ${a} ${copy} && mv ${b} ${old} && { mv ${copy} ${b} || { mv ${old} ${b}; false; }; } || { rm -rf ${copy}; exit 1; }; rm -rf ${old}`
+    await shell.run(existing ? swap : `cp -R ${a} ${b}`, options)
+  }
+
+  /** `target` does not exist. Half a copy is deleted. */
+  async #copyFile(sftp: SftpClient, shell: Shell | undefined, source: string, target: string, mode: number | undefined, options: RequestOptions): Promise<void> {
+    const [from, to] = [this.#encode(source), this.#encode(target)]
+    try {
+      if (sftp.extensions.has('copy-data')) await this.#copyData(sftp, from, to, mode, options)
+      else if (sftp.extensions.has('copy-file')) await sftp.extendedStatus('copy-file', [string(from), string(to), uint8(0)], { ...options, slow: true })
+      else if (shell?.has('cp')) await shell.run(`cp -R ${shell.quote(source)} ${shell.quote(target)}`, options)
+      else throw new BackendError('unsupported', undefined, { path: source })
+    } catch (e) {
+      await sftp.remove(to).catch(() => {})
+      throw e
+    }
+  }
+
+  async #copyData(sftp: SftpClient, from: Buffer, to: Buffer, mode: number | undefined, options: RequestOptions): Promise<void> {
+    const { mode: own } = await sftp.stat(from, options)
+    const wanted = mode ?? own
+    const input = await sftp.open(from, OPEN.read, {}, options)
+    try {
+      const output = await sftp.open(to, OPEN.write | OPEN.create | OPEN.truncate, wanted === undefined ? {} : { mode: wanted & 0o7777 }, options)
+      // A length of 0 stands for the rest of the file.
+      const copied = sftp.extendedStatus('copy-data', [string(input), uint64(0), uint64(0), string(output), uint64(0)], { ...options, slow: true })
+      const closed = sftp.close(output, options.path)
+      closed.catch(() => {})
+      await copied
+      await closed
+    } finally { sftp.close(input).catch(() => {}) }
   }
 
   async #delete(sftp: SftpClient, items: PathRef[], options: OpOptions & { onDeleted?: (item: PathRef) => void } = {}): Promise<void> {
@@ -385,6 +432,12 @@ export class SftpSession extends BaseSession {
   }
 
   async #quota(sftp: SftpClient, path: string, options: OpOptions = {}): Promise<{ used: number; available: number }> {
+    if (!sftp.extensions.has('statvfs@openssh.com')) {
+      // draft-ietf-secsh-filexfer-extensions-00, section 4: numbers for the device, then for the user; 0 if unknown.
+      const space = await sftp.extended('space-available', [string(this.#encode(path))], { ...options, path })
+      const [device, free, own, ownFree] = [space.uint64(), space.uint64(), space.uint64(), space.uint64()]
+      return own ? { used: own - ownFree, available: ownFree } : { used: device - free, available: free }
+    }
     const reply = await sftp.extended('statvfs@openssh.com', [string(this.#encode(path))], { ...options, path })
     reply.uint64() // preferred block size
     const [unit, blocks, free, available] = [reply.uint64(), reply.uint64(), reply.uint64(), reply.uint64()]
@@ -392,6 +445,7 @@ export class SftpSession extends BaseSession {
   }
 }
 
+const POSIX_RENAME = 'posix-rename@openssh.com'
 const OPENSSH = /^OpenSSH/
 /** Servers that follow the draft, which names the link before its target. Most copy the reversed order of OpenSSH. */
 const STANDARD_SYMLINK = /^AsyncSSH/

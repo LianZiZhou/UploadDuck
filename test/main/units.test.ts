@@ -1,5 +1,5 @@
 import type { MenuItemConstructorOptions } from 'electron'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { placeWindow } from '../../src/main/bounds.ts'
@@ -7,7 +7,7 @@ import type { Rect } from '../../src/main/bounds.ts'
 import { availableLocales, chooseLocale, loadCatalogue } from '../../src/main/locale.ts'
 import { macMenu, plain } from '../../src/main/menu.ts'
 import { pageFile } from '../../src/main/page-file.ts'
-import { argumentTargets, urlTarget } from '../../src/main/targets.ts'
+import { argumentTargets, isCleanLink, targetArguments, urlTarget } from '../../src/main/targets.ts'
 import { createWindowStateStore } from '../../src/main/window-state.ts'
 import { COMMANDS, MENUS } from '../../src/shared/commands.ts'
 import { setCatalogue } from '../../src/shared/i18n.ts'
@@ -75,6 +75,20 @@ test('what the system asks to open', () => {
   expect(urlTarget('com.example.app:/cb', none).kind).toBe('url')
   expect(urlTarget('com.example.app:/cb', new Set(['com.example.app'])).kind).toBe('oauth')
 })
+
+test('arguments that cannot be read do not keep the application from starting', () => {
+  const none = new Set<string>()
+  for (const bad of ['file:', 'file://%zz/x', ...(process.platform === 'win32' ? ['file:///x'] : ['file://host/x'])]) expect(argumentTargets([bad], dir, none), bad).toEqual([])
+  expect(argumentTargets(['x'.repeat(40_000)], dir, none)).toEqual([])
+  // Exists, but the system keeps it for itself.
+  if (process.platform === 'win32' && existsSync('C:\\pagefile.sys')) expect(argumentTargets(['C:\\pagefile.sys'], dir, none)).toEqual([{ kind: 'upload', path: 'C:\\pagefile.sys' }])
+})
+
+test('targets for another start: files, then one address', () => {
+  expect(targetArguments([{ kind: 'url', url: 'ftp://a/' }, { kind: 'upload', path: '/x' }, { kind: 'oauth', url: 'x-uploadduck-action:?code=1' }, { kind: 'url', url: 'ftp://b/' }, { kind: 'bookmark', path: '/y.duck' }])).toEqual(['/x', '/y.duck', 'ftp://b/'])
+})
+test.each(['sftp://u@h/a%20b', 'ftp://h/%E9%B8%AD', 'ftp://h/100%'])('%s is a clean link', url => { expect(isCleanLink(url)).toBe(true) })
+test.each(['ftp://u%0d%0aDELE%20x@h/', 'ftp://h/%00', 'ftp://h/%7F', 'ftp://h/a\nb', `ftp://h/${'a'.repeat(5000)}`])('%j is not', url => { expect(isCleanLink(url)).toBe(false) })
 
 test('pages are only served from their folder', () => {
   const pages = join(dir, 'ui')

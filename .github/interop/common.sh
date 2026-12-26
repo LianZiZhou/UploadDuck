@@ -15,6 +15,9 @@ target() {
   for pair in "$@"; do echo "${prefix}_$pair" >>"$GITHUB_ENV"; done
   targets+=("$name")
 }
+# restart_command COMMANDS: value for RESTART. The test waits until nobody has the output of the command open any more, which
+# a server started by it may do for ever.
+restart_command() { echo "{ $1; } >>$data/restart.log 2>&1 </dev/null"; }
 export_targets() { echo "INTEROP_TARGETS=${targets[*]}" >>"$GITHUB_ENV"; }
 
 install_packages() {

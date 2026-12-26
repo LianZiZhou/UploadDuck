@@ -115,7 +115,7 @@ export class VaultAccess {
     if (!passphrase) throw new BackendError('invalid-argument', 'A vault needs a passphrase')
     this.#requireFree(directory.path)
     const format = this.#o.options.getNumber('cryptomator.vault.version', 8) === 7 ? 7 : 8
-    const info = await remote.use(s => this.service.create(s, directory, passphrase, { format, signal: remote.signal }))
+    const info = await remote.use(s => this.service.create(s, directory, passphrase, { format, signal: remote.signal }), { retries: 0 })
     this.#opened(directory.path)
     if (save) await this.#save(directory.path, passphrase)
     return info
@@ -163,6 +163,33 @@ export function asStored<O>(service: Pick<VaultService, 'unwrap'>, use: <T>(fn: 
   return (fn, options) => use(session => fn(service.unwrap(session)), options)
 }
 
+/**
+ * A session for files that belong to a vault. `check` throws when the vault is not open anymore. That is found out before every
+ * single call, because a file would be stored in the clear then, and after it, because a vault that was moved meanwhile does
+ * not have the file.
+ */
+export function whileOpen(session: Session, check: () => void): Session {
+  const guarded = <T extends object>(target: T): T => new Proxy(target, {
+    get(t, key) {
+      const value = Reflect.get(t, key, t) as unknown
+      if (typeof value === 'function') {
+        return (...args: unknown[]) => {
+          check()
+          const result = (value as (...a: unknown[]) => unknown).apply(t, args)
+          return result instanceof Promise ? result.then(r => { check(); return r as unknown }) : result
+        }
+      }
+      return value && typeof value === 'object' && !Array.isArray(value) ? guarded(value) : value
+    },
+  })
+  return new Proxy(session, {
+    get(t, key) {
+      const value = Reflect.get(t, key, t) as unknown
+      return key === 'features' ? guarded(value as object) : typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(t) : value
+    },
+  })
+}
+
 export interface Crossing { source: PathRef; target: PathRef }
 export interface CrossingOptions<T> {
   prompts: Prompts
@@ -177,7 +204,9 @@ export interface CrossingOptions<T> {
  */
 export async function crossVaults<T extends Crossing>(items: T[], from: VaultAccess, to: VaultAccess | undefined, { prompts, signal, settled }: CrossingOptions<T>): Promise<Set<T>> {
   const outside = items.filter(i => !to?.service.find(i.target.path))
-  for (const { target: { path } } of outside) if (to?.isLocked(path)) throw new BackendError('vault-failure', 'The vault is locked. Unlock it before you add files', { path })
+  // Sessions refuse everything in a locked vault but its own files, which they do not know in a vault that is unlocked.
+  const locked = new Set(outside.filter(i => to?.isLocked(i.target.path)))
+  for (const { source, target } of locked) if (from.containing([source.path]).length || from.within([source.path]).length) throw new BackendError('vault-failure', 'The vault is locked. Unlock it before you add files', { path: target.path })
   const names = (list: T[]) => quoted(list.map(i => ({ name: basename(i.source.path) })))
   const ask = async (message: string, more: { ok: string; other?: string; cautious?: boolean }) => {
     const answer = await prompts.ask({ kind: 'confirm', title: 'Unlocked Vault', message, cancel: 'Cancel', ...more }, signal)
@@ -185,13 +214,13 @@ export async function crossVaults<T extends Crossing>(items: T[], from: VaultAcc
     return answer
   }
   const leaving = outside.filter(i => from.around(i.source.path) !== undefined)
-  const stored = new Set(outside.filter(i => !leaving.includes(i)))
+  const stored = new Set(outside.filter(i => !leaving.includes(i) && !locked.has(i)))
   if (leaving.length) {
     await ask(`Files that leave a vault are stored decrypted at the new location: ${names(leaving)}. Do you want to continue?`, { ok: 'Store Decrypted', cautious: true })
     return stored
   }
   const open: T[] = []
   for (const item of stored) if (from.within([item.source.path]).length && !await settled?.(item)) open.push(item)
-  if (open.length && (await ask(`An unlocked vault is about to be copied: ${names(open)}. Its files can stay encrypted, or be stored decrypted at the new location.`, { ok: 'Keep Encrypted', other: 'Store Decrypted' })).other) for (const item of open) stored.delete(item)
+  if (open.length && (await ask(`An unlocked vault is about to be moved or copied: ${names(open)}. Its files can stay encrypted, or be stored decrypted at the new location.`, { ok: 'Keep Encrypted', other: 'Store Decrypted' })).other) for (const item of open) stored.delete(item)
   return stored
 }

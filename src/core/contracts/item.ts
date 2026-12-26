@@ -13,6 +13,11 @@ export interface PathRef {
   type: ItemType
   /** Provider file id (Google Drive, Box, DRACOON, OneDrive, pCloud ...). Prefer it over `path` when present. */
   fileId?: string
+  /**
+   * Provider file id of the folder that contains the item or is going to. Decides between folders of the same name, which
+   * Google Drive allows. Set it on refs for new files and folders when the folder has a `fileId`.
+   */
+  parentId?: string
   /** Version id, set when this ref addresses one specific version. */
   versionId?: string
   /** Bucket/container region when known. */

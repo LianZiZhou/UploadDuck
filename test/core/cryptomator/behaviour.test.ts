@@ -525,6 +525,17 @@ describe('borders of the vault', () => {
     await o.session.close()
     expect(o.raw.connected).toBe(false)
   })
+  it('passes on everything that a session tells about itself', async () => {
+    const url = { kind: 'web' as const, url: 'u', label: 'l' }
+    const share = { password: false, recipientSearch: true, download: { supported: () => true, create: async () => url } }
+    for (const encrypted of [false, true, undefined]) {
+      const raw = { ...altered(await memorySession(new MemoryServer()), f => ({ ...f, share })), ...(encrypted !== undefined && { encrypted }) }
+      const session = createVaultService().wrap(raw)
+      expect(session.encrypted).toBe(encrypted)
+      expect(session.features.share).toMatchObject({ password: false, recipientSearch: true })
+      expect([session.features.share!.upload, session.features.share!.recipients, session.ping]).toEqual([undefined, undefined, undefined])
+    }
+  })
   it('reads and restores previous versions', async () => {
     const o = await newVault({ raw: s => altered(s, f => ({
       ...f,

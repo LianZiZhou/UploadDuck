@@ -31,6 +31,21 @@ class Server(asyncssh.SSHServer):
                 await success()
         conn.send_userauth_success = next_step
         emit(event='connect', client=conn.get_extra_info('client_version', ''))
+        if config.get('hasty'):
+            self.hurry(conn)
+    def hurry(self, conn):
+        """Goes on with the login right after its own NEWKEYS, before the client has accepted the host key."""
+        send_extensions, received = conn._send_ext_info, conn.data_received
+        def go_on():
+            send_extensions()
+            conn.send_packet(6, asyncssh.packet.String(b'ssh-userauth')) # SERVICE_ACCEPT
+            # USERAUTH_FAILURE: only the password can continue
+            asyncio.get_running_loop().call_later(0.3, lambda: conn.send_packet(51, asyncssh.packet.NameList([b'password']), asyncssh.packet.Boolean(False)))
+        def data_received(data, datatype=None):
+            emit(event='raw', user=b'plain-user' in data, password=b'plain-secret' in data)
+            if b'plain-user' not in data:
+                received(data, datatype)
+        conn._send_ext_info, conn.data_received = go_on, data_received
     def connection_lost(self, exc):
         emit(event='disconnect')
     def allows(self, method):
@@ -137,6 +152,15 @@ if 'extensions' in config:
         shutil.copyfile(source, target)
         emit(event='copy-file')
     Handler._packet_handlers[b'copy-file'] = copy_file
+    class Space:
+        def encode(self, version):
+            return b''.join(asyncssh.packet.UInt64(n) for n in config['space']) + asyncssh.packet.UInt32(4096)
+    async def space_available(self, packet):
+        self._server.stat(packet.get_string())
+        packet.check_end()
+        return Space()
+    Handler._packet_handlers[b'space-available'] = space_available
+    Handler._return_types = {**Handler._return_types, b'space-available': 201} # EXTENDED_REPLY
     Handler._extensions = [(n.encode(), b'1') for n in config['extensions']]
 
 class Files(asyncssh.SFTPServer):

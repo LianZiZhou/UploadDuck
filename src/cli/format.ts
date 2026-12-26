@@ -8,6 +8,8 @@ const UNPRINTABLE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-
 export function printable(text: string): string {
   return text.replace(UNPRINTABLE, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
 }
+/** For other programs, which read one name per line: a name with a line break could pass for two files. */
+export function oneLine(text: string): string { return text.replace(/[\r\n]/g, printable) }
 /** Like `printable` for messages, which may have several lines. */
 export function printableLines(text: string): string {
   return text.split(/\r?\n/).map(printable).join('\n')

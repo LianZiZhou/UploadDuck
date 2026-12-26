@@ -2,7 +2,7 @@ import { X509Certificate } from 'node:crypto'
 import tls from 'node:tls'
 import type { CertificateCallback, Logger } from '../contracts/context.ts'
 import type { CertificateInfo } from '../../shared/api.ts'
-import { Mutex } from '../util/async.ts'
+import { locked } from '../preferences/files.ts'
 import { readOptional, replaceFile } from './files.ts'
 import type { Prompts } from './prompts.ts'
 import { createSingleFlight } from './single-flight.ts'
@@ -19,26 +19,28 @@ export function trustSystemAuthorities(log: Logger): void {
 }
 
 /** Accepted problems of one certificate of one host. */
-interface Exception { host: string; sha256: string; problems: Problem[]; added: number }
+interface Exception { host: string; sha256: string; problems: Problem[]; /** Where it was accepted. The certificate is good for all ports, as only the server has its key. */ port?: number; added: number }
 
 /** User decisions about certificates that failed validation. Shared by all sessions; the prompts differ by window. */
-export interface CertificateExceptions { decide(prompts: Prompts, hostname: string, chain: Uint8Array[], reason: string): Promise<boolean> }
+export interface CertificateExceptions { decide(prompts: Prompts, hostname: string, chain: Uint8Array[], reason: string, port?: number): Promise<boolean> }
 
 export function createCertificateExceptions(o: { file: string; log: Logger }): CertificateExceptions {
   /** Accepted until the application quits. */
   const session = new Map<string, Problem[]>()
   const flight = createSingleFlight()
-  const mutex = new Mutex()
   const keyOf = (host: string, sha256: string) => `${host} ${sha256}`
 
+  const unreadable = (e: unknown): Exception[] => { o.log.warn('Cannot read certificate exceptions', { error: e }); return [] }
+  /** A damaged file counts as empty. Rejects when the file cannot be read, so that saving does not erase what it holds. */
   async function load(): Promise<Exception[]> {
+    const text = await readOptional(o.file) ?? '[]'
     try {
-      const parsed: unknown = JSON.parse(await readOptional(o.file) ?? '[]')
+      const parsed: unknown = JSON.parse(text)
       return Array.isArray(parsed) ? parsed.filter((e): e is Exception => typeof e?.host === 'string' && typeof e.sha256 === 'string' && Array.isArray(e.problems)) : []
-    } catch (e) { o.log.warn('Cannot read certificate exceptions', { error: e }); return [] }
+    } catch (e) { return unreadable(e) }
   }
   return {
-    decide(prompts, hostname, chain, reason) {
+    decide(prompts, hostname, chain, reason, port) {
       const leaf = chain[0]
       if (!leaf) return Promise.resolve(false)
       const host = hostname.toLowerCase().replace(/\.$/, '')
@@ -48,14 +50,21 @@ export function createCertificateExceptions(o: { file: string; log: Logger }): C
       const problems = findProblems(reason, hostname, chain)
       // Parallel connections meet the same certificate: ask once. The window withdraws the question when the connection is canceled.
       return flight(key, undefined, async () => {
-        const known = [...session.get(key) ?? [], ...(await load()).filter(e => keyOf(e.host, e.sha256) === key).flatMap(e => e.problems)]
+        const saved = (await load().catch(unreadable)).filter(e => e.host === host)
+        const same = saved.filter(e => e.sha256 === sha256)
+        const known = [...session.get(key) ?? [], ...same.flatMap(e => e.problems)]
         // Whoever trusts a self-signed certificate has not agreed to use it after its expiry or revocation.
         if (problems.every(p => known.includes(p))) return true
-        const { accept, always } = await prompts.ask({ kind: 'certificate', hostname, reason: problems.map(p => describeProblem(p, hostname, reason)).join('\n'), chain: infos })
+        // Other services of the machine have certificates of their own.
+        const changed = !same.length && saved.some(e => port === undefined || e.port === undefined || e.port === port)
+        const text = [...changed ? [`${hostname} shows another certificate than the one you have accepted.`] : [], ...problems.map(p => describeProblem(p, hostname, reason))].join('\n')
+        const { accept, always } = await prompts.ask({ kind: 'certificate', hostname, reason: text, chain: infos, changed })
         if (!accept) return false
         session.set(key, problems)
         if (always) {
-          await mutex.run(async () => replaceFile(o.file, JSON.stringify([...(await load()).filter(e => keyOf(e.host, e.sha256) !== key), { host, sha256, problems, added: Date.now() } satisfies Exception], undefined, 2)))
+          const replaced = (e: Exception) => e.host === host && (e.sha256 === sha256 || (port !== undefined && e.port === port))
+          // The application and the command line client may save at the same time.
+          await locked(o.file, async () => replaceFile(o.file, JSON.stringify([...(await load()).filter(e => !replaced(e)), { host, sha256, problems, ...(port !== undefined && { port }), added: Date.now() } satisfies Exception], undefined, 2)))
             .catch((e: unknown) => o.log.warn('Cannot save the certificate exception', { error: e }))
         }
         return true
@@ -65,7 +74,7 @@ export function createCertificateExceptions(o: { file: string; log: Logger }): C
 }
 
 export function createCertificateCallback(exceptions: CertificateExceptions, prompts: Prompts): CertificateCallback {
-  return { verify: (hostname, chain, reason) => exceptions.decide(prompts, hostname, chain, reason) }
+  return { verify: (hostname, chain, reason, port?: number) => exceptions.decide(prompts, hostname, chain, reason, port) }
 }
 
 type Problem = 'untrusted' | 'expired' | 'not-yet-valid' | 'revoked' | 'name' | 'other'

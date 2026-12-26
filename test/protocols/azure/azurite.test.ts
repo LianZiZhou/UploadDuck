@@ -455,6 +455,16 @@ describe.skipIf(!azuriteInstalled)('Azurite', () => {
       expect((await collect(s.features.list(folder('/data/logs'), { versions: true }))).map(i => i.name)).toEqual(['app.log'])
       await appending.close()
     })
+    it('tells when only the temporary copy is left over', async () => {
+      const sas = serviceSas(Buffer.from(KEY, 'base64'), { account: ACCOUNT, container: 'data', permissions: 'rcw', expires: Date.now() + 3_600_000, https: false })
+      const { session } = await connect(server, { credentials: { password: sas }, host: { defaultPath: '/data' } })
+      await raw.send({ method: 'PUT', container: 'data', key: 'left/x.log', headers: { 'x-ms-blob-type': 'AppendBlob' } })
+      const mp = session.features.multipart!, upload = await mp.create(file('/data/left/x.log'), {})
+      const part = await mp.uploadPart(upload, 1, bufferStream('new'), { offset: 0, size: 3 })
+      await expect(mp.complete(upload, [part])).rejects.toMatchObject({ code: 'access-denied', message: expect.stringMatching(/upload is complete, but its temporary copy left\/\.ud\w+ could not be deleted/) })
+      expect(await text(s, file('/data/left/x.log'))).toBe('new')
+      await session.close()
+    })
     it('replaces a file for which another program has staged blocks', async () => {
       await put(s, '/data/shared.bin', 'old')
       await raw.send({ method: 'PUT', container: 'data', key: 'shared.bin', query: { comp: 'block', blockid: Buffer.from('0001').toString('base64') }, body: Buffer.from('x') })

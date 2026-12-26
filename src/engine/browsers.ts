@@ -314,6 +314,7 @@ export class Browsers {
     const { hub } = this.#context
     const connection = new Connection(this.#context, {
       host, descriptor, ...(id !== undefined && { browser: id }), ...(credentials && { credentials }), vaultHeld: (c, vault) => this.vaultHeld(c, vault),
+      onSecured: h => { this.#secured(h).catch((e: unknown) => this.#context.log.warn('Cannot update the bookmark', { reason: toBackendError(e).message })) },
       transcript: (kind, line) => { if (id === undefined) hub.emit('log', { kind, line }); else hub.emitTo(id, 'log', { browser: id, kind, line }) },
     })
     this.#connections.add(connection)
@@ -330,6 +331,17 @@ export class Browsers {
       if (connection.host.uuid === host.uuid) Object.assign(connection.host, !connection.host.username && user, files)
     }
     await this.updateBookmark(host.uuid, b => ({ ...b, ...(!b.username && user), ...files, ...(host.custom && { custom: { ...b.custom, ...host.custom } }) }))
+  }
+
+  /** The user has agreed to encrypt an FTP connection. The saved bookmark keeps that; its password moves along. */
+  async #secured(host: Host): Promise<void> {
+    const { bookmarks, credentials, profiles } = this.#context
+    const bookmark = bookmarks.get(host.uuid), from = profiles.find('ftp'), to = profiles.find('ftps')
+    if (bookmark?.protocol !== 'ftp' || bookmark.vendor !== undefined || !from || !to) return
+    const { password } = await credentials.load(bookmark, from)
+    const next = { ...bookmark, protocol: 'ftps' }
+    if (password !== undefined) await credentials.save(next, to, { ...(bookmark.username !== undefined && { username: bookmark.username }), password, save: true })
+    await this.updateBookmark(host.uuid, b => ({ ...b, protocol: 'ftps' }))
   }
 
   all(): Browser[] { return [...this.#open.values()].filter(b => b.capabilities) }

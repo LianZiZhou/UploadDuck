@@ -59,7 +59,8 @@ interface Position { labels: string[]; /** Name of the closest named dictionary 
 
 /** For servers without a known protocol. An unknown one must not become FTP, which would send the password unencrypted. */
 function protocolByServer(hostname: string, port: number | undefined, known: boolean): ImportProtocol | undefined {
-  if (/(^|\.)s3([.-][\w.-]+)?\.amazonaws\.com$/i.test(hostname)) return 's3'
+  // Virtual machines have names below the same domains.
+  if (/(^|\.)s3([.-][\w.-]+)?\.amazonaws\.(com|com\.cn|eu)$/i.test(hostname)) return 's3'
   if (/^storage\.googleapis\.com$/i.test(hostname)) return 'googlestorage'
   return known || port === 22 || port === 990 ? protocolByPort(port) : undefined
 }

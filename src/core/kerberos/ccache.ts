@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { constants } from 'node:fs'
 import { open, readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { BackendError } from '../errors.ts'
+import { readAll } from '../util/streams.ts'
+import { hasMitKerberos } from './config.ts'
 import type { KerberosConfig } from './config.ts'
 import type { Environment } from './environment.ts'
 import type { EncryptionKey } from './enctypes.ts'
@@ -18,6 +20,7 @@ export interface CredentialCache {
   offset: number
 }
 
+export const USE_FILE = 'Select a file with KRB5CCNAME or default_ccache_name and log in again with kinit.'
 const MAX_SIZE = 16 * 1024 * 1024
 /** Kinds of caches that only the libraries of the system can read. */
 const SYSTEM_CACHES: Record<string, string> = { KEYRING: 'the Linux kernel', KCM: 'a system service', API: 'the memory of the system', MSLSA: 'the Windows logon session', MEMORY: 'the memory of another program' }
@@ -25,7 +28,7 @@ const SYSTEM_CACHES: Record<string, string> = { KEYRING: 'the Linux kernel', KCM
 /** Credential cache FILE format, versions 3 and 4. */
 export function parseCache(data: Buffer, name: string): CredentialCache {
   const damaged = (cause?: unknown) => new BackendError('local-io', `The Kerberos credential cache ${name} is damaged`, { cause })
-  if (data[0] !== 5) throw damaged()
+  if (data.length < 2 || data[0] !== 5) throw damaged()
   const version = data[1]
   if (version !== 3 && version !== 4) throw new BackendError('unsupported', `The format of the Kerberos credential cache ${name} is not supported`)
   let at = 2
@@ -80,12 +83,28 @@ export function parseCache(data: Buffer, name: string): CredentialCache {
   }
 }
 
-async function readCacheFile(path: string, name = `FILE:${path}`): Promise<CredentialCache | undefined> {
+/**
+ * Why a file must not be used, or undefined. With `owner` only a private file of this user is accepted: default caches are in a
+ * public folder, where others could leave their own tickets, whose keys they know.
+ */
+export function objection(stat: { isFile(): boolean; uid: number; mode: number; nlink: number }, owner?: number): string | undefined {
+  if (!stat.isFile()) return 'is not a file'
+  if (owner === undefined) return undefined
+  if (stat.uid !== owner) return 'belongs to another user'
+  if (stat.mode & 0o077) return 'is accessible to other users'
+  return stat.nlink === 1 ? undefined : 'has several names'
+}
+
+async function readCacheFile(path: string, name = `FILE:${path}`, uid = -1): Promise<CredentialCache | undefined> {
+  // Windows has neither user ids nor a public folder for temporary files.
+  const owner = uid >= 0 ? uid : undefined
   try {
-    const file = await open(path)
+    // Does not wait for the other end of a pipe.
+    const file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (owner === undefined ? 0 : constants.O_NOFOLLOW))
     try {
-      if ((await file.stat()).size > MAX_SIZE) throw new BackendError('unsupported', `${path} is too large for a Kerberos credential cache`)
-      return parseCache(await file.readFile(), name)
+      const problem = objection(await file.stat(), owner)
+      if (problem) throw new BackendError('local-access-denied', `The Kerberos credential cache ${path} ${problem}`, { path })
+      return parseCache(await readAll(file.createReadStream({ autoClose: false }), MAX_SIZE), name)
     } finally { await file.close() }
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return undefined
@@ -95,40 +114,42 @@ async function readCacheFile(path: string, name = `FILE:${path}`): Promise<Crede
 }
 
 /** Caches of a `DIR:` collection, the primary one first. */
-async function readFolder(folder: string): Promise<CredentialCache[]> {
+async function readFolder(folder: string, owner?: number): Promise<CredentialCache[]> {
   const primary = (await readFile(join(folder, 'primary'), 'utf8').catch(() => 'tkt')).trim()
   const names = (await readdir(folder).catch(() => [])).filter(n => n.startsWith('tkt')).sort((a, b) => Number(b === primary) - Number(a === primary))
-  const caches = await Promise.all(names.map(n => readCacheFile(join(folder, n), `DIR::${join(folder, n)}`)))
+  const caches = await Promise.all(names.map(n => readCacheFile(join(folder, n), `DIR::${join(folder, n)}`, owner)))
   return caches.filter(c => c !== undefined)
 }
 
 /** Reads the cache with this name, e.g. `/tmp/krb5cc_1000` or `DIR:/run/user/1000/krb5cc`. */
-async function readNamed(name: string): Promise<CredentialCache[]> {
+async function readNamed(name: string, owner?: number): Promise<CredentialCache[]> {
   // A single letter is a drive.
   const [, type, rest] = /^([A-Za-z]{2,}):(.*)$/s.exec(name) ?? [undefined, 'FILE', name]
   const kind = type!.toUpperCase()
-  if (kind === 'DIR' && !rest!.startsWith(':')) return readFolder(rest!)
+  if (kind === 'DIR' && !rest!.startsWith(':')) return readFolder(rest!, owner)
   if (kind !== 'FILE' && kind !== 'DIR') {
     const place = SYSTEM_CACHES[kind]
-    throw new BackendError('unsupported', `The Kerberos credential cache ${name} is not supported${place ? `, because its tickets are in ${place}` : ''}. Set KRB5CCNAME to a file and log in again with kinit.`)
+    throw new BackendError('unsupported', `The Kerberos credential cache ${name} is not supported${place ? `, because its tickets are in ${place}` : ''}. ${USE_FILE}`)
   }
-  const cache = await readCacheFile(kind === 'DIR' ? rest!.slice(1) : rest!, name)
+  const cache = await readCacheFile(kind === 'DIR' ? rest!.slice(1) : rest!, name, owner)
   return cache ? [cache] : []
 }
 
 /** All caches where tickets of the user are expected, the default one first. */
 export async function readCaches(config: KerberosConfig, e: Environment): Promise<CredentialCache[]> {
-  const configured = e.variables.KRB5CCNAME || config.cacheName || (e.platform === 'win32' ? await windowsSetting(e) : undefined)
-  if (configured) return readNamed(configured)
+  const { KRB5CCNAME } = e.variables
+  if (KRB5CCNAME) return readNamed(KRB5CCNAME)
+  const configured = config.cacheName ?? (e.platform === 'win32' ? await windowsSetting(e) : undefined)
+  if (configured) return readNamed(configured, e.uid)
   // `kinit` of MIT Kerberos and of Java, respectively.
   const files = e.platform === 'win32' ? [join(e.temporary, 'krb5cc'), join(e.variables.USERPROFILE ?? homedir(), `krb5cc_${e.username}`)] : [`/tmp/krb5cc_${e.uid}`]
-  return (await Promise.all(files.map(f => readCacheFile(f)))).filter(c => c !== undefined)
+  return (await Promise.all(files.map(f => readCacheFile(f, undefined, e.uid)))).filter(c => c !== undefined)
 }
 
 /** Default cache selected in the ticket manager of MIT Kerberos for Windows. */
 async function windowsSetting(e: Environment): Promise<string | undefined> {
-  const { ProgramFiles, SystemRoot } = e.variables
-  if (!ProgramFiles || !SystemRoot || !existsSync(join(ProgramFiles, 'MIT/Kerberos'))) return undefined
+  const { SystemRoot } = e.variables
+  if (!SystemRoot || !hasMitKerberos(e)) return undefined
   for (const hive of ['HKCU', 'HKLM']) {
     const output = await new Promise<string>(resolve => { execFile(join(SystemRoot, 'System32/reg.exe'), ['query', `${hive}\\Software\\MIT\\Kerberos5`, '/v', 'ccname'], { windowsHide: true, timeout: 5000 }, (_, stdout) => resolve(stdout)) })
     const name = /^\s*ccname\s+REG_SZ\s+(.+?)\s*$/m.exec(output)?.[1]

@@ -59,7 +59,7 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 
 /* Check box and radio button */
 .k-check { position: relative; display: inline-flex; align-items: center; gap: 5px; min-height: 16px; }
-.k-check > input { position: absolute; left: 0; width: 13px; height: 13px; margin: 0; opacity: 0; }
+.k-check > input { position: absolute; inset-inline-start: 0; width: 13px; height: 13px; margin: 0; opacity: 0; }
 .k-box { flex: none; display: flex; align-items: center; justify-content: center; width: 13px; height: 13px; background: var(--window); color: var(--window-text); box-shadow: var(--sunken); }
 .k-box.k-mixed { background: var(--dither) 0 0 / var(--dither-size) var(--face); color: var(--shadow); }
 .k-check > input:active:not(:disabled) + .k-box, .k-disabled > .k-box { background: var(--face); }
@@ -73,7 +73,7 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 
 /* Edit control, spin box, combo box */
 .k-edit { display: inline-flex; width: 150px; min-height: 21px; padding: calc(2 * var(--px)); background: var(--window); color: var(--window-text); box-shadow: var(--sunken); vertical-align: middle; }
-.k-edit > input, .k-edit > textarea { flex: 1; min-width: 0; width: 100%; padding: 1px 3px; border: 0; outline: 0; background: transparent; }
+.k-edit > input, .k-edit > textarea { unicode-bidi: plaintext; flex: 1; min-width: 0; width: 100%; padding: 1px 3px; border: 0; outline: 0; background: transparent; }
 .k-edit > textarea { resize: none; line-height: 14px; white-space: pre-wrap; }
 .k-edit.k-multiline { width: 100%; }
 .k-edit.k-disabled, .k-edit.k-readonly { background: var(--face); }
@@ -85,6 +85,7 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 .k-drop:active:not(:disabled), .k-open > .k-drop { box-shadow: inset 0 0 0 var(--px) var(--shadow); }
 .k-drop:active:not(:disabled) > .glyph { transform: translate(1px, 1px); }
 .k-combo-value { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px; margin: 1px; padding: 0 2px; outline: 0; }
+.k-combo-value > .k-label, .k-option > span { unicode-bidi: plaintext; }
 .k-combo-value > .k-label { overflow: hidden; text-overflow: ellipsis; }
 .k-combo:not(.k-open) > .k-combo-value:focus { background: var(--select); color: var(--select-text); outline: var(--px) dotted var(--select-focus); outline-offset: calc(-1 * var(--px)); }
 .k-placeholder { color: var(--shadow); }
@@ -98,7 +99,7 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 /* Group box, field, separator, progress, slider, splitter */
 .k-group { position: relative; padding: 18px 10px 10px; }
 .k-group::before { content: ''; position: absolute; inset: 6px 0 0; box-shadow: var(--etched); pointer-events: none; }
-.k-group-label { position: absolute; top: 0; left: 8px; max-width: calc(100% - 16px); padding: 0 2px; background: var(--face); overflow: hidden; }
+.k-group-label { position: absolute; top: 0; inset-inline-start: 8px; max-width: calc(100% - 16px); padding: 0 2px; background: var(--face); overflow: hidden; }
 .k-group + .k-group { margin-top: 8px; }
 .k-field { display: flex; align-items: flex-start; gap: 6px; }
 .k-field + .k-field { margin-top: 5px; }
@@ -158,9 +159,10 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 .k-menu-mark { display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; }
 .k-menu-mark.k-pressed { background: var(--face); box-shadow: var(--thin-sunken); }
 .k-disabled > .k-menu-mark > .glyph { color: var(--shadow); }
-.k-menu-item > .k-label { padding-left: 2px; }
-.k-menu-key { padding-left: 18px !important; }
-.k-menu-arrow { display: flex; justify-content: flex-end; padding-right: 5px; }
+.k-menu-item > .k-label { padding-inline-start: 2px; }
+.k-menu-key { padding-inline-start: 18px !important; }
+.k-menu-arrow { display: flex; justify-content: flex-end; padding-inline-end: 5px; }
+:root[dir='rtl'] .k-menu-arrow > .glyph, :root[dir='rtl'] .k-grip > svg { transform: scaleX(-1); }
 .k-menu-sep { grid-column: 1 / -1; height: 9px; background: linear-gradient(var(--shadow), var(--shadow)) 1px 4px / calc(100% - 2px) var(--px) no-repeat, linear-gradient(var(--highlight), var(--highlight)) 1px calc(4px + var(--px)) / calc(100% - 2px) var(--px) no-repeat; }
 .k-menu-scroll { flex: none; display: flex; align-items: center; justify-content: center; height: 12px; }
 
@@ -170,17 +172,17 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 .k-tool { position: relative; display: flex; align-items: center; justify-content: center; gap: 3px; min-width: 23px; min-height: 22px; padding: 3px; border: 0; outline: 0; background: var(--face); color: var(--text); box-shadow: var(--raised); }
 /* The group shows the tooltip, and a press on a disabled button keeps the focus. */
 .k-tool:disabled { pointer-events: none; }
-.k-tool-arrow { min-width: 12px; padding: 3px; margin-left: -1px; }
+.k-tool-arrow { min-width: 12px; padding: 3px; margin-inline-start: -1px; }
 .k-tool:active:not(:disabled), .k-tool.k-pressed { box-shadow: var(--pushed); }
 .k-tool.k-pressed:not(:active):not([aria-haspopup]) { background: var(--dither) 0 0 / var(--dither-size) var(--face); }
 .k-tool:active:not(:disabled) > *, .k-tool.k-pressed > * { transform: translate(1px, 1px); }
 .k-tool:focus-visible::after { content: ''; position: absolute; inset: 3px; outline: var(--px) dotted var(--text); outline-offset: calc(-1 * var(--px)); }
 .k-labels .k-tool:not(.k-tool-arrow) { flex-direction: column; gap: 2px; min-width: 56px; padding: 4px 5px 3px; }
-.k-tool > .k-label > .glyph { display: inline-block; margin-left: 4px; vertical-align: 2px; }
+.k-tool > .k-label > .glyph { display: inline-block; margin-inline-start: 4px; vertical-align: 2px; }
 .k-tool-sep { flex: none; width: 8px; }
 .k-tool-space { flex: 1; }
 .k-tool-custom { flex: none; display: flex; align-items: center; padding: 0 2px; }
-.k-tool-overflow { margin-left: auto; }
+.k-tool-overflow { margin-inline-start: auto; }
 .k-tool-overflow > .k-tool { min-width: 14px; }
 :root[data-scheme='2000'] .k-tool:not(:active):not(.k-pressed):not(:hover), :root[data-scheme='2000'] .k-tool:disabled { box-shadow: none; }
 :root[data-scheme='2000'] .k-tool:hover:not(:disabled):not(:active):not(.k-pressed) { box-shadow: var(--thin-raised); }
@@ -188,8 +190,10 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 .k-status { position: relative; margin-top: auto; display: flex; flex: none; gap: 2px; height: 20px; padding-top: 2px; }
 .k-panel { overflow: hidden; min-width: 0; padding: 2px 4px 0; white-space: nowrap; text-overflow: ellipsis; box-shadow: var(--thin-sunken); }
 .k-panel > .k-icon { margin: -2px 3px 0 0; }
-.k-panel:has(+ .k-grip) { padding-right: 16px; }
-.k-grip { position: absolute; right: 0; bottom: 0; padding: 0 1px 1px 0; cursor: nwse-resize; touch-action: none; }
+:root[dir='rtl'] .k-panel { unicode-bidi: plaintext; text-align: right; }
+.k-panel:has(+ .k-grip) { padding-inline-end: 16px; }
+:root[dir='rtl'] .k-grip { cursor: nesw-resize; }
+.k-grip { position: absolute; inset-inline-end: 0; bottom: 0; padding: 0 1px 1px 0; cursor: nwse-resize; touch-action: none; }
 
 /* Window and dialog frames */
 .k-window { height: 100%; display: flex; flex-direction: column; padding: 4px; background: var(--face); box-shadow: var(--edge); }
@@ -210,8 +214,8 @@ u.mn { text-decoration: underline; text-decoration-thickness: var(--px); text-un
 .k-cap-help > .glyph { left: 5px; }
 .k-cap:active:not(:disabled) { box-shadow: var(--pushed); }
 .k-cap:active:not(:disabled) > .glyph { transform: translate(1px, 1px); }
-.k-cap-close { margin-left: 2px; }
-.k-cap-help { margin-right: 2px; }
+.k-cap-close { margin-inline-start: 2px; }
+.k-cap-help { margin-inline-end: 2px; }
 .k-dialog-layer { position: fixed; inset: 0; z-index: 1000; }
 .k-dialog { position: absolute; display: flex; flex-direction: column; min-width: 160px; max-width: 100vw; max-height: 100vh; padding: 3px; outline: 0; background: var(--face); box-shadow: var(--edge); }
 .k-dialog-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }

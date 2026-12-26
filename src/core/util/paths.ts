@@ -35,6 +35,15 @@ export function joinPath(parent: string, name: string): string {
   return parent === '/' ? '/' + name : parent + '/' + name
 }
 
+/** Address of a child, which exists or is about to be created. Says which of several folders with the same path is meant. */
+export function childRef(parent: PathRef, name: string, type: ItemType): PathRef {
+  return {
+    path: joinPath(parent.path, name), type,
+    ...(parent.fileId !== undefined && { parentId: parent.fileId }),
+    ...(parent.region !== undefined && { region: parent.region }),
+  }
+}
+
 export function isRoot(ref: PathRef | string): boolean {
   return (typeof ref === 'string' ? ref : ref.path) === '/'
 }
@@ -62,6 +71,7 @@ export function refOf(item: PathRef): PathRef {
   return {
     path: item.path, type: item.type,
     ...(item.fileId !== undefined && { fileId: item.fileId }),
+    ...(item.parentId !== undefined && { parentId: item.parentId }),
     ...(item.versionId !== undefined && { versionId: item.versionId }),
     ...(item.region !== undefined && { region: item.region }),
   }

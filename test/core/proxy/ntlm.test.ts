@@ -5,7 +5,7 @@ import net from 'node:net'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
-import { afterAll, afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import type { Credentials } from '../../../src/core/contracts/index.ts'
 import { createProxyConnector } from '../../../src/core/proxy/index.ts'
 import { testCredentials, testLogger, testPreferences } from '../auth/support.ts'
@@ -13,6 +13,8 @@ import { testCredentials, testLogger, testPreferences } from '../auth/support.ts
 const python = path.resolve(process.platform === 'win32' ? '.venv-test/Scripts/python.exe' : '.venv-test/bin/python')
 const root = path.resolve(`.tmp/review-security/ntlm-${process.pid}`)
 const closers: (() => void)[] = []
+// A Kerberos ticket of whoever runs the tests must not be used.
+vi.stubEnv('KRB5CCNAME', path.join(root, 'no-ticket'))
 afterEach(() => { for (const c of closers.splice(0)) c() })
 afterAll(() => fs.rm(root, { recursive: true, force: true }))
 const login = { username: 'CORP\\jörg', password: 'pä ss' }

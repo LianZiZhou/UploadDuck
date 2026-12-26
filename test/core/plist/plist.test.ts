@@ -70,6 +70,42 @@ describe('binary property lists', () => {
   })
 })
 
+describe('hostile property lists', () => {
+  /** Dictionary with one member: arrays of ten references to the next array each. */
+  function nested(levels: number): Buffer {
+    const objects = [Buffer.from([0xd1, 1, 2]), Buffer.from('Qa')]
+    for (let i = 0; i < levels; i++) objects.push(Buffer.from([0xaa, ...Array<number>(10).fill(objects.length + 1)]))
+    objects.push(Buffer.from('Qz'))
+    let at = 8
+    const offsets = objects.map(object => { const offset = at; at += object.length; return offset })
+    const trailer = Buffer.alloc(32)
+    trailer[6] = trailer[7] = 1
+    trailer.writeBigUInt64BE(BigInt(objects.length), 8)
+    trailer.writeBigUInt64BE(BigInt(at), 24)
+    return Buffer.concat([Buffer.from('bplist00'), ...objects, Buffer.from(offsets), trailer])
+  }
+  it('does not multiply shared references without limit', () => {
+    // `Q` (0x51) introduces a text of one character.
+    expect(buildPlist(parsePlist(nested(3))).match(/<string>z/g)).toHaveLength(1000)
+    expect(nested(9).length).toBeLessThan(200)
+    expect(() => parsePlist(nested(9))).toThrow(expect.objectContaining({ code: 'invalid-argument' }))
+  })
+  it('rejects deep nesting', () => {
+    expect(() => parsePlist(xml('<array>'.repeat(100_000) + '</array>'.repeat(100_000)))).toThrow(expect.objectContaining({ code: 'invalid-argument' }))
+  })
+  it('does not expand entities of the document', () => {
+    expect(parsePlist('<!DOCTYPE plist [<!ENTITY a "xx"><!ENTITY b "&a;&a;">]><plist><string>&b;</string></plist>')).toBe('&b;')
+  })
+  it('does not repeat the file in the error', () => {
+    for (const text of ['<'.repeat(100_000), `<plist><${'secret'.repeat(1000)}`, xml(`<integer>${'secret'.repeat(1000)}</integer>`), xml(`<${'secret'.repeat(1000)}/>`)]) {
+      let message = ''
+      try { parsePlist(text) } catch (e) { message = (e as Error).message }
+      expect(message).toMatch(/^Invalid property list/)
+      expect(message.length).toBeLessThan(200)
+    }
+  })
+})
+
 describe.skipIf(!python)('exchange with Python plistlib', () => {
   let dir: string
   beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'uduck-plist-')) })

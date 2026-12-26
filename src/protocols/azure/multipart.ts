@@ -7,7 +7,7 @@ import { child, childrenOf, textOf } from '../../core/net/xml.ts'
 import { blobName, LONG_TIMEOUT, sibling } from './client.ts'
 import type { AzureClient, BlobName } from './client.ts'
 import { copyBlob } from './copy.ts'
-import { renamePath } from './datalake.ts'
+import { copyPosixAcl, renamePath } from './datalake.ts'
 import { azureCode, isCode } from './errors.ts'
 import { md5Base64 } from './properties.ts'
 import { Splitter, sendPiece, uploadResult } from './transfer.ts'
@@ -16,16 +16,13 @@ export const MAX_BLOCKS = 50_000
 const MIB = 1024 * 1024
 
 /**
- * Block ids are `ud<time><random>-<number>` before Base64: they depend only on upload and part number, so that a part can be
+ * Block ids are `ud<random>-<number>` before Base64: they depend only on upload and part number, so that a part can be
  * sent again, and they tell which staged blocks belong together. All ids of a blob need the same length; 36 characters are
  * what the SDKs of Microsoft use.
  */
 const BLOCK_ID = /^(ud[0-9a-z]{27})-(\d{6})$/
 
-export function newUploadId(now = Date.now()): string {
-  const random = Array.from({ length: 18 }, () => randomInt(36).toString(36)).join('')
-  return `ud${now.toString(36).padStart(9, '0')}${random}`
-}
+export function newUploadId(): string { return 'ud' + Array.from({ length: 27 }, () => randomInt(36).toString(36)).join('') }
 export function blockId(upload: string, number: number): string {
   return Buffer.from(`${upload}-${String(number).padStart(6, '0')}`).toString('base64')
 }
@@ -75,13 +72,20 @@ export async function stagingName(client: AzureClient, name: BlobName, upload: s
 /** Puts the complete blob `staged` in the place of `name`. */
 export async function publishBlob(client: AzureClient, staged: BlobName, name: BlobName, hierarchical: boolean, signal?: AbortSignal): Promise<HttpResponse> {
   try {
-    if (hierarchical) await renamePath(client, staged, name, { folder: false, overwrite: true, ...(signal && { signal }) })
-    else await copyBlob(client, staged, name, { overwrite: true, ...(signal && { signal }) })
+    if (hierarchical) {
+      await copyPosixAcl(client, name, staged, signal)
+      await renamePath(client, staged, name, { folder: false, overwrite: true, ...(signal && { signal }) })
+    } else await copyBlob(client, staged, name, { overwrite: true, ...(signal && { signal }) })
   } catch (e) {
     const error = toBackendError(e)
     throw new BackendError(error.code, `The uploaded file could not replace the existing one and is now called ${staged.key}: ${error.message}`, { path: `/${name.container}/${name.key}`, cause: e })
   }
-  if (!hierarchical) await client.remove({ ...staged, ...(signal && { signal }) })
+  if (!hierarchical) {
+    await client.remove({ ...staged, ...(signal && { signal }) }).catch(e => {
+      const error = toBackendError(e)
+      throw new BackendError(error.code, `The upload is complete, but its temporary copy ${staged.key} could not be deleted: ${error.message}`, { path: `/${name.container}/${name.key}`, cause: e })
+    })
+  }
   return client.head(name, signal)
 }
 
@@ -137,10 +141,10 @@ export function multipartFeature(client: AzureClient, settings: MultipartSetting
     partSize: size => Math.max(MIB, settings.partSize, Math.ceil(size / MAX_BLOCKS / MIB) * MIB),
 
     async create(file, options): Promise<MultipartUpload> {
-      const headers = settings.headers(file.path, options), createdAt = Date.now(), id = newUploadId(createdAt), name = blobName(file)
+      const headers = settings.headers(file.path, options), id = newUploadId(), name = blobName(file)
       const { key } = await stagingName(client, name, id, settings.hierarchical, options.signal)
       const state: State = { headers, ...(key !== name.key && { staged: key }) }
-      return { id, file: { path: file.path, type: 'file' }, createdAt, state: { azure: JSON.stringify(state) } }
+      return { id, file: { path: file.path, type: 'file' }, createdAt: Date.now(), state: { azure: JSON.stringify(state) } }
     },
 
     async uploadPart(upload, number, source: Readable, part): Promise<UploadedPart> {

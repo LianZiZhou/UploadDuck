@@ -1,15 +1,15 @@
 import { realpath } from 'node:fs/promises'
 import { dirname as localDirname, join, relative, resolve, sep } from 'node:path'
-import type { ListOptions, PathRef, RemoteItem, Session } from '../contracts/index.ts'
-import { BackendError } from '../errors.ts'
+import type { Checksum, ListOptions, PathRef, RemoteItem, Session } from '../contracts/index.ts'
+import { BackendError, toBackendError } from '../errors.ts'
 import { dirname, isDescendant, isFolder, joinPath, normalizePath, refOf } from '../util/paths.ts'
 import type { Connection } from './connections.ts'
-import { isMissing } from './errors.ts'
+import { isFatal, isMissing } from './errors.ts'
 import type { LocalEntry } from './files.ts'
 import { listLocal, statLocal } from './files.ts'
 import { DigestSet } from './journal.ts'
 import type { Facts, Unit } from './model.ts'
-import { factsOf } from './model.ts'
+import { factsOf, inFolder } from './model.ts'
 import { numbered, sanitizeLocalName } from './names.ts'
 import type { Run } from './run.ts'
 import { attempt } from './run.ts'
@@ -109,6 +109,16 @@ export async function findRemote(run: Run, connection: Connection, file: PathRef
     try { for await (const chunk of features.list(file, o)) if (chunk.length) return { ref: file, facts: { folder: true } } } catch (e) { if (!isMissing(e)) throw e }
     return undefined
   }))
+}
+
+/** Checksum that the server calculates or remembers. Comparing works without it, so failures only matter when nothing else would work. */
+export function storedChecksum(run: Run, connection: Connection, file: PathRef): () => Promise<Checksum | undefined> {
+  return async () => {
+    try { return await attempt(run, () => connection.use(run.signal, async ({ features }) => features.checksum?.(file, undefined, { signal: run.signal }))) } catch (e) {
+      if (run.signal.aborted || isFatal(toBackendError(e))) throw e
+      return undefined
+    }
+  }
 }
 
 /** Names in the target folder, or undefined when the folder does not exist yet. */
@@ -244,7 +254,7 @@ async function walkUpload(run: Run, folder: Unit, emit: Emit): Promise<void> {
       const existing = find?.(chosen)
       const unit: Unit = {
         id: `${folder.id}/${entry.name}`, way: 'up', folder: facts.folder, local: entry.path, source: facts,
-        remote: existing?.ref ?? { path, type: facts.folder ? 'directory' : 'file' }, existing: existing?.facts ?? null,
+        remote: existing?.ref ?? inFolder(folder.remote, { path, type: facts.folder ? 'directory' : 'file' }), existing: existing?.facts ?? null,
         ...inherit(folder, entry.name, (parent, child) => resolve(parent, child)), ...link?.followed,
       }
       if (link?.link !== undefined) unit.link = relativeLink(path, link.link)
@@ -260,13 +270,13 @@ async function walkCopy(run: Run, folder: Unit, emit: Emit): Promise<void> {
     const existing = find?.(chosen)
     const unit: Unit = {
       id: `${folder.id}/${key}`, way: 'copy', folder: isFolder(item), remote: refOf(item), source: factsOf(item),
-      target: existing?.ref ?? { path, type: isFolder(item) ? 'directory' : 'file' }, existing: existing?.facts ?? null, ...inherit(folder, item.name, joinPath),
+      target: existing?.ref ?? inFolder(folder.target, { path, type: isFolder(item) ? 'directory' : 'file' }), existing: existing?.facts ?? null, ...inherit(folder, item.name, joinPath),
     }
     if (item.type === 'symlink') {
       const link = await resolveRemoteLink(run, session, folder, item)
       if (!link || (!('link' in link) && link.followed.folder && !link.followed.real)) return skipLink(run, item.path)
       followLink(unit, link.followed)
-      if (!existing) unit.target = { path, type: unit.folder ? 'directory' : 'file' }
+      if (!existing) unit.target = inFolder(folder.target, { path, type: unit.folder ? 'directory' : 'file' })
       const root = 'link' in link ? run.request.roots.find(r => r.remote.path === link.link || isDescendant(link.link, r.remote.path)) : undefined
       if (root?.target && 'link' in link) unit.link = relativeLink(path, normalizePath(root.target.path + '/' + link.link.slice(root.remote.path.length)))
     }

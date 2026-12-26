@@ -125,6 +125,11 @@ export async function getPosixAcl(client: AzureClient, name: BlobName, signal?: 
   return { entries: (response.header('x-ms-acl') ?? '').split(',').flatMap(text => parseAce(text) ?? []) }
 }
 
+/** Gives one path the access control list of another, as far as the user may do that. */
+export async function copyPosixAcl(client: AzureClient, from: BlobName, to: BlobName, signal?: AbortSignal): Promise<void> {
+  try { await setPosixAcl(client, to, await getPosixAcl(client, from, signal), signal) } catch (e) { if (!isCode(e, 'access-denied')) throw e }
+}
+
 export async function setPosixAcl(client: AzureClient, name: BlobName, acl: Acl, signal?: AbortSignal): Promise<void> {
   await setAccess(client, name, { 'x-ms-acl': acl.entries.map(formatAce).join(',') }, signal)
 }

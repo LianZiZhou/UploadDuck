@@ -84,6 +84,16 @@ describe.concurrent('info window', () => {
     }, params('general'))
     expect(result).toEqual(['Info - robots.txt'])
   }, 30_000)
+  it('does not claim several values for one file', async () => {
+    const result = await onPage('info', 'storage-none', async () => {
+      const options = [{ algorithm: 'none', label: 'None' }, { algorithm: 'AES256', label: 'SSE-S3 (AES-256)' }]
+      const answer = (classes: object) => async (_b: string, refs: object[]) => ({ items: refs.map(r => ({ ...r, name: 'a', attributes: {} })), storageClass: { options: [{ id: 'STANDARD', label: 'STANDARD' }], ...classes }, encryption: { options } })
+      const show = async (...names: string[]) => { ui.emitShell('window.params', { browserId: 'mock', items: names.map(n => ({ path: '/home/' + n, type: 'file' })) }); await ui.wait(200); return [ui.value('Storage Class:'), ui.value('Encryption:')] }
+      ui.handlers['info.read'] = answer({}) as never
+      return { one: await show('a'), two: await show('a', 'b') }
+    }, params('s3'))
+    expect(result).toEqual({ one: ['Unknown', 'None'], two: ['(Multiple values)', '(Multiple values)'] })
+  }, 30_000)
   it('asks before all files of a folder are rewritten', async () => {
     const result = await onPage('info', 'storage-folder', async () => {
       await ui.wait(200)
@@ -212,6 +222,8 @@ describe.concurrent('info window', () => {
       await ui.wait(100)
       await ui.check('Delete files after')
       await ui.wait(900)
+      await ui.press('Delete Files Automatically')
+      await ui.wait(100)
       return { text, versioning: ui.called('info.setVersioning'), acceleration: ui.called('info.setTransferAcceleration'), logging: ui.called('info.setLogging'), lifecycle: ui.called('info.setLifecycle') }
     }, { ...params('s3'), size: '480x680' })
     const volume = { path: '/', type: 'volume' }
@@ -220,6 +232,48 @@ describe.concurrent('info window', () => {
     expect(result.acceleration).toEqual([['mock', volume, true]])
     expect(result.logging).toEqual([['mock', volume, { enabled: true, target: 'logs-bucket' }]])
     expect(result.lifecycle).toEqual([['mock', volume, { transitionDays: 30, transitionClass: 'GLACIER', expirationDays: 365 }]])
+  }, 30_000)
+  it('asks before a rule deletes files, and never sends it unasked', async () => {
+    const result = await onPage('info', 'lifecycle', async () => {
+      await ui.wait(200)
+      const days = () => [...document.querySelectorAll<HTMLInputElement>('[role=spinbutton]')].at(-1)!
+      const type = async (text: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(days(), text); days().dispatchEvent(new Event('input', { bubbles: true })); await ui.wait(30) }
+      const sent = () => ui.called('info.setLifecycle').map(c => (c[2] as { expirationDays?: number }).expirationDays)
+      await ui.check('Delete files after')
+      await type('9')
+      await type('90')
+      await ui.wait(900)
+      const question = [ui.text().includes('older than 90 days'), document.querySelector('[role=dialog] button[data-default]')!.textContent]
+      await ui.press('Cancel')
+      const declined = [sent(), ui.box('Delete files after').checked]
+      await ui.check('Delete files after')
+      // Leaving the page at once must not start the rule either.
+      await ui.press('General')
+      await ui.wait(200)
+      const left = sent()
+      return { question, declined, left }
+    }, { ...params('s3'), size: '480x680' })
+    expect(result).toEqual({ question: [true, 'Cancel'], declined: [[], false], left: [] })
+  }, 30_000)
+  it('keeps what is typed while an earlier change is still being saved', async () => {
+    const result = await onPage('info', 'metadata-typing', async () => {
+      const stored: Record<string, string> = { 'Content-Type': 'text/html', 'Cache-Control': 'public' }
+      ui.handlers['info.read'] = async (_b, refs) => ({ items: refs.map((r: object) => ({ ...r, name: 'index.html', attributes: {} })), metadata: { value: { ...stored }, suggestions: [] } })
+      ui.handlers['info.setMetadata'] = async (_b, _i, metadata) => { await ui.wait(250); for (const k of Object.keys(stored)) delete stored[k]; Object.assign(stored, metadata) }
+      ui.emit('browser.reload', { browser: 'mock', directories: ['/home/webmaster/public_html'] })
+      await ui.wait(250)
+      await ui.type('Value:', 'text/plain')
+      const row = [...document.querySelectorAll<HTMLElement>('[role=tabpanel] [role=row][data-row]')][1]!
+      for (const type of ['mousedown', 'mouseup', 'click']) row.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+      await ui.wait()
+      await ui.type('Value:', 'max-age=5', { commit: false })
+      await ui.wait(500)
+      const kept = ui.value('Value:')
+      await ui.type('Value:', 'max-age=5')
+      await ui.wait(500)
+      return { kept, stored }
+    }, params('metadata'))
+    expect(result).toEqual({ kept: 'max-age=5', stored: { 'Content-Type': 'text/plain', 'Cache-Control': 'max-age=5' } })
   }, 30_000)
   it('switches the delivery method', async () => {
     const result = await onPage('info', 'website', async () => {

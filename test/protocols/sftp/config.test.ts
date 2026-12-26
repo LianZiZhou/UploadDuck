@@ -60,11 +60,25 @@ describe('ssh_config', () => {
     expect((await read('ProxyCommand nc fixed 22', '$(x)')).proxyCommand).toBe('nc fixed 22')
   })
   it('follows Include with wildcards, only inside blocks that apply', async () => {
-    write('Host one\n  User first\n', 'inc-1.conf'); write('User second\nHost two\n  Port 5\n', 'inc-2.conf'); write('Include loop.conf\n', 'loop.conf')
-    const text = `Host no\n  Include ${dir}/inc-1.conf\nHost *\n  Include ${dir}/inc-*.conf ${dir}/loop.conf\nHost three\n`
+    write('Host one\n  User first\n', 'inc-1.conf'); write('User second\nHost two\n  Port 5\n', 'inc-2.conf')
+    const text = `Host no\n  Include ${dir}/inc-1.conf\nHost *\n  Include ${dir}/inc-*.conf\nHost three\n`
     expect(await read(text, 'one')).toMatchObject({ user: 'first' })
     expect(await read(text, 'two')).toMatchObject({ user: 'second', port: 5 })
     expect(await listHostAliases(write(text))).toEqual(['no', 'one', 'two', 'three'])
+  })
+  it('refuses files that include themselves, at once', async () => {
+    mkdirSync(join(dir, 'loop.d'))
+    // Following every way through these files up to the depth limit would take years.
+    for (let i = 0; i < 12; i++) write(`Include ${dir}/loop.d/*\nHost loop${i}\n`, `loop.d/${i}.conf`)
+    const started = Date.now()
+    await expect(read(`Include ${dir}/loop.d/*\n`, 'x')).rejects.toMatchObject({ code: 'invalid-argument', message: expect.stringContaining('includes itself') })
+    expect(Date.now() - started).toBeLessThan(1000)
+  })
+  it('reads large files quickly', async () => {
+    const text = Array.from({ length: 5000 }, (_, i) => `Host host${i}\n  HostName ${i}.example.net\n  User=user${i}\n  IdentityFile ~/.ssh/id_${i}\n`).join('') + 'x' + ' '.repeat(100_000) + 'y\n'
+    const started = Date.now()
+    expect(await read(text, 'host4999')).toMatchObject({ hostname: '4999.example.net', user: 'user4999' })
+    expect(Date.now() - started).toBeLessThan(1000)
   })
   it('splits arguments like OpenSSH', () => {
     expect(splitArguments('a "b c" d\\ e C:\\Users\\x\\.ssh\\id \'q "r\' # comment')).toEqual(['a', 'b c', 'd e', 'C:\\Users\\x\\.ssh\\id', 'q "r'])

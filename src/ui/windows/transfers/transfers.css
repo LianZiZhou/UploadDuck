@@ -23,4 +23,4 @@
 .transfer-details > dt { white-space: nowrap; }
 .transfer-details > dd { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; cursor: text; }
 .transfers-controls { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 6px; padding: 4px 4px 3px; }
-.transfers-controls > .k-combo { margin-right: 10px; }
+.transfers-controls > .k-combo { margin-inline-end: 10px; }

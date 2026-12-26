@@ -74,7 +74,8 @@ export function versioningConfig(s: S3Session): NonNullable<VersioningFeature['c
 // ---- lifecycle
 
 function serialize(node: XmlNode): string {
-  return `<${node.name}>${node.children.length ? node.children.map(serialize).join('') : escapeXml(node.text)}</${node.name}>`
+  const attributes = Object.entries(node.attrs).map(([name, value]) => ` ${name}="${escapeXml(value)}"`).join('')
+  return `<${node.name}${attributes}>${node.children.length ? node.children.map(serialize).join('') : escapeXml(node.text)}</${node.name}>`
 }
 
 /** Enabled rules that apply to the whole bucket. */
@@ -139,15 +140,20 @@ function ruleOf({ transitionDays, transitionClass = 'GLACIER', expirationDays }:
 // ---- access logging
 
 export function loggingFeature(s: S3Session): LoggingFeature {
+  const read = async (volume: PathRef, options?: OpOptions) => child(await s.xml(request(volume, 'logging', options)), 'LoggingEnabled')
   return {
     async get(volume, options) {
-      const enabled = child(await s.xml(request(volume, 'logging', options)), 'LoggingEnabled')
-      const target = textOf(enabled, 'TargetBucket'), prefix = textOf(enabled, 'TargetPrefix')
-      return { enabled: enabled !== undefined, ...(target && { target }), ...(prefix && { prefix }) }
+      const enabled = await read(volume, options)
+      const target = textOf(enabled, 'TargetBucket')
+      // An empty prefix is a choice, too. Only a missing one stands for the default.
+      return { enabled: enabled !== undefined, ...(target && { target }), ...(enabled && { prefix: textOf(enabled, 'TargetPrefix') ?? '' }) }
     },
     async set(volume, config: LoggingConfig, options) {
       const target = config.target || bucketOf(volume)
-      const body = xmlBody(`<BucketLoggingStatus ${XMLNS}>` + (config.enabled ? `<LoggingEnabled><TargetBucket>${escapeXml(target)}</TargetBucket><TargetPrefix>${escapeXml(config.prefix ?? 'logs/')}</TargetPrefix></LoggingEnabled>` : '') + '</BucketLoggingStatus>')
+      // Grants and the format of names were chosen elsewhere.
+      const others = config.enabled ? (await read(volume, options))?.children.filter(c => c.name !== 'TargetBucket' && c.name !== 'TargetPrefix').map(serialize) ?? [] : []
+      const body = xmlBody(`<BucketLoggingStatus ${XMLNS} xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">`
+        + (config.enabled ? `<LoggingEnabled><TargetBucket>${escapeXml(target)}</TargetBucket><TargetPrefix>${escapeXml(config.prefix ?? 'logs/')}</TargetPrefix>${others.join('')}</LoggingEnabled>` : '') + '</BucketLoggingStatus>')
       const put = () => s.send({ ...request(volume, 'logging', options), method: 'PUT', ...body })
       try { await put() } catch (e) {
         // The log delivery group has to be allowed to write to the target.

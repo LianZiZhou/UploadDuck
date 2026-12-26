@@ -1,6 +1,6 @@
 import type { Logger } from '../contracts/context.ts'
 import { BackendError } from '../errors.ts'
-import { readCaches } from './ccache.ts'
+import { readCaches, USE_FILE } from './ccache.ts'
 import type { CredentialCache } from './ccache.ts'
 import { loadConfig, realmOfHost } from './config.ts'
 import type { KerberosConfig } from './config.ts'
@@ -21,12 +21,12 @@ export type { Initiator } from './gss.ts'
 export type { Environment } from './environment.ts'
 
 export interface KerberosOptions {
-  log: Logger
+  log?: Logger
   /** Realm of the server. By default it comes from the configuration, the KDC or DNS. */
   realm?: string
   /** Wrap the tokens in SPNEGO, as HTTP `Negotiate` requires. */
   spnego?: boolean
-  /** Let the server act on behalf of the user. The login goes on without when the ticket does not permit it. */
+  /** Let the server act on behalf of the user. The login goes on without when the ticket does not permit it or the KDC or DNS changed the name of the server. */
   delegate?: boolean
   signal?: AbortSignal
   /** Milliseconds to wait for each answer of a KDC, 10 seconds by default. */
@@ -64,14 +64,15 @@ export async function createInitiator(service: string, options: KerberosOptions)
   const target = parseService(service, options.realm)
   const call = createCall(options)
   const { cache, config } = await selectCache(target, call)
-  const { credential, clock } = await serviceTicket(cache, target, config, call)
-  const forwarded = options.delegate ? await forwardedTicket(cache, clock, config, call) : undefined
-  if (options.delegate && !forwarded) options.log.warn('The Kerberos ticket cannot be delegated')
+  const { credential, clock, renamed } = await serviceTicket(cache, target, config, call)
+  const forwarded = options.delegate && !renamed ? await forwardedTicket(cache, clock, config, call) : undefined
+  if (options.delegate && !forwarded) call.log.warn('The Kerberos ticket cannot be delegated')
   const kerberos = new KerberosInitiator(credential, { now: call.environment.now() + clock.offset, ...(forwarded && { forwarded }) })
   return options.spnego ? new SpnegoInitiator(kerberos) : kerberos
 }
 
-function createCall({ log, signal, timeout = 10_000, environment }: KerberosOptions): Call {
+const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} }
+function createCall({ log = silent, signal, timeout = 10_000, environment }: KerberosOptions): Call {
   return { log, timeout, environment: { ...systemEnvironment(), ...environment }, ...(signal && { signal }) }
 }
 
@@ -82,6 +83,12 @@ function parseService(text: string, realm?: string): Service {
   return { service, host, ...(realm && { realm }) }
 }
 
+/** Where `kinit` or the system itself keeps tickets by default, only native libraries can read them. */
+const NO_TICKET: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: `No file with Kerberos tickets was found, and those in the memory of macOS are not supported. ${USE_FILE}`,
+  win32: `No file with Kerberos tickets was found, and those of the Windows logon session are not supported. ${USE_FILE}`,
+}
+
 /** Of several caches the one with a user in the realm of the service. */
 async function selectCache(target: Service, call: Call): Promise<{ cache: CredentialCache; config: KerberosConfig }> {
   const config = await loadConfig(call.environment)
@@ -89,6 +96,6 @@ async function selectCache(target: Service, call: Call): Promise<{ cache: Creden
   const realm = target.realm ?? realmOfHost(config, target.host)
   const usable = caches.filter(c => !('reason' in loginTicket(c, call)))
   const cache = usable.find(c => c.principal.realm === realm) ?? usable[0] ?? caches[0]
-  if (!cache) throw new BackendError('login-failure', 'No Kerberos ticket was found. Get one with kinit.')
+  if (!cache) throw new BackendError('login-failure', NO_TICKET[call.environment.platform] ?? 'No Kerberos ticket was found. Get one with kinit.')
   return { cache, config }
 }

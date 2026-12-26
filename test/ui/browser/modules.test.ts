@@ -91,6 +91,12 @@ describe('rows', () => {
     expect(paths(buildSearchRows({ ...options, outline: true, collapsed: new Set(['/a']) }))).toEqual(['/a', '/top.txt'])
   })
   it('drops items inside selected folders', () => { expect(topmost([dir('/a'), file('/a/b/c'), file('/ab')]).map(i => i.path)).toEqual(['/a', '/ab']) })
+  it('survives a server that lists a folder inside itself', () => {
+    const listings = new Map([['/a', { items: [dir('/a'), dir('/a/b'), file('/a/x')], loading: false }], ['/a/b', { items: [dir('/a'), file('/a/b/y')], loading: false }]])
+    const rows = buildRows({ directory: '/a', listings, sort: { column: 'name', ascending: true }, outline: true, expanded: new Set(['/a', '/a/b']), showHidden: false })
+    expect(rows.map(r => r.item.path)).toContain('/a/b/y')
+    expect(rows.length).toBeLessThan(10)
+  })
   it('handles 100 000 files quickly', () => {
     const items = Array.from({ length: 100_000 }, (_, i) => file(`/file-${(i * 7919) % 100_000}`))
     const start = performance.now()
@@ -294,10 +300,12 @@ describe('drag and drop', () => {
   })
   it('transfers between servers', () => { expect(dropKind({ types: [ITEMS_TYPE, serverType(ftpHost)], copy: false }, target())).toBe('transfer') })
   it('finds the folder below the pointer', () => {
-    expect(dropDirectory(undefined, dir('/w')).path).toBe('/w')
-    expect(dropDirectory(dir('/w/a'), dir('/w')).path).toBe('/w/a')
-    expect(dropDirectory(file('/w/a/f'), dir('/w')).path).toBe('/w/a')
-    expect(dropDirectory(makeItem('/w/l', 'symlink', {}, { linkTargetType: 'directory' }), dir('/w'))).toEqual({ path: '/w/l', type: 'directory' })
+    // The session knows the ids of the folders it has seen.
+    const folder = (path: string) => ({ ...dir(path), fileId: 'id ' + path })
+    expect(dropDirectory(undefined, dir('/w'), folder).path).toBe('/w')
+    expect(dropDirectory(dir('/w/a'), dir('/w'), folder).path).toBe('/w/a')
+    expect(dropDirectory(file('/w/a/f'), dir('/w'), folder)).toMatchObject({ path: '/w/a', fileId: 'id /w/a' })
+    expect(dropDirectory(makeItem('/w/l', 'symlink', {}, { linkTargetType: 'directory' }), dir('/w'), folder)).toEqual({ path: '/w/l', type: 'directory' })
   })
   it('shares the clipboard between the windows of this run', async () => {
     const name = `clipboard-${process.pid}`

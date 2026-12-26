@@ -1,54 +1,29 @@
-import { randomBytes, createHash } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import type { Connector, Credentials, PathRef } from '../../../src/core/contracts/index.ts'
+import type { Connector } from '../../../src/core/contracts/index.ts'
 import { createConnector } from '../../../src/core/net/connector.ts'
 import { bufferStream, readAll } from '../../../src/core/util/streams.ts'
 import { protocol } from '../../../src/protocols/smb/index.ts'
 import { conformance, file, folder, listAll } from '../../support/conformance.ts'
 import { createTestContext, testHost } from '../../support/context.ts'
-import type { TestContextOptions } from '../../support/context.ts'
+import { client, credentials, DEFAULTS, descriptor, MiB, sha256, text } from './servers/harness.ts'
 import { unavailable } from './servers/python.ts'
 import { Smb3Server } from './servers/smb3.ts'
 import type { Smb3Config } from './servers/smb3.ts'
 
-const MiB = 1024 * 1024
 const HIDDEN = 0x2, READONLY = 0x1, SYSTEM = 0x4
-const DEFAULTS: Smb3Config = {
-  dialects: [0x202, 0x210, 0x300, 0x302, 0x311], ciphers: [2, 1, 4, 3], signing: [2, 1, 0], require_signing: false, encrypt_session: false, guest: false, anonymous: false, guest_fallback: false,
-  kerberos_only: false, credits: 512, max_size: 8 * MiB, split_replies: false, list_shares: true, share_padding: 0, copy_limits: [16, MiB, 16 * MiB], copychunk: true, delay: 0.2, tamper: null, oplocks: false, stalled: false, namespaces: {},
-}
-const sha256 = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 
 if (unavailable) describe.skip(`smb 3 (${unavailable})`, () => { it('is skipped', () => {}) })
 else {
-  const [descriptor] = protocol.descriptors
   let server: Smb3Server
   beforeAll(async () => { server = await Smb3Server.start() })
   afterAll(() => server?.stop())
 
-  const credentials: Credentials = { username: 'tester', password: 'secret' }
-  const open = async (options: TestContextOptions = {}, defaultPath = '/data', port = server.port) => {
-    const context = createTestContext({ credentials, ...options })
-    const session = protocol.createSession(testHost(descriptor!, { port, defaultPath }), descriptor!, context)
-    await session.connect()
-    return { session, context }
-  }
-  /** Connects, runs `fn` and checks that the client followed the protocol and left no file open. */
-  const using = async (config: Smb3Config, fn: (c: Awaited<ReturnType<typeof open>>) => Promise<void>, options: TestContextOptions = {}, defaultPath = '/data') => {
-    await server.set({ ...DEFAULTS, ...config })
-    const c = await open(options, defaultPath)
-    const failure = await fn(c).then(() => undefined, (e: unknown) => ({ e }))
-    const { violations, opens } = await server.report()
-    await c.session.close()
-    expect(violations).toEqual([])
-    if (failure) throw failure.e
-    expect(opens).toBe(0)
-  }
-  const text = async (session: Awaited<ReturnType<typeof open>>['session'], ref: PathRef) => (await readAll(await session.features.read(ref))).toString()
+  const { open, using } = client(() => server)
 
   // ---- the common behaviour with every kind of protection
 

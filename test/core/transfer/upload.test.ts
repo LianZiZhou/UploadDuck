@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { MultipartFeature, SessionFeatures, WriteOptions } from '../../../src/core/contracts/index.ts'
@@ -234,6 +234,61 @@ describe('interrupted uploads', () => {
     }
   })
 
+  it('does not append a new version to the beginning of the old one', async () => {
+    const a = Buffer.alloc(5 * MiB, 'a'), b = Buffer.alloc(5 * MiB, 'b')
+    // Another transfer with `resume` finds the interrupted upload of a file that has changed since.
+    const h: Harness = start({ features: f => cut(f), preferences: { 'connection.retry': '0' } })
+    const cut = cutting(() => h, 2 * MiB, 1)
+    put(h.local('big.bin'), a, Date.UTC(2024, 1, 1))
+    expect((await h.run(single(h))).state).toBe('failed')
+    expect([stored(h, '/big.bin')!.length, uploads(h).length]).toEqual([2 * MiB, 1])
+    put(h.local('big.bin'), b, Date.UTC(2025, 1, 1))
+    expect(await h.run(single(h, 'big.bin', { exists: 'resume' }))).toMatchObject({ state: 'complete', transferred: b.length })
+    expect(md5(stored(h, '/big.bin'))).toBe(md5(b))
+
+    // The file changes while the rest of it is appended.
+    const offsets: (number | undefined)[] = [], shorter = b.subarray(0, 4 * MiB)
+    const g: Harness = start({ features: f => ({ ...f, write: (p, s, o) => { if (offsets.push(o.offset) === 1) put(g.local('big.bin'), shorter); return f.write!(p, s, o) } }) })
+    g.server.put('/big.bin', a.subarray(0, MiB))
+    put(g.local('big.bin'), a)
+    expect((await g.run(single(g, 'big.bin', { exists: 'resume' }))).state).toBe('complete')
+    expect(offsets).toEqual([MiB, undefined])
+    expect(md5(stored(g, '/big.bin'))).toBe(md5(shorter))
+  })
+
+  it('knows an incomplete file of its own in every situation', async () => {
+    const a = Buffer.alloc(5 * MiB, 'a'), b = Buffer.alloc(5 * MiB, 'b')
+    for (const situation of ['other source', 'small file', 'removed transfer', 'restart'] as const) {
+      const small = situation === 'small file'
+      const options: HarnessOptions = { preferences: { 'connection.retry': '0' } }
+      const h: Harness = start({ ...options, features: f => cut(f) })
+      const cut = cutting(() => h, small ? 200_000 : 2 * MiB, 1)
+      put(h.local('v1', 'big.bin'), small ? a.subarray(0, 900_000) : a, Date.UTC(2024, 1, 1))
+      const remote = { path: '/big.bin', type: 'file' as const }
+      const { id, state } = await h.run({ kind: 'upload', roots: [{ remote, local: h.local('v1', 'big.bin') }] })
+      expect([situation, state]).toEqual([situation, 'failed'])
+      const left = stored(h, '/big.bin')!.length
+      expect(left).toBeGreaterThan(0)
+      if (situation === 'removed transfer') await h.queue.remove([id])
+      const next = h.local(situation === 'other source' ? 'v2' : 'v1', 'big.bin')
+      put(next, b, Date.UTC(2025, 1, 1))
+      const again = situation === 'restart' ? start({ ...options, root: h.root, servers: h.servers }) : h
+      expect((await again.run({ kind: 'upload', exists: 'resume', roots: [{ remote, local: next }] })).state).toBe('complete')
+      expect([situation, md5(stored(h, '/big.bin'))]).toEqual([situation, md5(b)])
+      expect([situation, uploads(h)]).toEqual([situation, []])
+    }
+  })
+
+  it('still appends to the partial file of another program', async () => {
+    const writes: (WriteOptions & { path: string })[] = []
+    const h = start({ features: spying(writes) })
+    h.server.put('/big.bin', data.subarray(0, 3 * MiB))
+    put(h.local('big.bin'), data)
+    expect((await h.run(single(h, 'big.bin', { exists: 'resume' }))).state).toBe('complete')
+    expect(writes.map(w => w.offset)).toEqual([3 * MiB])
+    expect(md5(stored(h, '/big.bin'))).toBe(md5(data))
+  })
+
   it('finds the renamed file after a lost answer', async () => {
     let lost = false
     const h = start({ preferences: { 'queue.upload.file.temporary': 'true' }, resume: false, features: f => ({ ...f, move: { ...f.move!, run: async (a, b, o) => { const r = await f.move!.run(a, b, o); if (!lost) { lost = true; throw new BackendError('connection-lost') } return r } } }) })
@@ -389,9 +444,12 @@ describe('checksums of uploads', () => {
   })
 })
 
-it('reports a file that shrinks while it is sent', async () => {
-  const h = start({ features: f => ({ ...f, write: async (p, s, o) => { writeFileSync(h.local('a.bin'), 'x'); return f.write!(p, s, o) } }) })
-  put(h.local('a.bin'), randomBytes(3 * MiB))
-  expect(await h.run(single(h, 'a.bin'))).toMatchObject({ state: 'failed', error: { code: 'local-io' } })
-  expect(readFileSync(h.local('a.bin'), 'utf8')).toBe('x')
+it('starts once more when the local file changes while it is sent, and then reports it', async () => {
+  for (const changes of [1, Infinity]) {
+    let n = 0
+    const h = start({ features: f => ({ ...f, write: async (p, s, o) => { if (n < changes) writeFileSync(h.local('a.bin'), 'x'.repeat(2 * MiB / ++n)); return f.write!(p, s, o) } }) })
+    put(h.local('a.bin'), randomBytes(3 * MiB))
+    const t = await h.run(single(h, 'a.bin'))
+    if (changes === 1) { expect(t).toMatchObject({ state: 'complete', size: 2 * MiB, transferred: 2 * MiB }); expect(h.server.text('/a.bin') === 'x'.repeat(2 * MiB)).toBe(true) } else expect(t).toMatchObject({ state: 'failed', error: { code: 'local-io', message: 'The file has changed during the upload' } })
+  }
 })

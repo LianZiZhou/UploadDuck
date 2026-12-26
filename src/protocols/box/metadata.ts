@@ -13,7 +13,7 @@ const url = (item: Known): string => {
 /** Undefined when the item has no metadata at all. */
 async function read(client: BoxClient, item: Known, signal?: AbortSignal): Promise<Record<string, string> | undefined> {
   try {
-    const all = await client.http.json<Record<string, unknown>>({ url: url(item), ...(signal && { signal }) })
+    const all = await client.json<Record<string, unknown>>({ url: url(item), ...(signal && { signal }) })
     // Names with a dollar sign describe the template instance.
     return Object.fromEntries(Object.entries(all).filter(([key]) => !key.startsWith('$')).map(([key, value]) => [key, String(value)]))
   } catch (e) {
@@ -31,13 +31,17 @@ export async function setMetadata(client: BoxClient, item: Known, metadata: Reco
   const current = await read(client, item, signal)
   const request = { url: url(item), ...(signal && { signal }) }
   if (!current) {
-    if (Object.keys(metadata).length) await client.http.send({ ...request, method: 'POST', json: metadata })
-    return
+    if (!Object.keys(metadata).length) return
+    try { return void await client.send({ ...request, method: 'POST', json: metadata }) } catch (e) {
+      // The answer to a first attempt got lost, or somebody else was faster.
+      if (!(e instanceof BackendError) || e.code !== 'conflict' || !await read(client, item, signal)) throw e
+      return setMetadata(client, item, metadata, signal)
+    }
   }
-  if (!Object.keys(metadata).length) return void await client.http.send({ ...request, method: 'DELETE' })
+  if (!Object.keys(metadata).length) return void await client.send({ ...request, method: 'DELETE' })
   const changes = [
     ...Object.keys(current).filter(key => !Object.hasOwn(metadata, key)).map(key => ({ op: 'remove', path: pointer(key) })),
     ...Object.entries(metadata).filter(([key, value]) => current[key] !== value).map(([key, value]) => ({ op: Object.hasOwn(current, key) ? 'replace' : 'add', path: pointer(key), value })),
   ]
-  if (changes.length) await client.http.send({ ...request, method: 'PUT', headers: { 'content-type': 'application/json-patch+json' }, json: changes })
+  if (changes.length) await client.send({ ...request, method: 'PUT', headers: { 'content-type': 'application/json-patch+json' }, json: changes })
 }

@@ -3,6 +3,8 @@ import type { PlistValue } from './index.ts'
 
 /** Seconds between 1970-01-01 and 2001-01-01, the epoch of property list dates. */
 const EPOCH = 978_307_200
+/** Nested shared references turn a few bytes into gigabytes. */
+const MAX_VALUES = 1_000_000
 const invalid = () => new BackendError('invalid-argument', 'Invalid binary property list')
 
 /**
@@ -28,17 +30,24 @@ export function parseBinaryPlist(bytes: Uint8Array): PlistValue {
   }
   // Containers may share objects, so results are cached; `undefined` marks one that is being read (a cycle).
   const cache = new Map<number, PlistValue | undefined>()
+  /** Number of values in each object, counting shared ones every time. */
+  const weights = new Map<number, number>()
+  let total = 0
 
   const read = (index: number): PlistValue => {
     if (cache.has(index)) {
       const known = cache.get(index)
       if (known === undefined) throw invalid()
+      total += weights.get(index)!
+      if (total > MAX_VALUES) throw invalid()
       return known
     }
     if (index >= count) throw invalid()
     cache.set(index, undefined)
+    const before = total++
     const value = readObject(unsigned(table + index * offsetSize, offsetSize))
     cache.set(index, value)
+    weights.set(index, total - before)
     return value
   }
 

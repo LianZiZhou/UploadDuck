@@ -27,7 +27,7 @@ export const DEFAULTS: Record<string, string> = {
   'browser.disconnect.bookmarks.show': 'true',
   'bookmark.icon.size': '32', // 16 | 32 | 64
   'bookmark.toggle.options': 'false',
-  'bookmark.favicon.download': 'true',
+  'bookmark.favicon.download': 'true', 'bookmark.import.offered': 'false',
   'rendezvous.enable': 'true',
   'rendezvous.notification.limit': '30',
   // Connection
@@ -43,7 +43,7 @@ export const DEFAULTS: Record<string, string> = {
   'connection.proxy.enable': 'true', // system proxy
   'connection.proxy.url': '', 'connection.proxy.bypass': '<local>', 'connection.pool.idle.seconds': '60',
   'ssh.config.file': '', // empty = ~/.ssh/config
-  'ssh.authentication.agent.enable': 'true', 'ssh.authentication.publickey.default.enable': 'false',
+  'ssh.authentication.agent.enable': 'true', 'ssh.authentication.gssapi.enable': 'true', 'ssh.authentication.publickey.default.enable': 'false',
   'ssh.algorithms.legacy.enable': 'false', 'ssh.compression.enable': 'false', 'ssh.shell.enable': 'true',
   'sftp.read.maxunconfirmed': '64', 'sftp.write.maxunconfirmed': '64',
   'ssh.knownhosts': '~/.ssh/known_hosts', 'ssh.knownhosts.hostname.hash': 'false',
@@ -85,7 +85,7 @@ export const DEFAULTS: Record<string, string> = {
   'versioning.enable': 'false', 'versioning.limit': '5', 'versioning.include.regex': '.*',
   // Protocols
   'profiles.registry.url': '', // tar.gz with .cyberduckprofile files for the online profile list; empty = no online list
-  'terminal.command.ssh': '', 'terminal.bundle.identifier': '', // Open in Terminal; empty = automatic
+  'terminal.openssh.enable': 'true', 'terminal.command.ssh': '', 'terminal.bundle.identifier': '', // Open in Terminal; empty = automatic
   'ftp.command.mlsd': 'true', 'ftp.command.stat': 'true', 'ftp.command.lista': 'true',
   // `ftp.tls.implicit` has no default: unset means implicit TLS on port 990 only
   'ftp.tls.session.reuse': 'true', 'ftp.tls.datachannel': 'P', 'ftp.tls.datachannel.failOnError': 'true', 'ftp.datachannel.verify': 'true',
@@ -95,7 +95,7 @@ export const DEFAULTS: Record<string, string> = {
   // Without a default, because it depends on the provider: `s3.upload.multipart.parts`, `s3.storage.class.options`;
   // `s3.acl.default` is Cyberduck's name of `s3.default.acl`
   's3.bucket.virtualhost.disable': 'false', 's3.bucket.requesterpays': 'true', 's3.endpoint.dualstack.enable': 'true', 's3.accelerate.enable': 'true',
-  's3.listing.version': '2', 's3.listing.metadata.enable': 'false', 's3.listing.chunksize': '1000', 's3.connections.limit': '32', 's3.metadata.default': '', 's3.timestamp.enable': 'true',
+  's3.listing.version': '2', 's3.listing.metadata.enable': 'false', 's3.listing.chunksize': '1000', 's3.connections.limit': '32', 's3.metadata.default': '', 's3.cache.seconds': '2052000', 's3.timestamp.enable': 'true',
   's3.mfa.serialnumber': '', 's3.glacier.restore.tier': 'Standard', 's3.glacier.restore.expiration.days': '2',
   's3.upload.expect-continue': 'true', 's3.upload.checksum.algorithm': 'crc64nvme', 's3.upload.put.limit': '5368709120',
   's3.copy.multipart.threshold': '5368709120', 's3.copy.multipart.size': '268435456',
@@ -111,11 +111,12 @@ export const DEFAULTS: Record<string, string> = {
   'googlestorage.location': 'US', 'googlestorage.storageclass': 'STANDARD', 'googlestorage.acl.default': '',
   'googlestorage.upload.multipart.threshold': '104857600', 'googlestorage.upload.multipart.size': '10485760',
   'googlestorage.url.expire.seconds': '86400',
+  'openstack.metadata.default': '',
   'openstack.upload.largeobject': 'true', 'openstack.upload.largeobject.threshold': '2147483648', 'openstack.upload.largeobject.size': '100000000', 'openstack.delete.largeobject.segments': 'true',
   'storegate.api.version': 'v4.3', 'storegate.listing.chunksize': '500', 'storegate.lock.hours': '24',
   // `webdav.basic.preemptive` has no default: unset means on for HTTPS and off for HTTP
   'webdav.expect-continue': 'true', 'http.credentials.encoding': 'UTF-8', 'webdav.microsoftiis.header.translate': 'true',
-  'webdav.ntlm.environment': 'false', 'webdav.ntlm.domain': '', 'webdav.ntlm.workstation': '', // environment = domain and computer name of this Windows session
+  'webdav.negotiate.enable': 'true', 'webdav.ntlm.environment': 'false', 'webdav.ntlm.domain': '', 'webdav.ntlm.workstation': '', // environment = domain and computer name of this Windows session
   'smb.encrypt': 'true', 'smb.sign': 'true', 'smb.dfs.enable': 'true', 'smb.names.map': 'true', 'smb.domain.default': 'WORKGROUP',
   'azure.upload.blobtype': 'BLOCK_BLOB', 'azure.metadata.default': '', 'azure.upload.multipart.threshold': '104857600', 'azure.upload.multipart.size': '10485760',
   'googledrive.docs.export': 'false', // Google documents: false = links to the online editor, true = exported files

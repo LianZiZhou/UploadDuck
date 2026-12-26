@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { createPublicKey, verify } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHmac, createPublicKey, verify } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import ssh2 from 'ssh2'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { certifiedKey, fingerprint, isCertificate, keyType, parsePrivateKey, parsePublicKey, signatureAlgorithms } from '../../../src/protocols/sftp/keys.ts'
+import { certifiedKey, fingerprint, isCertificate, keyType, parsePrivateKey, parsePublicKey, readKeyFile, signatureAlgorithms } from '../../../src/protocols/sftp/keys.ts'
 import type { PrivateKey } from '../../../src/protocols/sftp/keys.ts'
-import { WireReader } from '../../../src/protocols/sftp/wire.ts'
+import { string, WireReader } from '../../../src/protocols/sftp/wire.ts'
 import puttygen from './fixtures/puttygen.json' with { type: 'json' }
 
 const electron = process.versions.electron !== undefined
@@ -45,6 +45,20 @@ describe('PuTTY keys written by puttygen', () => {
       }
     })
   }
+  it('reads comments that are not UTF-8', async () => {
+    // Older versions store the comment in the character set of Windows; the MAC covers its bytes.
+    const plain = puttygen.keys.find(k => k.passphrase === '')!.content
+    const field = (name: string) => new RegExp(`${name}: (.*)`).exec(plain)![1]!
+    const lines = (name: string) => { const all = plain.split('\n'), i = all.findIndex(l => l.startsWith(name)); return Buffer.from(all.slice(i + 1, i + 1 + Number(field(name))).join(''), 'base64') }
+    const comment = Buffer.from('Schl\xfcssel', 'latin1')
+    const mac = createHmac('sha256', '')
+      .update(Buffer.concat([field('PuTTY-User-Key-File-3'), 'none', comment, lines('Public-Lines'), lines('Private-Lines')].map(b => string(b)))).digest('hex')
+    mkdirSync('.tmp/sftp', { recursive: true })
+    const path = join(mkdtempSync(resolve('.tmp/sftp/comment-')), 'key.ppk')
+    writeFileSync(path, Buffer.from(plain.replace(/Comment: .*/, 'Comment: Schl\xfcssel').replace(/Private-MAC: .*/, `Private-MAC: ${mac}`), 'latin1'))
+    expect((await readKeyFile(path))!.unlock().publicKey.equals(lines('Public-Lines'))).toBe(true)
+    rmSync(join(path, '..'), { recursive: true })
+  })
   it('detects a modified public half', () => {
     const plain = puttygen.keys.find(k => k.passphrase === '')!.content
     expect(() => parsePrivateKey(plain.replace('Comment: a@b', 'Comment: a@c'))!.unlock()).toThrow(expect.objectContaining({ code: 'invalid-argument' }))

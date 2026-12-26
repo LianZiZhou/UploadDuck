@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Host } from '../../../core/contracts/index.ts'
 import { BackendError } from '../../../core/errors.ts'
+import { untilAborted } from '../../../core/session/gate.ts'
 import { Mutex, sleep, throwIfAborted } from '../../../core/util/async.ts'
 import { awsCall, awsCodeOf } from './client.ts'
 import { localTime } from './clock.ts'
@@ -120,12 +121,7 @@ async function deviceFlow(env: AuthEnv, session: SsoSession, { clientId, clientS
   await env.context.oauth.open?.(start.verificationUriComplete ?? start.verificationUri)
   const question = env.context.login.confirm('AWS IAM Identity Center', `Open ${start.verificationUri} in a browser and confirm the code ${start.userCode}.`, { ok: 'Continue', cancel: 'Cancel' })
   // The question stays open after an abort, but must not keep others from the portal.
-  const confirmed = await new Promise<boolean>((resolve, reject) => {
-    const onAbort = () => reject(new BackendError('canceled'))
-    signal?.addEventListener('abort', onAbort, { once: true })
-    question.then(resolve, reject).finally(() => signal?.removeEventListener('abort', onAbort))
-  })
-  if (!confirmed) throw new BackendError('login-canceled')
+  if (!await untilAborted(question, signal)) throw new BackendError('login-canceled')
   for (let interval = (start.interval ?? 5) * 1000; Date.now() < deadline; await sleep(interval, signal)) {
     try {
       return await oidc<TokenResponse>(env, session, '/token', { clientId, clientSecret, grantType: DEVICE_GRANT, deviceCode: start.deviceCode }, signal)

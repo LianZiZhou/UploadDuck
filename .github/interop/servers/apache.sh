@@ -42,6 +42,6 @@ EOF
 sudo apache2 -t -f "$data/apache.conf"
 sudo apache2 -f "$data/apache.conf"
 wait_for port_open 127.0.0.1 8081
-restart="sudo pkill apache2; sleep 2; sudo apache2 -f $data/apache.conf"
+restart=$(restart_command "sudo pkill apache2; sleep 2; sudo apache2 -f $data/apache.conf")
 target apache-basic PROTOCOL=dav PORT=8081 USER=$user PASSWORD=$password PATH=/basic "RESTART=$restart"
 target apache-digest PROTOCOL=dav PORT=8081 USER=$user PASSWORD=$password PATH=/digest "RESTART=$restart"

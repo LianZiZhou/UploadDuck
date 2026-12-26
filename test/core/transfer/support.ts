@@ -205,6 +205,28 @@ export function remoteTree(server: MemoryServer, directory = '/'): Record<string
     .map(([p, n]) => [p.slice(from.length) + (n.type === 'directory' ? '/' : ''), n.type === 'symlink' ? `-> ${n.target}` : n.data.toString()]))
 }
 
+/**
+ * Writes like FTP and SFTP servers do: the target is emptied first, every chunk goes to its position at once, and what has
+ * arrived stays there after a failure.
+ */
+export const gradual = (h: () => Pick<Harness, 'servers'>) => (f: SessionFeatures, session: Session): SessionFeatures => ({ ...f, write: async (p, source, o) => {
+  const server = h().servers[session.host.hostname]!
+  await server.before?.('write', p.path)
+  let position = o.append ? o.offset ?? 0 : 0
+  if (!o.append) server.put(p.path, '', { modified: Date.now() })
+  for await (const chunk of source as AsyncIterable<Buffer>) {
+    const node = server.nodes.get(p.path)!, data = Buffer.alloc(Math.max(node.data.length, position + chunk.length))
+    node.data.copy(data); chunk.copy(data, position)
+    node.data = data; node.attributes.modified = Date.now()
+    position += chunk.length
+    await new Promise(r => setTimeout(r, 1))
+  }
+  throwIfAborted(o.signal)
+  const node = server.nodes.get(p.path)!
+  Object.assign(node.attributes, { ...(o.modified !== undefined && { modified: o.modified }), ...(o.mode !== undefined && { mode: o.mode }) })
+  return { ref: { path: p.path, type: 'file' }, attributes: { ...node.attributes, size: node.data.length } }
+} })
+
 export async function until(condition: () => boolean, timeout = 5000): Promise<void> {
   for (const end = Date.now() + timeout; !condition();) { if (Date.now() > end) throw new Error('Timed out waiting for a condition'); await new Promise(r => setTimeout(r, 5)) }
 }

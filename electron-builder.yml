@@ -17,6 +17,10 @@ directories:
 #     provider: generic
 #     url: https://updates.example.net/uploadduck
 #
+# The address has to begin with https:, the application refuses others. An installer is checked against the checksum on that
+# server and, once the Windows builds are signed (win.signtoolOptions or CSC_LINK), against the name of the signer as well: sign them.
+# macOS installs signed updates only.
+#
 # Versions like 1.2.0-beta.1 and 1.2.0-nightly.5 go to the channels `beta` and `nightly`.
 # ============================================================================================
 publish: null
@@ -42,6 +46,7 @@ files:
   - '!node_modules/ssh2/lib/protocol/crypto/{build,src}/**'
   - '!node_modules/**/{test,tests,examples,example,docs}/**'
   - '!node_modules/**/*.{md,ts,map}'
+  - '!node_modules/**/.*'
   # Only the native library of the target; the licences of the code inside it stay with it.
   - '!node_modules/@napi-rs/keyring-*/**'
   - node_modules/@napi-rs/keyring-${platform}-${arch}*/**
@@ -52,11 +57,16 @@ asar: true
 asarUnpack:
   - node_modules/@napi-rs/**
 npmRebuild: false
+# Checks for the native library, and compiles resources/bin/uduck.exe: packages for Windows have to be built on Windows.
+afterPack: build/after-pack.mjs
 extraResources:
   - THIRD-PARTY-NOTICES.txt
 
 electronFuses:
-  # The command line client `uduck` runs dist/cli.cjs with the application's own Node.js.
+  # The command line client `uduck` runs dist/cli.cjs with the application's own Node.js. As an ordinary start of the application it
+  # would get no standard input on Windows (checked with Electron 45), so it could neither ask for passwords nor read files from a
+  # pipe; a launcher with a Node.js of its own would add 90 MB. What stays possible is that a program of the same user runs scripts
+  # under the name of the application. The variables below that would do the same for a normal start are off.
   runAsNode: true
   enableNodeOptionsEnvironmentVariable: false
   enableNodeCliInspectArguments: false
@@ -97,9 +107,6 @@ win:
       arch: [x64, arm64]
     - target: zip
       arch: [x64, arm64]
-  extraResources:
-    - from: build/cli/uduck.cmd
-      to: bin/uduck.cmd
 nsis:
   artifactName: ${productName}-Setup-${version}-${arch}.${ext}
   oneClick: false
@@ -109,6 +116,8 @@ nsis:
   deleteAppDataOnUninstall: false
   include: build/installer.nsh
 portable:
+  # Otherwise a third file contains both.
+  buildUniversalInstaller: false
   artifactName: ${productName}-Portable-${version}-${arch}.${ext}
 
 mac:

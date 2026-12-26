@@ -1,0 +1,2 @@
+# Files stay as they are: some fixtures need CR LF, and nothing else should get it.
+* -text

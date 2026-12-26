@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import type { RemoteItem } from '../../../src/core/contracts/index.ts'
+import { BackendError } from '../../../src/core/errors.ts'
 import { bufferStream } from '../../../src/core/util/streams.ts'
 import { descriptors } from '../../../src/protocols/googledrive/descriptor.ts'
+import { createTestContext, testHost } from '../../support/context.ts'
 import { ApiError } from './schema.ts'
 import type { LoggedRequest } from './server.ts'
 import { find, fixture, list, names, text } from './support.ts'
@@ -88,6 +90,71 @@ describe('replaced files', () => {
   })
 })
 
+describe('equal names', () => {
+  it('are looked for in the folder that holds the file', async () => {
+    const [first, second] = [f.server.folder('dup'), f.server.folder('dup')]
+    const other = f.server.file('y.txt', 'other', first.id), source = f.server.file('x.txt', 'x', second.id)
+    const twins = await find(f.s, '/My Drive/dup')
+    // The folder opened last is the other one.
+    await list(f.s, twins.find(i => i.fileId === first.id)!)
+    const item = { ...file('/My Drive/dup/x.txt'), fileId: source.id }
+    await f.s.features.move!.run(item, file('/My Drive/dup/y.txt'), { overwrite: true })
+    expect([other.trashed, source.parent, source.name]).toEqual([false, second.id, 'y.txt'])
+    const third = f.server.file('z.txt', 'z', second.id)
+    await expect(f.s.features.move!.run({ ...file('/My Drive/dup/z.txt'), fileId: third.id }, file('/My Drive/dup/y.txt'))).rejects.toMatchObject({ code: 'conflict' })
+  })
+  it('are not deleted, moved or published by a path that fits several files', async () => {
+    const nodes = [f.server.file('a.txt', '1'), f.server.file('a.txt', '2')]
+    const { delete: remove, move, share } = f.s.features
+    for (const attempt of [() => remove!.run([file('/My Drive/a.txt')]), () => remove!.trash!([file('/My Drive/a.txt')]), () => move!.run(file('/My Drive/a.txt'), file('/My Drive/b.txt')), () => share!.download!.create(file('/My Drive/a.txt'))]) {
+      await expect(attempt()).rejects.toMatchObject({ code: 'conflict', path: '/My Drive/a.txt' })
+    }
+    expect(nodes.map(n => [n.name, n.trashed, n.permissions.length])).toEqual([['a.txt', false, 1], ['a.txt', false, 1]])
+    await remove!.run([{ ...file('/My Drive/a.txt'), fileId: nodes[0]!.id }])
+    expect(called('a.txt')).toEqual([nodes[1]])
+    // The type tells a file from a folder.
+    f.server.folder('a.txt')
+    await remove!.run([file('/My Drive/a.txt')])
+    expect(called('a.txt').map(x => x.revisions.length)).toEqual([0])
+  })
+  it('apply to shared drives, too', async () => {
+    const [first, second] = [f.server.drive('Team'), f.server.drive('Team')]
+    await list(f.s, { path: '/Shared Drives/Team', type: 'volume', fileId: first })
+    await expect(f.s.features.delete!.run([{ path: '/Shared Drives/Team', type: 'volume' }])).rejects.toMatchObject({ code: 'conflict' })
+    await f.s.features.delete!.run([{ path: '/Shared Drives/Team', type: 'volume', fileId: second }])
+    expect([...f.server.drives.keys()]).toEqual([first])
+  })
+  it('do not arise when two transfers create the same folder', async () => {
+    const other = await f.open()
+    const results = await Promise.allSettled([f.s, other, f.s].map(s => s.features.mkdir!(dir('/My Drive/new'))))
+    expect(called('new')).toHaveLength(1)
+    expect(results.map(r => r.status === 'fulfilled' ? 'made' : r.reason.code).sort()).toEqual(['conflict', 'conflict', 'made'])
+    await Promise.all([put('/My Drive/a.txt', 'one'), put('/My Drive/a.txt', 'two')])
+    expect(called('a.txt').map(x => x.revisions.length)).toEqual([2])
+    const signal = AbortSignal.abort()
+    await expect(put('/My Drive/a.txt', 'three', { signal })).rejects.toMatchObject({ code: 'canceled' })
+  })
+})
+
+it('does not report an upload as stored that went to the trash with its folder', async () => {
+  const folder = f.server.folder('d')
+  await list(f.s, '/My Drive/d')
+  folder.trashed = true
+  await expect(put('/My Drive/d/a.txt', 'x')).rejects.toMatchObject({ code: 'not-found', path: '/My Drive/d/a.txt' })
+  await expect(put('/My Drive/d/b.bin', randomBytes(6_000_000))).rejects.toMatchObject({ code: 'not-found' })
+})
+
+it('sends the token to the servers of the API only', async () => {
+  const { DriveApi } = await import('../../../src/protocols/googledrive/api.ts')
+  const hosts: [string, string | undefined][] = []
+  const context = createTestContext({ options: { 'connection.retry': '0' }, connector: { connect: async o => { throw new BackendError('connection-refused', o.host) }, upgrade: async () => { throw new Error('unused') } } })
+  const api = new DriveApi(testHost(descriptors[0]!, { hostname: 'www.googleapis.com' }), descriptors[0]!, { ...context, transcript: (_kind, line) => { const [, name, value] = /^(host|authorization): (.*)$/.exec(line) ?? []; if (name === 'host') hosts.push([value!, undefined]); else if (name) hosts.at(-1)![1] = value } })
+  await api.login()
+  for (const host of ['www.googleapis.com', 'docs.google.com', '1.2.3.4.bc.googleusercontent.com', 'sites.google.com', 'example.com']) await api.request({ url: `https://${host}/x` }).catch(() => {})
+  api.close()
+  expect(hosts.map(([host, token]) => [host, token !== undefined])).toEqual([['www.googleapis.com', true], ['docs.google.com', true], ['1.2.3.4.bc.googleusercontent.com', false], ['sites.google.com', false], ['example.com', false]])
+})
+
 describe('shortcuts', () => {
   it('are deleted instead of their targets after an upload through them', async () => {
     const target = f.server.file('target.txt', 'old')
@@ -96,6 +163,11 @@ describe('shortcuts', () => {
     expect(f.server.text(target)).toBe('new')
     await f.s.features.delete!.run([ref])
     expect([f.server.files.has(link.id), f.server.files.has(target.id)]).toEqual([false, true])
+  })
+  it('are not confused with a folder of the same name', async () => {
+    const folder = f.server.folder('work'), link = f.server.shortcut('work', f.server.folder('target').id)
+    await f.s.features.delete!.run([{ path: '/My Drive/work', type: 'symlink' }])
+    expect([f.server.files.has(folder.id), f.server.files.has(link.id)]).toEqual([true, false])
   })
   it('do not hide an upload in the trash', async () => {
     const target = f.server.file('target.txt', 'old')
@@ -114,6 +186,16 @@ it('works in a folder shared from a drive of others', async () => {
   expect(await text(f.s, file('/Shared with me/Theirs/a.txt'))).toBe('shared')
   await put('/Shared with me/Theirs/b.txt', 'x')
   expect(f.server.child('b.txt', folder.id)).toBeDefined()
+})
+
+it('keeps naming a shared drive after an empty answer without it', async () => {
+  const drive = f.server.drive('Team'), folder = f.server.folder('d', drive)
+  f.server.file('a.txt', '', folder.id)
+  const [item] = await find(f.s, '/Shared Drives/Team/d')
+  let refused = false
+  f.server.intercept = r => { if (refused || r.query.corpora !== 'drive') return undefined; refused = true; return new ApiError(404, 'notFound', 'File not found: .') }
+  expect(await list(f.s, item!)).toEqual([])
+  expect(names(await list(f.s, item!))).toEqual(['a.txt'])
 })
 
 it('renews the token when only the calls inside a batch are refused', async () => {

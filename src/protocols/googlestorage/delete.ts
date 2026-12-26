@@ -26,7 +26,9 @@ async function sendBatch(api: StorageApi, deletions: Deletion[], signal?: AbortS
     const search = new URLSearchParams(Object.entries(query(api, d)).filter((e): e is [string, string] => e[1] !== undefined)).toString()
     return [
       `--${boundary}`, 'Content-Type: application/http', 'Content-Transfer-Encoding: binary', `Content-ID: <${i}>`, '',
-      `DELETE ${objectUrl(d)}${search && '?' + search} HTTP/1.1`, 'Content-Length: 0', '', '',
+      `DELETE ${objectUrl(d)}${search && '?' + search} HTTP/1.1`, 'Content-Length: 0', '',
+      // Ends the line that belongs to the next delimiter; the empty one before it ends the embedded request.
+      '', '',
     ].join('\r\n')
   })
   const response = await api.request({

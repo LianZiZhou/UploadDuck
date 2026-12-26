@@ -65,6 +65,19 @@ it('passes the signal of the request to the connector', async () => {
   expect([r, signal?.aborted]).toEqual(['canceled', true])
 })
 
+it('does not cancel the requests that wait behind a cancelled one', async () => {
+  const port = await listen(http.createServer((q, s) => { if (q.url !== '/stuck') s.end('ok') }))
+  for (const more of [() => ({ signal: AbortSignal.timeout(80) }), () => ({ timeout: 80 })]) {
+    const c = new HttpClient({ context: createTestContext({ options: { 'connection.retry': '0' } }), baseUrl: `http://127.0.0.1:${port}`, maxSockets: 1 })
+    const stuck = c.request({ url: '/stuck', ...more() }).catch(e => e.code)
+    // They only queue up behind a connection that exists.
+    await new Promise(r => setTimeout(r, 20))
+    const waiting = Promise.all([1, 2, 3].map(async () => (await c.request({ url: '/' })).text().catch(e => e.code)))
+    expect(['canceled', 'connection-timeout']).toContain(await stuck)
+    expect(await waiting).toEqual(['ok', 'ok', 'ok'])
+    c.close()
+  }
+})
 it('reports oversized headers without repeating the request', async () => {
   let requests = 0
   const port = await listen(net.createServer(s => { s.on('error', () => {}); s.once('data', () => { requests++; s.end('HTTP/1.1 200 OK\r\nx: ' + 'a'.repeat(100_000) + '\r\n\r\n') }) }))

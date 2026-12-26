@@ -6,19 +6,20 @@
 .k-sel .ub-muted, .k-sel .ub-address, .k-sel .ub-connected { color: inherit; }
 .ub-old { color: var(--shadow); }
 
-.ub-nav { flex: none; display: flex; align-items: center; gap: 2px; padding-right: 3px; }
+.ub-nav { flex: none; display: flex; align-items: center; gap: 2px; padding-inline-end: 3px; }
 .ub-nav > .k-toolbar { flex: none; }
 .ub-path { flex: 1; min-width: 80px; }
 .ub-search { position: relative; flex: 0 1 180px; min-width: 90px; }
-.ub-search > .ub-clear { position: absolute; right: 3px; top: 3px; min-width: 0; min-height: 0; width: 15px; height: 15px; padding: 0; line-height: 11px; }
-.ub-search:has(.ub-clear) input { padding-right: 18px; }
+.ub-search > .ub-clear { position: absolute; inset-inline-end: 3px; top: 3px; min-width: 0; min-height: 0; width: 15px; height: 15px; padding: 0; line-height: 11px; }
+.ub-search:has(.ub-clear) input { padding-inline-end: 18px; }
 
 .ub-bookmarks { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .ub-bookmark-bar { flex: none; display: flex; align-items: center; gap: 6px; }
 .ub-bookmark-bar > span { flex: 1; }
 .ub-host { display: flex; align-items: center; gap: 8px; min-width: 0; height: 100%; }
+.ub-favicon { flex: none; display: flex; justify-content: center; }
 .ub-small { gap: 5px; }
-.ub-small > .ub-address { margin-left: 6px; }
+.ub-small > .ub-address { margin-inline-start: 6px; }
 .ub-lines { display: flex; flex-direction: column; min-width: 0; line-height: 15px; }
 .ub-lines > *, .ub-small > b, .ub-small > .ub-address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ub-address { color: var(--shadow); }
@@ -44,4 +45,4 @@
 .ub-console-input { color: #000080; font-weight: bold; }
 .ub-console-error { color: #c00000; }
 .ub-importers { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; padding: 6px; background: var(--window); box-shadow: var(--sunken); }
-.ub-importer-path { padding-left: 20px; overflow-wrap: anywhere; }
+.ub-importer-path { padding-inline-start: 20px; overflow-wrap: anywhere; }

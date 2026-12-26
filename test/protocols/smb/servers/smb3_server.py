@@ -27,6 +27,7 @@ CCM = (1, 3)
 config = {'strict': True, 'dialects': [0x202, 0x210, 0x300, 0x302, 0x311], 'ciphers': [2, 1, 4, 3], 'signing': [2, 1, 0], 'require_signing': False, 'encrypt_session': False, 'user': 'tester', 'password': 'secret',
           'domain': 'WORKGROUP', 'guest': False, 'anonymous': False, 'guest_fallback': False, 'kerberos_only': False, 'credits': 512, 'max_size': 8 << 20, 'capacity': 1 << 30, 'split_replies': False,
           'list_shares': True, 'share_padding': 0, 'copy_limits': [16, 1 << 20, 16 << 20], 'copychunk': True, 'delay': 0.2, 'tamper': None, 'oplocks': False, 'stalled': False, 'namespaces': {},
+          'announced_size': None, 'strict_chains': False, 'fail_write': None, 'lose_write': None, 'reject_logins': False, 'validates': True, 'expire_after': None, 'strict_expiry': False, 'permissions': True, 'slow_write': None,
           'shares': {'data': {'comment': 'Test files'}, 'secret': {'encrypt': True}, 'readonly': {'readonly': True}, 'denied': {'denied': True}, 'dfs': {'dfs': True}, 'C$': {'special': True}}}
 config.update(json.loads(sys.argv[1]) if len(sys.argv) > 1 else {})
 
@@ -51,6 +52,10 @@ volumes = {name.lower(): Volume(config['capacity']) for name in config['shares']
 
 class Violation(Exception):
     pass
+
+
+class Silence(Exception):
+    """No answer."""
 
 
 def kdf(key, label, context, length=16):
@@ -113,6 +118,7 @@ class Request:
 class Connection(socketserver.BaseRequestHandler):
     def setup(self):
         self.write_lock = threading.Lock()
+        self.lost = 0
         self.ids, self.high, self.busy = {0}, 1, 0
         self.dialect = None
         self.preauth = b'\0' * 64
@@ -197,7 +203,9 @@ class Connection(socketserver.BaseRequestHandler):
             name = o.SMB2CreateRequest()
             name.unpack(requests[0].body)
             name = name['buffer_path'].get_value()
-        if any(word.encode('utf-16-le') in name for word in ('slow', 'oplock')):
+        if requests[0].command == 9 and struct.unpack('<Q', requests[0].body[8:16])[0] == config['slow_write']:
+            threading.Timer(0.5, self.process, args=(requests,)).start()
+        elif any(word.encode('utf-16-le') in name for word in ('slow', 'oplock')):
             threading.Thread(target=self.process, args=(requests,), daemon=True).start()
         else:
             self.queue.put(requests)
@@ -343,10 +351,13 @@ class Connection(socketserver.BaseRequestHandler):
                     status, body = self.execute(r, session, related)
                 except SmbFailure as e:
                     status, body = e.status, self.error(e)
-                    if r.command == 5:
+                    if r.command == 5 or config['strict_chains'] and e.status >= 0xC0000000:
                         related['failed'] = str(e)
                 related.update({'sid': r.sid, 'tid': r.tid})
                 results.append((r, status, body))
+                if config['expire_after'] == NAMES[r.command] and len(requests) > 1:
+                    config['expire_after'] = None
+                    session.expired = True
             with lock:
                 packets = []
                 for i, (r, status, body) in enumerate(results):
@@ -359,7 +370,7 @@ class Connection(socketserver.BaseRequestHandler):
         except Violation as e:
             violations.append(str(e))
             self.disconnect()
-        except OSError:
+        except (OSError, Silence):
             pass
         except Exception as e:
             import traceback
@@ -421,7 +432,8 @@ class Connection(socketserver.BaseRequestHandler):
             return handler(r, None, None, related)
         if session is None or not session.valid:
             raise SmbFailure('USER_SESSION_DELETED')
-        if session.expired:
+        # [MS-SMB2] 3.3.5.2.9
+        if session.expired and (r.command not in (2, 6, 10) or config['strict_expiry']):
             raise SmbFailure('NETWORK_SESSION_EXPIRED')
         if session.encrypt and not r.encrypted:
             raise SmbFailure('ACCESS_DENIED')
@@ -499,6 +511,8 @@ class Connection(socketserver.BaseRequestHandler):
         m['security_mode'] = 3 if config['require_signing'] else 1
         m['dialect_revision'], m['server_guid'], m['capabilities'] = self.dialect, server_guid, flags
         size = config['max_size'] if multi else 65536
+        if config['announced_size'] is not None:
+            size = config['announced_size']
         m['max_transact_size'] = m['max_read_size'] = m['max_write_size'] = size
         m['system_time'], m['server_start_time'], m['buffer'] = fs.now(), fs.now(), token
         m['negotiate_context_list'] = contexts
@@ -546,7 +560,9 @@ class Connection(socketserver.BaseRequestHandler):
         done = bytes.fromhex('a1073005a0030a0100')
         flags = 0
         failure = None
-        if not user and config['anonymous']:
+        if config['reject_logins']:
+            failure = 'LOGON_FAILURE'
+        elif not user and config['anonymous']:
             flags = 2
         elif user.lower() == 'guest' and config['guest']:
             flags = 1
@@ -697,6 +713,8 @@ class Connection(socketserver.BaseRequestHandler):
                 access = access & ~generic | rights
         if config['oplocks']:
             self.break_oplocks(r, tree, path)
+        if access & fs.WRITE_DAC and config['permissions'] == 'fixed':
+            raise SmbFailure('ACCESS_DENIED')
         with lock:
             opened, action = tree.volume.open(path, access, v('share_access'), v('create_disposition'), v('create_options'), v('file_attributes'), snapshot, tree.settings.get('readonly'))
             opened.session, opened.id = (self, session, tree), file_id
@@ -788,10 +806,19 @@ class Connection(socketserver.BaseRequestHandler):
             raise Violation('invalid WRITE')
         self.check_payload(r, length)
         _, opened = self.file(r, session, related, r.body[16:32])
+        fails = lambda at: at is not None and offset <= at < offset + length
         if isinstance(opened, SrvsvcPipe):
             opened.write(data)
+        elif fails(config['fail_write']):
+            raise SmbFailure('DISK_FULL')
+        elif fails(config['lose_write']):
+            self.lost = 3       # The connection breaks before the client hears of it.
+            raise Silence
         else:
             tree.volume.write(opened, offset, data)
+            self.lost -= self.lost > 0
+            if self.lost == 1:
+                self.disconnect()
         m = o.SMB2WriteResponse()
         m['count'] = length
         return 0, m.pack()
@@ -855,7 +882,16 @@ class Connection(socketserver.BaseRequestHandler):
         _, opened = self.file(r, session, related, m['file_id'].get_value())
         kind, level = m['info_type'].get_value(), m['file_info_class'].get_value()
         node = opened.node
-        if (kind, level) == (2, 7):
+        if kind == 3:
+            if m['additional_information'].get_value() != 4 or level:
+                raise SmbFailure('NOT_SUPPORTED')
+            if not config['permissions']:
+                raise SmbFailure('INVALID_DEVICE_REQUEST')
+            opened.need(fs.READ_CONTROL)
+            if len(node.security) > m['output_buffer_length'].get_value():
+                raise SmbFailure('BUFFER_TOO_SMALL')
+            data = node.security
+        elif (kind, level) == (2, 7):
             i = file_info.FileFsFullSizeInformation()
             free = (config['capacity'] - tree.volume.used()) // 4096
             i['total_allocation_units'], i['caller_available_units'], i['actual_available_units'] = config['capacity'] // 4096, free - 1, free
@@ -877,6 +913,10 @@ class Connection(socketserver.BaseRequestHandler):
         m = r.parse(o.SMB2SetInfoRequest)
         _, opened = self.file(r, session, related, m['file_id'].get_value())
         level, data, volume = m['file_info_class'].get_value(), m['buffer'].get_value(), tree.volume
+        if m['info_type'].get_value() == 3 and m['additional_information'].get_value() == 4:
+            opened.need(fs.WRITE_DAC)
+            opened.node.security = data
+            return 0, struct.pack('<H', 2)
         if m['info_type'].get_value() != 1 or m['additional_information'].get_value():
             raise SmbFailure('NOT_SUPPORTED')
         if level == 4:
@@ -914,8 +954,8 @@ class Connection(socketserver.BaseRequestHandler):
             capabilities, guid, mode, count = struct.unpack('<L16sHH', data[:24])
             if (capabilities, guid, mode, list(struct.unpack(f'<{count}H', data[24:]))) != self.client_validation:
                 raise Violation('FSCTL_VALIDATE_NEGOTIATE_INFO differs from NEGOTIATE')
-            if self.dialect < 0x300:
-                raise SmbFailure('NOT_SUPPORTED')
+            if self.dialect < 0x300 or not config['validates']:
+                raise SmbFailure('NOT_SUPPORTED' if config['validates'] is not None else 'ACCESS_DENIED')
             out = struct.pack('<L16sHH', *self.answer)
             if config['tamper'] == 'downgrade':
                 out = struct.pack('<L16sHH', self.answer[0] | 0x40, *self.answer[1:3], 0x302)
@@ -1061,12 +1101,22 @@ def control(command):
         if 'link' in command:
             node.link = (command['link'], command.get('relative', True))
         node.referral = command.get('referral')
+        if 'hole' in command:
+            node.data = fs.Sparse(command['hole'])
+        if 'security' in command:
+            node.security = bytes.fromhex(command['security'])
         if 'written' in command:
             node.written = command['written'] * 10000 + fs.EPOCH
     elif kind == 'get':
         volume, parent, name = node_at(command['share'], command['path'])
         node = parent.children.get(name.lower())
-        return None if node is None else {'name': node.name, 'size': node.size, 'attributes': node.bits, 'sha256': hashlib.sha256(node.data).hexdigest(), 'written': (node.written - fs.EPOCH) // 10000, 'created': (node.created - fs.EPOCH) // 10000, 'opens': len(node.opens)}
+        return None if node is None else {'name': node.name, 'size': node.size, 'attributes': node.bits, 'sha256': '' if isinstance(node.data, fs.Sparse) else hashlib.sha256(node.data).hexdigest(), 'written': (node.written - fs.EPOCH) // 10000, 'created': (node.created - fs.EPOCH) // 10000, 'opens': len(node.opens), 'security': node.security.hex()}
+    elif kind == 'resize':
+        node = node_at(command['share'], command['path'])[1:]
+        del node[0].children[node[1].lower()].data[command['size']:]
+    elif kind == 'names':
+        volume, parent, name = node_at(command['share'], command['path'])
+        return [child.name for child in (parent.children[name.lower()] if name else parent).children.values()]
     elif kind == 'snapshot':
         volumes[command['share'].lower()].snapshot(command['time'] * 10000 + fs.EPOCH)
     return True

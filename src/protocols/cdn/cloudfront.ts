@@ -196,15 +196,14 @@ function apply(config: XmlNode, wanted: Settings, shown: Settings, origin: Origi
   if (cnames.join() !== [...present].join()) replace(config, list('Aliases', cnames.map(c => element('CNAME', c))))
   const { logging } = wanted
   if (!logging || (['enabled', 'target', 'prefix'] as const).every(k => logging[k] === shown.logging?.[k])) return
-  const current = child(config, 'Logging')
   const known = loggingOf(config)
   const target = logging.target || known.target || origin.logBucket
   if (logging.enabled && !target) throw new BackendError('invalid-argument', 'Choose the bucket that receives the access logs.')
-  const bucket = target === known.target ? textOf(current, 'Bucket')! : `${target}.s3.amazonaws.com`
-  const prefix = logging.prefix ?? (known.enabled ? known.prefix ?? '' : 'logs/')
-  replace(config, element('Logging',
-    element('Enabled', String(logging.enabled)), element('IncludeCookies', textOf(current, 'IncludeCookies') || 'false'),
-    element('Bucket', logging.enabled ? bucket : ''), element('Prefix', logging.enabled ? prefix : '')))
+  const node = child(config, 'Logging') ?? element('Logging', element('Enabled'), element('IncludeCookies', 'false'))
+  setText(node, 'Enabled', String(logging.enabled))
+  if (!logging.enabled || target !== known.target) setText(node, 'Bucket', logging.enabled ? `${target}.s3.amazonaws.com` : '')
+  setText(node, 'Prefix', logging.enabled ? logging.prefix ?? (known.enabled ? known.prefix ?? '' : 'logs/') : '')
+  replace(config, node)
 }
 
 function newConfig(origin: Origin): XmlNode {

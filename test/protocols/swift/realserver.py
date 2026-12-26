@@ -48,7 +48,7 @@ except ImportError:
 
 import eventlet
 eventlet.monkey_patch()
-import eventlet.wsgi
+import eventlet.queue, eventlet.wsgi
 
 # ---- configuration
 
@@ -66,7 +66,7 @@ def renamer(old, new, fsync=True):
     os.makedirs(os.path.dirname(new), exist_ok=True)
     os.replace(old, new)
 utils.renamer, utils.fsync_dir = renamer, nothing
-from swift.common import constraints, storage_policy
+from swift.common import bufferedhttp, constraints, storage_policy
 constraints.reload_constraints(); storage_policy.reload_storage_policies()
 from swift.common.http_protocol import SwiftHttpProtocol
 from swift.common.middleware import account_quotas, bulk, catch_errors, container_quotas, copy, dlo, gatekeeper, healthcheck, listing_formats, slo, symlink, tempauth, tempurl, versioned_writes
@@ -100,17 +100,47 @@ class Cache:
 now = time.time
 cache = Cache()
 
-pool = eventlet.GreenPool(2000)
-def listen(): return eventlet.listen(('127.0.0.1', 0), backlog=512)
-def serve(sock, app): eventlet.spawn(eventlet.wsgi.server, sock, app, logging.getLogger('wsgi'), protocol=SwiftHttpProtocol, custom_pool=pool, capitalize_response_headers=False, log_output=False)
-sockets = {name: listen() for name in ('account', 'container', 'object')}
+class End:
+    """One end of a connection inside of this process. The proxy opens thousands, which would use up the ports of the machine."""
+    def __init__(self): self.received, self.rest, self.other, self.fd = eventlet.queue.LightQueue(), b'', None, self
+    def sendall(self, data):
+        if data: self.other.received.put(bytes(data))
+    def send(self, data): self.sendall(data); return len(data)
+    def recv_into(self, buffer, *_):
+        if self.rest == b'': self.rest = self.received.get()
+        if self.rest is None: return 0
+        n = min(len(buffer), len(self.rest))
+        buffer[:n], self.rest = self.rest[:n], self.rest[n:]
+        return n
+    def makefile(self, mode='rb', size=-1, **_): return io.BufferedReader(Stream(self)) if 'r' in mode and size else Stream(self)
+    def shutdown(self, *_): self.other.received.put(None)
+    close = _real_close = shutdown
+    def settimeout(self, *_): pass
+    setsockopt = settimeout
+    def gettimeout(self): return None
+    def getsockname(self): return '127.0.0.1', 0
+class Stream(io.RawIOBase):
+    def __init__(self, end): self.end = end
+    def readable(self): return True
+    def writable(self): return True
+    def readinto(self, buffer): return self.end.recv_into(buffer)
+    def write(self, data): return self.end.send(data)
+
+backends = {}
+def connect(self):
+    self.sock, far, self._connected_time = End(), End(), time.time()
+    self.sock.other, far.other = far, self.sock
+    eventlet.spawn(backends[int(self.port)].process_request, [('127.0.0.1', 0), far, eventlet.wsgi.STATE_IDLE])
+bufferedhttp.BufferedHTTPConnection.connect = connect
+def server_of(sock, app): return eventlet.wsgi.Server(sock, ('127.0.0.1', 0), app, logging.getLogger('wsgi'), protocol=SwiftHttpProtocol, capitalize_response_headers=False, log_output=False)
+ports = {'account': 1, 'container': 2, 'object': 3}
 for ring, name in (('account', 'account'), ('container', 'container'), ('object', 'object'), ('object-1', 'object')):
-    port = sockets[name].getsockname()[1]
+    port = ports[name]
     device = {'id': 0, 'zone': 0, 'region': 1, 'device': 'sda1', 'weight': 1.0, 'ip': '127.0.0.1', 'port': port, 'replication_ip': '127.0.0.1', 'replication_port': port, 'meta': ''}
     RingData([array.array('H', [0] * 4)], [device], 30).save(os.path.join(work, ring + '.ring.gz'))
 os.makedirs(os.path.join(work, 'devices', 'sda1', 'tmp'))
 conf = {'devices': os.path.join(work, 'devices'), 'swift_dir': work, 'mount_check': 'false', 'log_level': 'INFO' if options.get('log') else 'CRITICAL', 'db_preallocation': 'off'}
-for name, server in (('account', account_server), ('container', container_server), ('object', mem_server)): serve(sockets[name], server.app_factory(conf))
+for name, server in (('account', account_server), ('container', container_server), ('object', mem_server)): backends[ports[name]] = server_of(None, server.app_factory(conf))
 
 defaults = {
     'tempauth': {'user_test_tester': 'testing .admin', 'user_test_reader': 'reading', 'user_admin_admin': 'admin .admin .reseller_admin'},
@@ -139,8 +169,8 @@ def front(env, start):
         return start(status, headers, *error)
     return app(env, answer)
 
-sock = listen()
-serve(sock, front)
+sock = eventlet.listen(('127.0.0.1', 0), backlog=512)
+eventlet.spawn(eventlet.wsgi.server, sock, front, logging.getLogger('wsgi'), protocol=SwiftHttpProtocol, custom_pool=eventlet.GreenPool(2000), capitalize_response_headers=False, log_output=False)
 print('http://127.0.0.1:%d' % sock.getsockname()[1], flush=True)
 
 def wait():

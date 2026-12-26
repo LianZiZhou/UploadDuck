@@ -6,7 +6,8 @@ function run(file: string, args: string[], env: NodeJS.ProcessEnv, options: { si
   return new Promise(resolve => {
     execFile(file, args, {
       encoding: 'buffer', windowsHide: true, timeout: 10_000, maxBuffer: 256 * 1024 * 1024, windowsVerbatimArguments: options.verbatim ?? false,
-      env: { SystemRoot: process.env.SystemRoot, ...env }, ...(options.signal && { signal: options.signal }),
+      // Without `SystemDrive` Windows writes its caches into a folder `%SystemDrive%` in the current one.
+      env: { SystemRoot: process.env.SystemRoot, SystemDrive: process.env.SystemDrive, windir: process.env.windir, ...env }, ...(options.signal && { signal: options.signal }),
     }, (error, stdout) => resolve(error ? undefined : stdout))
   })
 }

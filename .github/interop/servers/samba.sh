@@ -41,7 +41,7 @@ sudo pkill --full 'configfil[e]=$config'
 sleep 1
 sudo smbd --daemon --configfile=$config
 EOF
-  target "$name" PROTOCOL=smb PORT=$port USER=$user PASSWORD=$password PATH=/interop "EXPECT={\"encrypted\":$5}" "RESTART=bash $data/restart-$name.sh"
+  target "$name" PROTOCOL=smb PORT=$port USER=$user PASSWORD=$password PATH=/interop "EXPECT={\"encrypted\":$5}" "RESTART=$(restart_command "bash $data/restart-$name.sh")"
 }
 start_samba samba-210 4451 SMB2_10 off false
 start_samba samba-300 4452 SMB3_00 off false

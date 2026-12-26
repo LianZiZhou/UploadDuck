@@ -1,12 +1,14 @@
 import { execFile, spawn } from 'node:child_process'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { PlatformServices } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
 import { isBypassed } from '../core/proxy/index.ts'
 
 /** Windows looks for programs in the current folder first, which may hold downloaded files. */
-export const systemProgram = (name: string): string => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', name)
+export function systemProgram(name: string, root = process.env.SystemRoot): string {
+  return join(root && isAbsolute(root) ? root : 'C:\\Windows', 'System32', name)
+}
 
 /** The value of a variable such as `$EDITOR` may contain arguments; a path with spaces has to be quoted. */
 export function splitCommand(text: string): string[] {

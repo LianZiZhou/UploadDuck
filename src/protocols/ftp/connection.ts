@@ -281,7 +281,7 @@ export class FtpConnection {
     if (this.protectData) {
       const session = this.#reuseSession && !o.newSession ? this.control.tlsSession : undefined
       try {
-        connected = await this.context.connector.upgrade(raw, this.host.hostname, { ...this.tls, ...(session && { session }) })
+        connected = await this.context.connector.upgrade(raw, this.host.hostname, { ...this.tls, port: this.host.port, ...(session && { session }) })
         connected.on('error', () => { /* seen by the reader or writer of the stream */ })
       } catch (e) {
         const error = await fail(e)

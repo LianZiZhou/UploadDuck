@@ -8,7 +8,7 @@ const SCRIPT = `
 ObjC.import('AppKit'); ObjC.import('UniformTypeIdentifiers')
 function run(argv) {
   const workspace = $.NSWorkspace.sharedWorkspace
-  const type = argv[0] ? $.UTType.typeWithFilenameExtension(argv[0]) : $.UTTypePlainText
+  const type = argv[0].length > 1 ? $.UTType.typeWithFilenameExtension(argv[0].slice(1)) : $.UTTypePlainText
   if (type.isNil()) return '[]'
   const urls = []
   const preferred = workspace.URLForApplicationToOpenContentType(type)
@@ -25,7 +25,8 @@ export function parseApplications(json: string): EditorApp[] {
 export function macApps(): AppRegistry {
   return {
     async find(fileName) {
-      const extension = /\.([^./]+)$/.exec(fileName)?.[1] ?? ''
+      // With its dot, because a name can end with something that looks like an option of the program.
+      const extension = /\.[^./]+$/.exec(fileName)?.[0] ?? '.'
       return parseApplications(await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', SCRIPT, extension]))
     },
     async open(app, file) { await run('/usr/bin/open', ['-a', app.path, file]) },

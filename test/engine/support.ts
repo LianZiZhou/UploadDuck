@@ -92,7 +92,7 @@ export interface Window {
 }
 const EVENTS: (keyof EngineEvents)[] = ['browser.state', 'browser.closed', 'browser.message', 'browser.error', 'browser.reload', 'list.chunk', 'search.chunk', 'command.output', 'log', 'bookmarks.changed', 'protocols.changed', 'transfer.changed', 'transfer.removed', 'prefs.changed', 'activity.changed', 'activity.removed', 'prompt', 'prompt.closed']
 
-export interface HarnessOptions { prefs?: Record<string, string>; importers?: BookmarkImporter[]; apps?: AppRegistry; support?: string }
+export interface HarnessOptions { prefs?: Record<string, string>; importers?: BookmarkImporter[]; apps?: AppRegistry; support?: string; trash?: PlatformServices['trash'] }
 const root = resolve('.tmp/engine/run')
 
 /** An engine with real preferences, bookmarks, session factory and transfer queue, and servers in memory addressed by host name. */
@@ -112,7 +112,7 @@ export async function startEngine(options: HarnessOptions = {}) {
   const installed: string[] = []
   const descriptorFor = (): ProtocolDescriptor => [...servers.values()].find(s => s.descriptor !== memoryDescriptor)?.descriptor ?? memoryDescriptor
   const profiles: ProfileRegistry = {
-    load: async () => {}, descriptors: () => [descriptorFor()], find: p => p === 'memory' ? descriptorFor() : undefined, forScheme: s => s === 'memory' ? [descriptorFor()] : [],
+    load: async () => {}, descriptors: () => [descriptorFor()], find: p => p === 'memory' || p === descriptorFor().id ? descriptorFor() : undefined, forScheme: s => s === 'memory' ? [descriptorFor()] : [],
     entries: async () => [], setEnabled: async () => {}, module: async () => module, onChange: () => () => {},
     install: async path => { if (path.includes('broken')) throw new BackendError('interoperability'); installed.push(path); return memoryDescriptor },
   }
@@ -125,6 +125,7 @@ export async function startEngine(options: HarnessOptions = {}) {
   const platform: PlatformServices = {
     openExternal: async url => { external.push(url) }, notify: (title, body) => { notifications.push({ title, body }) },
     resolveSystemProxy: async () => 'DIRECT', setProgress: (f, n) => { progress.push([f, n]) },
+    ...(options.trash && { trash: options.trash }),
   }
   let discovered: Host[] = []
   let discoveryListener: ((h?: Host) => void) | undefined

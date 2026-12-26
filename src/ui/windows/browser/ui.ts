@@ -19,7 +19,9 @@ export interface ShareRequest {
   item: RemoteItem
   direction: 'download' | 'upload'
   password: boolean
-  recipients: () => Promise<Choice[]>
+  /** Recipients are found by a search term; otherwise all of them are listed. */
+  search: boolean
+  recipients: (query?: string) => Promise<Choice[]>
   create: (options: { password?: string; expires?: number; recipient?: string }) => Promise<UrlEntry>
   copy: (url: string) => void
   open: (url: string) => void

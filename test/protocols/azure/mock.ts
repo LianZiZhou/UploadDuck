@@ -48,7 +48,7 @@ const OPERATIONS: Record<string, { query: string[]; headers?: string[]; metadata
   'PUT metadata': { query: ['comp'], metadata: true },
   'PUT properties': { query: ['comp'], headers: STORED },
   'PUT undelete': { query: ['comp'], headers: ['x-ms-undelete-source'] },
-  'PUT copy': { query: [], headers: ['x-ms-copy-source', 'x-ms-copy-source-authorization', 'x-ms-requires-sync', 'x-ms-access-tier', 'x-ms-tags'], metadata: true },
+  'PUT copy': { query: [], headers: ['x-ms-copy-source', 'x-ms-copy-source-authorization', 'x-ms-requires-sync', 'x-ms-access-tier', 'x-ms-tags', 'x-ms-source-if-match'], metadata: true },
   'PUT copy abort': { query: ['comp', 'copyid'], headers: ['x-ms-copy-action'] },
   'PUT block': { query: ['comp', 'blockid'], headers: ['x-ms-content-crc64'] },
   'GET blocklist': { query: ['comp', 'blocklisttype'] },
@@ -75,6 +75,7 @@ export class MockAzure {
   /** Operations in the order received. */
   log: string[] = []
   hosts = new Set<string>()
+  hierarchical = true
   /** Deviations that a test asks for. */
   denyAccountInfo = false
   /** Error code with which service signatures are refused for account information. */
@@ -295,7 +296,7 @@ export class MockAzure {
       case 'GET account':
         if (this.refuseAccountInfo && q.has('sig')) throw new Failure(403, this.refuseAccountInfo, 'Server failed to authenticate the request.')
         if (this.denyAccountInfo) throw new Failure(403, 'AuthorizationPermissionMismatch', 'This request is not authorized to perform this operation using this permission.')
-        return { status: 200, headers: { 'x-ms-sku-name': 'Standard_LRS', 'x-ms-account-kind': 'StorageV2', 'x-ms-is-hns-enabled': 'true' } }
+        return { status: 200, headers: { 'x-ms-sku-name': 'Standard_LRS', 'x-ms-account-kind': 'StorageV2', 'x-ms-is-hns-enabled': String(this.hierarchical) } }
       case 'GET containers':
         return { status: 200, body: `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Containers>${[...this.containers.keys()].map(n => `<Container>${el('Name', n)}<Properties>${el('Last-Modified', new Date().toUTCString())}${el('Etag', '"0x1"')}</Properties></Container>`).join('')}</Containers><NextMarker /></EnumerationResults>` }
       case 'PUT container':
@@ -337,7 +338,11 @@ export class MockAzure {
         return { status: 206, headers: { ...described, 'content-length': part.length, 'content-md5': wantsMd5 ? this.corruptRange ? md5(Buffer.from('other')) : md5(part) : undefined }, body: part }
       }
       case 'DELETE blob': {
-        const n = this.#path(r), paths = this.#container(container)
+        const uncommitted = !this.node(container, key) && this.#blocks.delete(this.#blockKey(r))
+        if (uncommitted) return { status: 202 }
+        const n = this.#path(r), paths = this.#container(container), limit = headers['if-unmodified-since']
+        if (limit !== undefined && Math.floor(n.modified.getTime() / 1000) * 1000 > Date.parse(limit as string)) throw new Failure(412, 'ConditionNotMet')
+        this.#unchanged(r, n)
         if (n.directory && [...paths.keys()].some(p => p.startsWith(key + '/'))) throw new Failure(409, 'DirectoryIsNotEmpty')
         paths.delete(key)
         this.deleted.push({ container, path: key, id: String(133000000000000000n + BigInt(++this.#counter)), node: n })
@@ -458,6 +463,8 @@ export class MockAzure {
     const [, container, ...rest] = decodeURIComponent(url.pathname).split('/')
     const source = this.node(container!, rest.join('/'))
     if (!source) throw new Failure(404, 'CannotVerifyCopySource', 'The specified resource does not exist.')
+    const expected = r.headers['x-ms-source-if-match']
+    if (expected !== undefined && expected !== source.etag) throw new Failure(412, 'SourceConditionNotMet', 'The source condition specified using HTTP conditional header(s) is not met.')
     const existing = this.node(r.container, r.key)
     if (existing && existing.type !== source.type) throw new Failure(409, 'InvalidBlobType', 'The blob type is invalid for this operation.')
     const id = `copy-${++this.#counter}`, pending = !sync && this.copyPolls > 0, tags = r.headers['x-ms-tags'] as string | undefined

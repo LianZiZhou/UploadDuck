@@ -21,6 +21,8 @@ const FRAGMENT_SIZE = 4280
 const NET_SHARE_ENUM = 15
 const ERROR_ACCESS_DENIED = 5
 const CHUNK = 65536
+/** Enough for many thousand shares. */
+const MAX_ANSWER = 16 * 1024 * 1024
 
 function pdu(type: number, call: number, body: Buffer): Buffer {
   const head = Buffer.from([5, 0, type, 3, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -55,7 +57,7 @@ export async function listShares(server: Server, signal?: AbortSignal): Promise<
     const [reply] = await server.chain([{ ...ioctl(id, Fsctl.PIPE_TRANSCEIVE, message, CHUNK), ...on }], { signal })
     buffered = parseIoctl(expectStatus(reply!, path, Status.BUFFER_OVERFLOW).packet)
     const fragments: Buffer[] = []
-    for (;;) {
+    for (let size = 0; ;) {
       await receive(16)
       const length = buffered.readUInt16LE(8), type = buffered[2]
       if (length < 24) throw new BackendError('interoperability', 'Invalid RPC message')
@@ -64,6 +66,7 @@ export async function listShares(server: Server, signal?: AbortSignal): Promise<
       if (type !== expected) throw new BackendError('interoperability', 'The server refuses to list its shares')
       const last = (buffered[3]! & LAST_FRAGMENT) !== 0
       fragments.push(buffered.subarray(24, length))
+      if ((size += length) > MAX_ANSWER) throw new BackendError('interoperability', 'The list of shares is too long')
       buffered = buffered.subarray(length)
       if (last) return Buffer.concat(fragments)
     }

@@ -161,6 +161,17 @@ cf.update_distribution(Id=sys.argv[2], IfMatch=r['ETag'], DistributionConfig=c);
     expect(config(id)).toMatchObject({ Enabled: false, DefaultRootObject: 'theirs.html', Aliases: { Quantity: 3 }, Logging: { Bucket: 'theirs.s3.amazonaws.com' } })
   })
 
+  test.each([['amazonaws.com', 'eu-central-1'], ['amazonaws.com.cn', 'cn-north-1'], ['amazonaws.eu', 'eusc-de-east-1']])('finds the distribution of a bucket in the partition %s', async (dnsSuffix, region) => {
+    // As custom origin, because moto takes names of the commercial partition only for buckets.
+    // The connection keeps a commercial region: moto has separate distributions for every partition that signs.
+    const at = (domain: string) => distribution('files', `{'Origins': {'Quantity': 1, 'Items': [{'Id': 'main', 'DomainName': '${domain}', 'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'https-only'}}]}}`)
+    at(`files.s3.${region}.${dnsSuffix}.example.org`)
+    const id = at(`files.s3.${region}.${dnsSuffix}`)
+    const context = contextFor()
+    const cdn = createCloudFrontCdn({ host: testHost(S3), context, s3: { ...s3Access(context), dnsSuffix, bucketRegion: async () => region } })
+    expect((await cdn.read(bucket('files'), 'download')).id).toBe(id)
+  })
+
   test('tells website endpoints from buckets in the regions that write them with a dash', async () => {
     const id = distribution('site', `{'Origins': {'Quantity': 1, 'Items': [{'Id': 'main', 'DomainName': 'site.s3-website-us-east-1.amazonaws.com', 'CustomOriginConfig': {'HTTPPort': 80, 'HTTPSPort': 443, 'OriginProtocolPolicy': 'http-only'}}]}}`)
     const context = contextFor()

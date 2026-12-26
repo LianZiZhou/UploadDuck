@@ -25,8 +25,8 @@
 | --- | --- | --- | --- | --- |
 | [FTP](#ftp-与-ftp-ssl) | `ftp` | `ftp://` | 密码、匿名 | 服务器 |
 | [FTP-SSL](#ftp-与-ftp-ssl) | `ftps` | `ftps://` | 密码、客户端证书、匿名 | 服务器 |
-| [SFTP](#sftp) | `sftp` | `sftp://` | 密码、密钥、证书、代理程序（agent）、一次性验证码 | 服务器 |
-| [WebDAV](#webdav) | `dav`、`davs` | `dav://`、`davs://` | 密码（Basic、Digest、NTLM）、客户端证书、匿名 | 服务器 |
+| [SFTP](#sftp) | `sftp` | `sftp://` | 密码、密钥、证书、代理程序（agent）、一次性验证码、Kerberos | 服务器 |
+| [WebDAV](#webdav) | `dav`、`davs` | `dav://`、`davs://` | 密码（Basic、Digest、NTLM）、Kerberos、客户端证书、匿名 | 服务器 |
 | [SMB](#smb) | `smb` | `smb://` | 密码（NTLM）、来宾、匿名 | 服务器（SMB 2.0.2）、替代服务器（SMB 3） |
 | [iRODS](#irods) | `irods` | `irods://` | 密码、PAM、匿名 | 替代服务器 |
 | [Nextcloud](#nextcloudowncloud-与-opencloud) | `nextcloud` | `nextcloud://` | 应用密码 | 服务器前的替代层 |
@@ -54,7 +54,20 @@
 
 *浏览器*表示在服务的网站上登录，需要[您自己的 OAuth 客户端](oauth.md)。
 
-所有协议都不支持 Kerberos。
+### Kerberos
+
+SFTP、WebDAV 和 HTTP 代理可以用 Kerberos 票据代替密码登录。UploadDuck 本身不登录 Kerberos：请先用 `kinit` 获取票据，并使用服务器的完整主机名连接。
+
+- **票据：** MIT Kerberos 格式的文件（版本 3 和 4），以及包含多个此类文件的文件夹（`DIR:`）。已用 Java 的 `kinit` 和 Apache Kerby 生成的文件验证；文件夹由测试生成。
+- **加密：** 使用 SHA-1（RFC 3962）和 SHA-2（RFC 8009）的 AES，不支持 RC4 和 DES。已用 RFC 中的示例和 Java 的 GSS-API 验证；SHA-2 所用的 KDC 是为测试编写的。
+- **配置：** `krb5.conf` 中的领域、`domain_realm`、加密类型，以及通过 DNS 查找 KDC。已用 Apache Kerby 验证；DNS 由测试模拟。
+- **多个领域：** 领域之间的信任，已用 Apache Kerby 验证；转介（referral），已用为测试编写的 KDC 验证。
+
+**无法使用 Windows 登录的票据和 macOS 内存中的票据**，因为只有系统的库才能读取它们；Linux 上的 `KEYRING:` 和 `KCM:` 也是如此。请选择一个文件并重新登录，例如在 `kinit` 和 UploadDuck 的环境中设置 `KRB5CCNAME=/tmp/krb5cc_1000`。默认文件必须属于您本人，且其他用户不能读取。
+
+选项 `ssh.authentication.gssapi.enable` 和 `webdav.negotiate.enable` 可以关闭 Kerberos。配置文件 *SFTP (Kerberos Authentication)* 会在书签中增加服务器领域的输入框。
+
+未测试：以 MIT Kerberos 和 Active Directory 作为 KDC，以 OpenSSH、IIS 和 Apache 作为服务器，以及在 macOS 和 Linux 上的使用。`.github/interop` 中准备了在 Linux 上使用 MIT Kerberos、OpenSSH 和 Apache 的测试，但从未运行过。
 
 ## FTP 与 FTP-SSL
 
@@ -72,7 +85,7 @@
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥 | 服务器：asyncssh；由 OpenSSH 和 PuTTY 生成的密钥 |
+| 登录 | 密码、带一次性验证码的 keyboard-interactive、多步登录、过期密码；OpenSSH、PEM 和 PuTTY 格式的密钥、OpenSSH 证书、代理程序（agent）、代理程序中的 FIDO2 密钥；[Kerberos](#kerberos)（`gssapi-with-mic`） | 服务器：asyncssh；由 OpenSSH 和 PuTTY 生成的密钥；Kerberos 使用 Apache MINA SSHD |
 | 连接 | `~/.ssh/config` 中的别名、跳板主机和 `ProxyCommand`；`known_hosts` | 服务器：asyncssh |
 | 文件 | 续传、符号链接、权限、所有者、组、日期、可用空间、在服务器上复制 | 服务器：OpenSSH 的 SFTP 服务器、asyncssh |
 | 服务器提供 shell 时 | 命令、校验和、创建和解开归档（tar、zip） | Git for Windows 的 shell；`zip` 由测试程序代替 |
@@ -83,7 +96,7 @@
 
 | 方面 | 支持的功能 | 验证方式 |
 | --- | --- | --- |
-| 登录 | Basic、Digest（MD5、SHA-256、SHA-512/256）、NTLM、客户端证书 | 服务器：wsgidav；RFC 2617 和 RFC 7616 的示例；Windows 的 NTLM 实现 |
+| 登录 | Basic、Digest（MD5、SHA-256、SHA-512/256）、NTLM、[Kerberos](#kerberos)（`Negotiate`）、客户端证书 | 服务器：wsgidav，Kerberos 使用 Apache Tomcat；RFC 2617 和 RFC 7616 的示例；Windows 的 NTLM 实现 |
 | 文件 | 在服务器上移动和复制、配额、锁定，服务器允许时可以续传 | 服务器：wsgidav |
 | 属性 | 日期、自定义属性 | 服务器：wsgidav |
 | 特殊行为 | nginx、IIS、SharePoint、SabreDAV | 模仿它们的替代服务器 |

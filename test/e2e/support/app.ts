@@ -76,7 +76,7 @@ function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise
       app.on('window', watch)
       const page = await app.firstWindow()
       watch(page)
-      await page.locator('.k-caption').waitFor()
+      await page.locator('.k-menubar').waitFor()
       return page
     },
     async window(text) {
@@ -112,10 +112,11 @@ function createDuck(profile: Profile): Duck & { finish(failed: boolean): Promise
       const timer = setTimeout(() => timeout.resolve('late'), 25_000)
       const late = await Promise.race([ended, timeout.promise])
       clearTimeout(timer)
+      const question = late === 'late' ? (await duck.desktop().catch(() => undefined))?.messages.find(m => m.response === undefined)?.message : undefined
       app = undefined
       if (late !== 'late') return
       kill(child.pid!)
-      throw new Error('The application did not quit')
+      throw new Error(`The application did not quit. ${question ? `It asks: ${question}` : 'It asks nothing.'}`)
     },
   }
   async function finish(failed: boolean): Promise<void> {

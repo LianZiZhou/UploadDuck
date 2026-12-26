@@ -46,6 +46,11 @@ describe('iRODS connection', () => {
     expect(server.logins[0]).toMatchObject({ proxyUser: 'carol', proxyRcatZone: 'otherZone' })
     expect((await session.features.home()).path).toBe('/tempZone/home/carol#otherZone')
   })
+  it('does not mistake the zone of the user for the one of the server', async () => {
+    const { session } = await connect({ host: { region: '' }, context: { credentials: { username: 'carol#otherZone', password: 'carol' } } })
+    expect((await session.features.home()).path).toBe('/tempZone/home/carol#otherZone')
+    expect((await session.features.stat(folder('/tempZone/home/carol#otherZone'))).attributes.owner).toBe('carol#otherZone')
+  })
   it('takes the zone from the user name, from the path, or asks the server', async () => {
     const server = await start()
     for (const [host, username] of [[{}, 'alice#tempZone'], [{ defaultPath: HOME }, 'alice'], [{}, 'alice']] as const) {
@@ -55,7 +60,7 @@ describe('iRODS connection', () => {
       expect((await session.features.home()).path).toBe(HOME)
       await session.close()
     }
-    expect(server.calls.filter(c => c === 'GET_MISC_SVR_INFO')).toHaveLength(1)
+    expect(server.calls.filter(c => c === 'GET_MISC_SVR_INFO')).toHaveLength(2)
   })
   it('prefers the zone of the bookmark to those of the default path and the user name', async () => {
     const { server, session } = await connect({ host: { region: 'tempZone', defaultPath: '/elsewhere/home/alice' }, context: { credentials: { username: 'carol#otherZone', password: 'carol' } } })

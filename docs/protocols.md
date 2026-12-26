@@ -25,8 +25,8 @@ The tests in `test/interop` connect to real server programs. They are started se
 | --- | --- | --- | --- | --- |
 | [FTP](#ftp-and-ftp-ssl) | `ftp` | `ftp://` | password, anonymous | server |
 | [FTP-SSL](#ftp-and-ftp-ssl) | `ftps` | `ftps://` | password, client certificate, anonymous | server |
-| [SFTP](#sftp) | `sftp` | `sftp://` | password, key, certificate, agent, one-time codes | server |
-| [WebDAV](#webdav) | `dav`, `davs` | `dav://`, `davs://` | password (Basic, Digest, NTLM), client certificate, anonymous | server |
+| [SFTP](#sftp) | `sftp` | `sftp://` | password, key, certificate, agent, one-time codes, Kerberos | server |
+| [WebDAV](#webdav) | `dav`, `davs` | `dav://`, `davs://` | password (Basic, Digest, NTLM), Kerberos, client certificate, anonymous | server |
 | [SMB](#smb) | `smb` | `smb://` | password (NTLM), guest, anonymous | server (SMB 2.0.2), stand-in (SMB 3) |
 | [iRODS](#irods) | `irods` | `irods://` | password, PAM, anonymous | stand-in |
 | [Nextcloud](#nextcloud-owncloud-and-opencloud) | `nextcloud` | `nextcloud://` | app password | stand-in in front of a server |
@@ -54,7 +54,20 @@ The tests in `test/interop` connect to real server programs. They are started se
 
 *Browser* means a login on the website of the service. It needs an [OAuth client of your own](oauth.md).
 
-Kerberos is not supported by any protocol.
+### Kerberos
+
+SFTP, WebDAV and HTTP proxies accept a Kerberos ticket instead of a password. UploadDuck does not log in to Kerberos itself: get a ticket with `kinit` first, and connect with the full host name of the server.
+
+- **Tickets:** files in the format of MIT Kerberos (versions 3 and 4), and folders with several of them (`DIR:`). Verified with files of `kinit` from Java and of Apache Kerby; the folders were made by the tests.
+- **Encryption:** AES with SHA-1 (RFC 3962) and with SHA-2 (RFC 8009), no RC4 and no DES. Verified with the examples of the RFCs and the GSS-API of Java; for SHA-2 the KDC was written for the tests.
+- **Configuration:** `krb5.conf` with realms, `domain_realm`, encryption types and the lookup of the KDC in DNS. Verified with Apache Kerby; DNS was replaced by the tests.
+- **Several realms:** trust between realms, verified with Apache Kerby, and referrals, verified with a KDC written for the tests.
+
+**The ticket of the Windows login and the tickets in the memory of macOS cannot be used**, because only libraries of the system can read them; the same goes for `KEYRING:` and `KCM:` on Linux. Select a file and log in again, for example with `KRB5CCNAME=/tmp/krb5cc_1000` in the environment of `kinit` and UploadDuck. A default file must belong to you and must not be readable by others.
+
+The options `ssh.authentication.gssapi.enable` and `webdav.negotiate.enable` switch Kerberos off. The profile *SFTP (Kerberos Authentication)* adds a field for the realm of the server to the bookmark.
+
+Not tested: MIT Kerberos and Active Directory as KDC, OpenSSH, IIS and Apache as servers, and the use on macOS and Linux. A test with MIT Kerberos, OpenSSH and Apache on Linux is prepared in `.github/interop`, but has never run.
 
 ## FTP and FTP-SSL
 
@@ -72,7 +85,7 @@ Not tested: vsftpd, ProFTPD, Pure-FTPd, IIS and other widespread servers.
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent | Server: asyncssh; keys made by OpenSSH and PuTTY |
+| Login | Password, keyboard-interactive with one-time codes, several steps, expired passwords; keys in OpenSSH, PEM and PuTTY format, OpenSSH certificates, agents, FIDO2 keys of an agent; [Kerberos](#kerberos) (`gssapi-with-mic`) | Server: asyncssh; keys made by OpenSSH and PuTTY; Apache MINA SSHD for Kerberos |
 | Connection | `~/.ssh/config` with aliases, jump hosts and `ProxyCommand`; `known_hosts` | Server: asyncssh |
 | Files | Resuming, symbolic links, permissions, owner, group, dates, free space, copying on the server | Server: SFTP server of OpenSSH, asyncssh |
 | With a shell on the server | Commands, checksums, creating and unpacking archives (tar, zip) | Shell of Git for Windows; `zip` replaced by a test program |
@@ -83,7 +96,7 @@ Not tested: a complete OpenSSH server with its own login. FIDO2 keys without an 
 
 | Area | Supported | Verified with |
 | --- | --- | --- |
-| Login | Basic, Digest (MD5, SHA-256, SHA-512/256), NTLM, client certificates | Server: wsgidav; examples of RFC 2617 and RFC 7616; the NTLM implementation of Windows |
+| Login | Basic, Digest (MD5, SHA-256, SHA-512/256), NTLM, [Kerberos](#kerberos) (`Negotiate`), client certificates | Server: wsgidav, Apache Tomcat for Kerberos; examples of RFC 2617 and RFC 7616; the NTLM implementation of Windows |
 | Files | Moving and copying on the server, quota, locks, resuming where the server allows it | Server: wsgidav |
 | Attributes | Dates, custom properties | Server: wsgidav |
 | Peculiarities | nginx, IIS, SharePoint, SabreDAV | Stand-in that imitates them |

@@ -1,6 +1,6 @@
 import type { Readable } from 'node:stream'
 import type {
-  Checksum, ChecksumAlgorithm, DeleteFeature, ItemAttributes, ListOptions, MultipartFeature, OpOptions, PathRef, Quota, ReadOptions, RemoteItem, SessionFeatures, UrlEntry, WriteOptions, WriteResult,
+  Checksum, ChecksumAlgorithm, DeleteFeature, ListOptions, MultipartFeature, OpOptions, PathRef, Quota, ReadOptions, RemoteItem, SessionFeatures, UrlEntry, WriteOptions, WriteResult,
 } from '../../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../../core/errors.ts'
 import type { BackendErrorCode } from '../../core/errors.ts'

@@ -120,6 +120,15 @@ describe('static large objects', () => {
     await s.features.write!(file('/c/f'), bufferStream(data), { size: data.length })
     expect((await content('/c/f')).equals(data)).toBe(true)
   })
+  it('are not in danger after a cancellation that came too late', async () => {
+    const data = randomBytes(2 * MIB), { upload: u, parts } = await upload('/c/f', data), abort = new AbortController()
+    mock.lose = r => { if (r.query.get('multipart-manifest') !== 'put') return false; abort.abort(); return true }
+    await expect(s.features.multipart!.complete(u, parts, { signal: abort.signal })).rejects.toMatchObject({ code: 'canceled' })
+    expect(await s.features.multipart!.pending!(file('/c/f'))).toEqual([])
+    await s.features.move!.run(file('/c/f'), file('/c/g'))
+    await s.features.multipart!.abort(u)
+    expect((await content('/c/g')).equals(data)).toBe(true)
+  })
   it('keep the segments when nobody knows whether the server joins them, as an upload that can be continued', async () => {
     mock.region().info.swift.max_file_size = 3 * MIB
     await reopen({ 'openstack.upload.largeobject.size': String(MIB) })

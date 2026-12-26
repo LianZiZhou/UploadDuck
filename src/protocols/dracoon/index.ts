@@ -21,6 +21,7 @@ export class DracoonSession extends BaseSession {
   #http: HttpClient | undefined
   #authorization: Authorization | undefined
   #renewing: Promise<string> | undefined
+  #closing = new AbortController()
   #keys: KeyRing | undefined
   #features: SessionFeatures | undefined
 
@@ -32,6 +33,7 @@ export class DracoonSession extends BaseSession {
 
   protected async open(signal?: AbortSignal): Promise<void> {
     const { host, descriptor } = this
+    this.#closing = new AbortController()
     const scheme = descriptor.secure ? 'https' : 'http'
     const origin = new URL(`${scheme}://${host.hostname.includes(':') ? `[${host.hostname}]` : host.hostname}:${host.port}`).origin
     const http = this.#http = createClient(this.context, {
@@ -101,6 +103,7 @@ export class DracoonSession extends BaseSession {
 
   protected async shutdown(): Promise<void> {
     const keys = this.#keys, http = this.#http
+    this.#closing.abort()
     this.#features = undefined
     this.#authorization = undefined
     this.#keys = undefined
@@ -130,7 +133,7 @@ export class DracoonSession extends BaseSession {
   async #renew(): Promise<boolean> {
     const authorization = this.#authorization
     if (!authorization) return false
-    await (this.#renewing ??= authorization.renew().finally(() => { this.#renewing = undefined }))
+    await (this.#renewing ??= authorization.renew(this.#closing.signal).finally(() => { this.#renewing = undefined }))
     return true
   }
 }

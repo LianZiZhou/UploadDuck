@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve, win32 } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
 import type { Host } from '../../src/core/contracts/index.ts'
 import { fillTemplate, SCRIPT, shellQuote, terminalCommand, windowsQuote } from '../../src/main/terminal.ts'
@@ -28,9 +28,10 @@ describe.runIf(process.platform === 'win32')('Windows', () => {
   const find = (name: string) => name === 'ssh.exe' ? 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' : name.includes('putty') ? name : undefined
   /** Runs the command in a console without a window, with the stand-in in place of ssh.exe. */
   async function run(c: TerminalCommand): Promise<string[]> {
-    const program = [process.execPath, echo].map(windowsQuote).join(' ')
+    // Like ssh.exe a program for the console. Electron is none: cmd.exe does not wait for it.
+    const program = [process.versions.electron ? 'node.exe' : process.execPath, echo].map(windowsQuote).join(' ')
     const env = { ...process.env, ...c.env, DUCK_COMMAND: c.env!.DUCK_COMMAND!.replace(/^\S+/, () => program) }
-    expect(c).toMatchObject({ file: 'conhost.exe', verbatim: true })
+    expect(c.verbatim).toBe(true)
     // The console ends early when its input does, so that stays open.
     const child = spawn(c.file, [`--headless ${c.args[0]}`], { env, windowsVerbatimArguments: true, stdio: ['pipe', 'ignore', 'ignore'], timeout: 15_000 })
     await once(child, 'exit')
@@ -47,10 +48,27 @@ describe.runIf(process.platform === 'win32')('Windows', () => {
     const h = host({ username: 'DOM\\a&calc', hostname: 'h|calc', identityFile: 'C:\\my keys\\id_rsa' })
     expect((await run(terminalCommand('win32', h, '/', { find }))).slice(0, -1)).toEqual(['-t', '-p', '2222', '-l', 'DOM\\a&calc', '-i', 'C:\\my keys\\id_rsa', '--', 'h|calc'])
   })
+  test('a program of the same name in the current folder is not started instead', async () => {
+    const planted = join(dir, 'planted')
+    mkdirSync(planted, { recursive: true })
+    for (const name of ['conhost.exe', 'cmd.exe']) copyFileSync('C:\\Windows\\System32\\where.exe', join(planted, name))
+    const c = terminalCommand('win32', host(), '/', { find })
+    expect(c.file).toBe(win32.join(process.env.SystemRoot!, 'System32', 'conhost.exe'))
+    expect(c.args[0]).toMatch(/^"[a-z]:\\[^"]*\\System32\\cmd\.exe" \/d /i)
+    const before = process.cwd()
+    process.chdir(planted)
+    try { expect((await run(c)).at(-2)).toBe('example.net') } finally { process.chdir(before) }
+  })
   test('PuTTY gets the remote command in a file', () => {
     const c = terminalCommand('win32', host(), '/a b', { find, command: 'D:\\tools\\putty.exe' })
     expect(c).toMatchObject({ file: 'D:\\tools\\putty.exe', args: ['-ssh', '-t', '-P', '2222', '-l', 'alice', '-m', SCRIPT, 'example.net'], script: { extension: '.txt' } })
     expect(c.script!.content).toBe("cd '/a b'; exec \"$SHELL\" -l")
+  })
+  test('PuTTY in the home folder stands in for a missing or unwanted ssh.exe', () => {
+    const both = (name: string) => find(name) ?? (name.endsWith('putty.exe') ? name : undefined)
+    expect(terminalCommand('win32', host(), '/', { find: both, home: 'C:\\Users\\a' }).file).toMatch(/conhost\.exe$/)
+    expect(terminalCommand('win32', host(), '/', { find: both, home: 'C:\\Users\\a', openssh: false }).file).toBe('C:\\Users\\a\\putty.exe')
+    expect(() => terminalCommand('win32', host(), '/', { find: name => name === 'ssh.exe' ? name : undefined, home: 'C:\\Users\\a', openssh: false })).toThrow(/OpenSSH client/)
   })
   test('a missing ssh.exe is explained', () => {
     expect(() => terminalCommand('win32', host(), '/', { find: () => undefined })).toThrow(/OpenSSH client is not installed/)

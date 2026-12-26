@@ -58,6 +58,12 @@ describe('checks', () => {
     for (const [source, translation, message] of bad) expect(check('de', [text(source)], { [source]: translation }).errors.join()).toContain(message)
     expect(check('de', [text('Save && exit')], { 'Save && exit': 'Speichern && beenden' }).errors).toEqual([])
   })
+  it('keep names that have to be found or typed', () => {
+    const source = 'Set KRB5CCNAME, or switch off sharepoint.groups.enable in ~/.ssh/config.'
+    expect(check('de', [text(source)], { [source]: 'KRB5CCNAME setzen oder sharepoint.groups.enable in ~/.ssh/config ausschalten.' }).errors).toEqual([])
+    expect(check('de', [text(source)], { [source]: 'KRB5CCNAME setzen oder sharepoint.gruppen.enable in ~/.ssh/config ausschalten.' }).errors.join()).toContain('sharepoint.groups.enable has to stay')
+    expect(check('fr', [text('A&bout UploadDuck')], { 'A&bout UploadDuck': 'À propos d\'UploadDuc&k' }).errors).toEqual([])
+  })
   it('find letters used twice', () => {
     const labels = ['&Open', '&Save'], scopes = new Map([['menu', labels]])
     expect(check('de', labels.map(x => text(x)), { '&Open': '&Sehen', '&Save': '&Sichern' }, scopes).errors[0]).toContain('same mnemonic in menu')

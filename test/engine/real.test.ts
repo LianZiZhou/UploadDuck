@@ -123,6 +123,24 @@ describe.skipIf(!hasPython)('real servers', () => {
     } finally { await server.stop() }
   })
 
+  it('FTP that was switched to TLS stays encrypted in the bookmark', async () => {
+    const server = await startServer({ tls: 'explicit' })
+    try {
+      const w = open({ login: { username: 'duck', password: 'quack', save: true }, confirm: { ok: true }, certificate: { accept: true, always: false } })
+      const bookmark = await w.call('bookmarks.save', { ...await w.call('host.create', 'ftp'), hostname: '127.0.0.1', port: server.port, username: 'duck' })
+      expect((await w.call('browser.connect', 'w', bookmark)).secure).toBe(true)
+      await until(async () => expect((await w.call('bookmarks.list', 'bookmarks')).map(b => b.protocol)).toEqual(['ftps']))
+      const asked = w.asked.filter(k => k === 'login').length
+      const [changed] = await w.call('bookmarks.list', 'bookmarks')
+      expect((await w.call('browser.connect', 'w', changed!)).secure).toBe(true)
+      expect(w.asked.filter(k => k === 'login')).toHaveLength(asked)
+      // Without a bookmark nothing is saved.
+      await w.call('bookmarks.remove', 'bookmarks', [changed!.uuid])
+      await w.call('browser.connect', 'w', { ...bookmark, uuid: '00000000-0000-4000-8000-000000000001' })
+      expect(await w.call('bookmarks.list', 'bookmarks')).toEqual([])
+    } finally { await server.stop() }
+  })
+
   it('SFTP with a question about the host key', async () => {
     const files = join(root, 'sftp')
     await fill(files)

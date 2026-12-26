@@ -39,13 +39,35 @@ export async function startTomcat(): Promise<Target> {
   return { protocol: 'dav', credentials, disk, root: '/', host: { port }, kill: service.kill, start: service.start, close: service.close }
 }
 
+/** The released archive lacks the database of its default configuration, so everything is kept in files. */
+function repositoryConfiguration(): string {
+  const files = (path: string) => `<FileSystem class="org.apache.jackrabbit.core.fs.local.LocalFileSystem"><param name="path" value="${path}"/></FileSystem>`
+  const persistence = '<PersistenceManager class="org.apache.jackrabbit.core.persistence.bundle.BundleFsPersistenceManager"/>'
+  return `<?xml version="1.0"?>
+<!DOCTYPE Repository PUBLIC "-//The Apache Software Foundation//DTD Jackrabbit 2.0//EN" "http://jackrabbit.apache.org/dtd/repository-2.0.dtd">
+<Repository>
+  ${files('${rep.home}/repository')}
+  <DataStore class="org.apache.jackrabbit.core.data.FileDataStore"/>
+  <Security appName="Jackrabbit">
+    <SecurityManager class="org.apache.jackrabbit.core.DefaultSecurityManager" workspaceName="security"/>
+    <AccessManager class="org.apache.jackrabbit.core.security.DefaultAccessManager"/>
+    <LoginModule class="org.apache.jackrabbit.core.security.authentication.DefaultLoginModule"><param name="anonymousId" value="anonymous"/><param name="adminId" value="admin"/></LoginModule>
+  </Security>
+  <Workspaces rootPath="\${rep.home}/workspaces" defaultWorkspace="default"/>
+  <Workspace name="\${wsp.name}">${files('${wsp.home}')}${persistence}</Workspace>
+  <Versioning rootPath="\${rep.home}/version">${files('${rep.home}/version')}${persistence}</Versioning>
+</Repository>`
+}
+
 /** Jackrabbit: a content repository, so its WebDAV has nothing to do with files on a disk. */
 export async function startJackrabbit(): Promise<Target> {
   const folder = dataFolder('jackrabbit')
   const [port] = await freePorts(1) as [number]
+  writeFileSync(join(folder, 'repository.xml'), repositoryConfiguration())
   const service = await launch(folder, {
-    command: java!, ports: [port], patience: 120_000,
-    args: [...own(folder), '-jar', program('jackrabbit'), '-h', '127.0.0.1', '-p', String(port), '-r', join(folder, 'repository')],
+    // It unpacks 36,000 files first.
+    command: java!, ports: [port], patience: 280_000,
+    args: [...own(folder), '-jar', program('jackrabbit'), '-h', '127.0.0.1', '-p', String(port), '-r', join(folder, 'repository'), '-c', join(folder, 'repository.xml')],
     ready: async () => (await fetch(`http://127.0.0.1:${port}/repository/default/`)).status === 401,
   })
   return {

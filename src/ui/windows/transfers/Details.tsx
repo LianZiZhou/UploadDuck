@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { TransferSnapshot } from '../../../core/contracts/index.ts'
-import { t } from '../../../shared/i18n.ts'
+import { t, tn } from '../../../shared/i18n.ts'
 import { formatDate, formatNumber, formatProgress } from '../shared/format.ts'
 import { visibleText } from '../../kit/index.ts'
 import { localPath } from './model.ts'
@@ -36,7 +36,7 @@ export function Details({ selected }: { selected: TransferSnapshot[] }) {
     const total = sizes.includes(undefined) ? undefined : sizes.reduce<number>((a, b) => a + b!, 0)
     return (
       <dl className="transfer-details">
-        <Line label={t('Selection:')} value={selected.length ? t('{0} transfers', formatNumber(selected.length)) : t('No transfer selected')} />
+        <Line label={t('Selection:')} value={selected.length ? tn(selected.length, '1 transfer', '{0} transfers') : t('No transfer selected')} />
         {selected.length > 0 && <Line label={t('Transferred:')} value={formatProgress(selected.reduce((a, x) => a + x.transferred, 0), total)} />}
       </dl>
     )

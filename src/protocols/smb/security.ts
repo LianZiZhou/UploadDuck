@@ -9,6 +9,19 @@ export const Cipher = { NONE: 0, AES128_CCM: 1, AES128_GCM: 2, AES256_CCM: 3, AE
 export const Signing = { HMAC_SHA256: 0, AES_CMAC: 1, AES_GMAC: 2 } as const
 const TRANSFORM_HEADER = 52
 
+/**
+ * Whether the access control list of a self-relative security descriptor ([MS-DTYP] 2.4.6) contains more than what the file
+ * has inherited from its folder.
+ */
+export function hasOwnPermissions(descriptor: Buffer): boolean {
+  const PRESENT = 0x4, PROTECTED = 0x1000, INHERITED = 0x10
+  const control = descriptor.readUInt16LE(2), list = descriptor.readUInt32LE(16)
+  if (!(control & PRESENT) || !list) return false
+  if (control & PROTECTED) return true
+  for (let i = 0, at = list + 8; i < descriptor.readUInt16LE(list + 4); i++, at += descriptor.readUInt16LE(at + 2)) if (!(descriptor.readUInt8(at + 1) & INHERITED)) return true
+  return false
+}
+
 export function preauthHash(previous: Buffer, packet: Buffer): Buffer {
   return createHash('sha512').update(previous).update(packet).digest()
 }

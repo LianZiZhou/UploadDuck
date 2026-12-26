@@ -119,6 +119,22 @@ describe.concurrent('connection dialog', () => {
     })
     expect(result).toMatchObject({ first: ['deploy', '2222', true], second: ['root', '22', true], third: ['alice', '2222', true], host: { protocol: 'sftp', hostname: 'one', username: 'alice', port: 2222, identityFile: 'C:\\keys\\one' } })
   })
+  it('changes the fields together with the protocol', async () => {
+    const result = await onPage('connection', 'protocol-at-once', async () => {
+      const create = window.duck.engine.call
+      window.duck.engine.call = (async (method: string, ...args: unknown[]) => { if (method === 'host.create') await ui.wait(400); return (create as (...a: unknown[]) => Promise<unknown>)(method, ...args) }) as typeof create
+      const combo = document.querySelector<HTMLElement>('[role=combobox]')!
+      combo.focus()
+      await ui.key('ArrowDown', combo)
+      const port = document.querySelector<HTMLInputElement>('.ud-port input')!
+      const at = port.value
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(port, '2222')
+      port.dispatchEvent(new Event('input', { bubbles: true }))
+      await ui.wait(600)
+      return [at, port.value]
+    })
+    expect(result).toEqual(['22', '2222'])
+  })
   it('hides what an OAuth protocol does not need', async () => {
     const result = await onPage('connection', 'oauth-fields', async () => ({ labels: ui.labels(), text: ui.text(), ready: ui.enabled('Connect'), focus: document.activeElement?.textContent }),
       { params: { host: { uuid: 'u', protocol: 'dropbox', hostname: 'api.dropboxapi.com', port: 443 } } })

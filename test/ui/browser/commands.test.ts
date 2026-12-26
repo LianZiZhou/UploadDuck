@@ -43,7 +43,7 @@ describe('commands', () => {
     expect(t.edits).toEqual(['copy'])
   })
   it('runs commands of the native menu', async () => {
-    const t = await connected()
+    const t = await connected({ answers: { chooseHost: async () => sftpHost } })
     t.duck.shell.emit('command', { command: 'view.list' })
     expect(t.session.store.get().view).toBe('list')
     t.duck.shell.emit('command', { command: 'file.upload', args: ['C:\\x\\a.txt'] })
@@ -82,6 +82,20 @@ describe('start', () => {
     const other = await testController({ ...bare, prefs, params: { tab: NEW_WINDOW } })
     await other.controller.start()
     expect(other.session.store.get().status).toBe('idle')
+  })
+  it('offers once to import bookmarks when there are none', async () => {
+    const importBookmarks = vi.fn(async () => undefined)
+    const empty = { ...bare.engine, 'bookmarks.list': async () => [] }
+    const t = await testController({ engine: empty, answers: { importBookmarks } })
+    await t.controller.start()
+    await t.controller.start()
+    expect(importBookmarks).toHaveBeenCalledOnce()
+    // Not when other applications have none, and not when there are bookmarks.
+    const nothing = await testController({ engine: { ...empty, 'bookmarks.importers': async () => [{ id: 'x', name: 'X', found: false }] }, answers: { importBookmarks } })
+    await nothing.controller.start()
+    const some = await testController({ ...bare, answers: { importBookmarks } })
+    await some.controller.start()
+    expect(importBookmarks).toHaveBeenCalledOnce()
   })
   it('connects to a host passed by the system', async () => {
     const t = await testController({ ...bare, params: { host: ftpHost } })

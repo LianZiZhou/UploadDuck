@@ -27,13 +27,14 @@ export function CommitBox({ value, epoch, onCommit, ...rest }: Omit<TextBoxProps
   return <TextBox width="100%" {...rest} value={text} onChange={setText} onCommit={v => { if (v !== (sent.current ?? value)) { sent.current = v; onCommit(v) } }} />
 }
 
-/** Runs the last given function after a pause, or immediately when the tab is left or the window is closed. */
-export function useDelayed(delay = 700): (action: () => void) => void {
-  const pending = useRef<{ timer: ReturnType<typeof setTimeout>; action: () => void }>(undefined)
-  const fire = () => { const p = pending.current; pending.current = undefined; if (p) { clearTimeout(p.timer); p.action() } }
+/** Runs the last given function after a pause, or immediately when the tab is left or the window is closed; `closing` tells the latter. */
+export function useDelayed(delay = 700): (action: (closing: boolean) => void) => void {
+  const pending = useRef<{ timer: ReturnType<typeof setTimeout>; action: (closing: boolean) => void }>(undefined)
+  const fire = (closing = false) => { const p = pending.current; pending.current = undefined; if (p) { clearTimeout(p.timer); p.action(closing) } }
   useEffect(() => {
-    window.addEventListener('beforeunload', fire)
-    return () => { window.removeEventListener('beforeunload', fire); fire() }
+    const onUnload = () => fire(true)
+    window.addEventListener('beforeunload', onUnload)
+    return () => { window.removeEventListener('beforeunload', onUnload); fire() }
   }, [])
   return action => {
     if (pending.current) clearTimeout(pending.current.timer)

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { watch } from 'chokidar'
 import type { FSWatcher } from 'chokidar'
+import type { Host } from '../contracts/host.ts'
 import type { PathRef, RemoteItem } from '../contracts/item.ts'
 import type { CustomVersioning, PreferenceStore, SessionPool } from '../contracts/services.ts'
 import { BackendError, toBackendError } from '../errors.ts'
@@ -26,6 +27,9 @@ export interface EditSessionOptions {
   debounce: number
   options: EditOptions
 }
+
+/** Bookmarks can change while a file is open, and several can lead to the same account. */
+const isSameAccount = (a: Host, b: Host) => a.protocol === b.protocol && a.vendor === b.vendor && a.hostname.toLowerCase() === b.hostname.toLowerCase() && a.port === b.port && (a.username ?? '') === (b.username ?? '') && !a.anonymous === !b.anonymous
 
 const codeOf = (e: unknown) => (e as NodeJS.ErrnoException).code ?? ''
 /** The file is in use by another program. */
@@ -61,11 +65,10 @@ export class EditSession {
     this.closed = new Promise(resolve => { this.#done = resolve })
   }
 
-  /** Bookmark and address of the remote file. */
-  get address(): { host: SessionPool['host']; file: PathRef } { return { host: this.#o.pool.host, file: this.#file } }
-  isFor(host: SessionPool['host'], item: RemoteItem): boolean {
+  get host(): Host { return this.#o.pool.host }
+  isFor(host: Host, item: RemoteItem): boolean {
     const { path, versionId } = item.attributes.previousVersion ? item : currentRef(item)
-    return host.uuid === this.#o.pool.host.uuid && path === this.#file.path && versionId === this.#file.versionId && (item.fileId === undefined || this.#file.fileId === undefined || item.fileId === this.#file.fileId)
+    return isSameAccount(host, this.host) && path === this.#file.path && versionId === this.#file.versionId && (item.fileId === undefined || this.#file.fileId === undefined || item.fileId === this.#file.fileId)
   }
 
   start(signal?: AbortSignal): Promise<void> { return this.#started = this.#start(signal) }
@@ -84,10 +87,11 @@ export class EditSession {
   }
 
   /** The file is opened again: fetches it anew when only the server's copy has changed. False when this session has ended. */
-  async join(options: EditOptions): Promise<boolean> {
+  async join(pool: SessionPool, options: EditOptions): Promise<boolean> {
     await this.#started?.catch(() => undefined)
     if (this.#closing) { await this.closed; return false }
-    this.#o.options = options
+    // Questions and problems belong to the window that has opened the file last.
+    await this.#mutex.run(async () => { this.#o.pool = pool; this.#o.options = options })
     await this.#synchronize()
     const { signal } = options, o = signal ? { signal } : {}
     await this.#mutex.run(async () => {
@@ -218,22 +222,20 @@ export class EditSession {
   }
 
   async #upload(source: { path: string; size: number; hash: string }): Promise<void> {
-    const { pool, preferences, versioning, options: { onConflict, onUploaded, beforeUpload } } = this.#o
+    const { pool, preferences, versioning, options: { onConflict, onUploaded } } = this.#o
     const file = this.#file
-    beforeUpload?.(file)
     const current = await pool.use(session => statOrUndefined(session, file))
     if (current && !sameRevision(current.attributes, this.#remote.attributes)) {
       if (!onConflict) throw new BackendError('conflict', 'The file was changed on the server since it was opened', { path: file.path })
       // Asked without occupying a connection.
       if (!await onConflict(this.#o.file, current)) { this.#declined = source.hash; return }
-      beforeUpload?.(file)
     }
     const temporaryId = randomUUID()
     let repeated = false
     const uploaded = await pool.use(async session => {
       const o = { options: preferences.forHost(session.host, session.descriptor), versioning, temporaryId, repeated }
       // The lost attempt may have given the file a new id.
-      const target: PathRef = repeated ? { path: file.path, type: file.type, ...(file.region !== undefined && { region: file.region }) } : file
+      const { fileId: _, ...place } = file, target: PathRef = repeated ? place : file
       repeated = true
       return session.features.stat(await replaceFile(session, target, current, source, o))
     })

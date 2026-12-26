@@ -117,6 +117,12 @@ export function createController({ id, params, duck, prefs, ui, info, clipboard,
     await (password === undefined ? connect(host) : connect(host, { ...(host.username && { username: host.username }), password, save: false }))
   }
 
+  /** Space on a Mac. */
+  async function quickLook() {
+    const [item, more] = session.selected()
+    if (item && !more && item.type === 'file') await shell.call('shell.quickLook', await session.call('files.preview', id, refOf(item)))
+  }
+
   // ---- files opened with the application: dock icon, second start, command line
   /** The current folder, if files can be stored there. */
   function receivingFolder(): PathRef | undefined {
@@ -172,8 +178,12 @@ export function createController({ id, params, duck, prefs, ui, info, clipboard,
       return
     }
     const wanted = params.bookmarkUuid ?? prefs.get('browser.open.bookmark.default')
-    if (!wanted) return
     await loaded
+    if (!bookmarks.store.get().bookmarks.length && !prefs.bool('bookmark.import.offered')) {
+      prefs.set('bookmark.import.offered', 'true')
+      await bookmarks.offerImport()
+    }
+    if (!wanted) return
     const host = bookmarks.store.get().bookmarks.find(b => b.uuid === wanted)
     if (host) await connect(host)
   }
@@ -339,7 +349,8 @@ export function createController({ id, params, duck, prefs, ui, info, clipboard,
       // The native menu has already served text fields.
       if (!(page.textFocused() && c.command.startsWith('edit.') && c.command !== 'edit.find' && c.command !== 'edit.preferences')) void run(c.command, c.args)
     }),
-    shell.on('open-host', ({ host }) => { void attempt(() => connect(host)) }),
+    // Any web page can open such an address. It must not end a connection or a login in progress.
+    shell.on('open-host', ({ host }) => { void attempt(() => session.store.get().status === 'idle' ? connect(host) : shell.call('window.open', 'browser', { host })) }),
   ]
   return {
     id, store, session, operations, bookmarks, prefs, log, info, ui, clipboard, showHint,
@@ -349,6 +360,7 @@ export function createController({ id, params, duck, prefs, ui, info, clipboard,
     openConnection: (host?: Host) => attempt(() => openConnection(host)),
     quickConnect: (input: string) => attempt(() => quickConnect(input)),
     open: (item: RemoteItem) => attempt(() => open(item)),
+    quickLook: () => attempt(quickLook),
     dispose() { clearTimeout(notifyTimer); clearTimeout(hintTimer); for (const f of off) f(); session.dispose(); bookmarks.dispose(); clipboard.close(); prefs.dispose() },
   }
 }

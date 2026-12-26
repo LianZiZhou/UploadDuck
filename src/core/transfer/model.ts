@@ -1,4 +1,4 @@
-import type { CustomVersioning, Host, ItemAttributes, Logger, PathRef, PreferenceStore, AppPaths, SessionPool, TransferPrompter, TransferSnapshot } from '../contracts/index.ts'
+import type { CustomVersioning, Host, ItemAttributes, Logger, PathRef, PreferenceStore, AppPaths, SessionPool, TransferPrompter, TransferPromptItem, TransferSnapshot } from '../contracts/index.ts'
 
 export interface TransferDeps {
   /** Called once for all running transfers of the same server and mode; closed when the last of them ends. */
@@ -14,6 +14,8 @@ export interface TransferDeps {
   persistent?: boolean
   /** Moves a local file that is about to be replaced to the trash. Without it the file is overwritten. */
   trash?(path: string): Promise<void>
+  /** Told once per synchronisation about files that differ, but for which no direction can be chosen. */
+  unresolved?(transfer: TransferSnapshot, items: TransferPromptItem[]): void
   /** Told about finished transfers. */
   notify?(title: string, body: string, options?: { transferId?: string }): void
 }
@@ -57,6 +59,16 @@ export function factsOf(item: { type: string; attributes: ItemAttributes }, fold
     ...(checksum && { checksum }), ...(etag !== undefined && { etag }), ...(mode !== undefined && { mode }),
     ...(contentType !== undefined && { contentType }), ...(metadata && { metadata }),
   }
+}
+
+/** Takes over from the containing folder what tells it apart from others with the same path. */
+export function inFolder(folder: PathRef | undefined, ref: PathRef): PathRef {
+  return { ...ref, ...(folder?.fileId !== undefined && ref.parentId === undefined && { parentId: folder.fileId }), ...(folder?.region !== undefined && ref.region === undefined && { region: folder.region }) }
+}
+
+/** Something else in the same folder. */
+export function sibling({ parentId, region }: PathRef, path: string, type: PathRef['type']): PathRef {
+  return { path, type, ...(parentId !== undefined && { parentId }), ...(region !== undefined && { region }) }
 }
 
 /** Whether `id` or a folder above it is in `ids`. */

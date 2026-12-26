@@ -29,6 +29,14 @@ uduck --download sftp://user@example.net/~/backup/report.pdf ~/Downloads/
 
 With `--copy` and `--move` the target includes the file name.
 
+**Moving.** `--move` replaces a file only by a file. If the target is an existing folder, or if a folder would replace a file, nothing is moved and the exit code is 1, also with `--existing overwrite`.
+
+**Synchronizing.** `--synchronize` never deletes files. If files still differ at the end, it lists their names and ends with exit code 1. This concerns files with the same date and different contents, a file on one side and a folder with the same name on the other, and symbolic links. With `--existing download` the remote folder has to exist, with `--existing upload` the local one; otherwise the exit code is 5.
+
+**Files with the same name.** If several files with the same name go into one folder, all but the first get a number. A message says so.
+
+**Vaults.** Files that leave a vault with `--copy` or `--move` are stored decrypted, and only after a person has agreed to it in a terminal. In scripts, use `--download` and `--upload` instead.
+
 ## Addresses
 
 - `sftp://user@example.net/folder/file`: protocols with a server of your own.
@@ -38,6 +46,8 @@ With `--copy` and `--move` the target includes the file name.
 - A source folder that ends with `/` stands for its contents, without `/` for the folder itself.
 
 If there is a bookmark for the server and the user, its settings are used, for example the private key.
+
+Windows PowerShell 5.1 damages arguments that contain quotation marks, or that contain spaces and end with a backslash. Write `%22` for `"` and `%5C` for `\` in addresses there.
 
 ## Options
 
@@ -56,7 +66,7 @@ If there is a bookmark for the server and the user, its settings are used, for e
 | `--throttle <bytes>` | Limits the bandwidth, in bytes per second |
 | `-r`, `--retry [<count>]` | Repeats requests that failed because of the network |
 | `--nokeychain` | Neither saves passwords nor uses saved ones |
-| `-y`, `--assumeyes` | Answers questions with yes. Never accepts a changed host key |
+| `-y`, `--assumeyes` | Answers questions with yes. Never accepts a changed host key or certificate |
 | `-q`, `--quiet` | No progress messages |
 | `-v`, `--verbose` | Prints the protocol transcript |
 | `--debug` | Prints what the program does. The environment variable `logging` with `debug`, `info`, `warn` or `error` sets another level |
@@ -88,12 +98,30 @@ In scripts, pass passwords in environment variables, which other users cannot se
 | `UDUCK_PASSPHRASE` | Passphrase of the private key |
 | `UDUCK_VAULT_PASSPHRASE` | Passphrase of the vault |
 
-Services with a login in the browser need a person once: run a command in a terminal, or connect with the desktop application, as the same user of the computer. The login is kept for later runs. The services also need a [client ID](oauth.md).
+The first of these that exists is used: the address, `--password`, `--password-stdin` (one line), `UDUCK_PASSWORD`, a saved password, a question. With `--copy` between two servers, a password from one of these options belongs to one server only and is never sent to the other:
 
-Without a terminal `uduck` never waits for an answer. It ends with an error that names the missing option.
+- If `UDUCK_TARGET_PASSWORD` is set, it is for the second server, and the others are for the first.
+- Otherwise they are for the server whose user name `--username` gives, or for the first one. With a `file:` address on one side they are for the other side.
 
-- **Unknown SFTP servers:** add the key of the server to `~/.ssh/known_hosts` beforehand. `--assumeyes` accepts every unknown server, and also invalid certificates; use it only in networks that you trust.
-- **Existing files:** choose an action with `--existing`.
+Services with a login in the browser need a person once: run a command in a terminal, or connect with the desktop application, as the same user of the computer. `uduck` opens the browser (`BROWSER` chooses another one) and also prints the address. The login is kept for later runs. With DRACOON you copy an address from the browser to the terminal. The services also need a [client ID](oauth.md).
+
+### Scripts without a terminal
+
+Without a terminal `uduck` never waits for an answer. It ends with an error that names the missing option: exit code 4 for a missing password or code, 1 for existing files without `--existing`.
+
+- **Unknown SFTP servers:** add the key of the server to `~/.ssh/known_hosts` beforehand.
+- **Existing files and synchronization:** choose an action with `--existing`.
+- **FTP, WebDAV and iRODS without encryption:** `uduck` asks before it sends the password. If you accept the risk, set the preference `connection.unsecure.warning` to `false`.
+
+`--assumeyes` answers these questions with yes. It trusts unknown servers and remembers their keys, accepts an invalid certificate unless another one was accepted for this server before, sends passwords without encryption, overwrites files, and saves passwords. Use it only in networks that you trust. It never accepts a changed host key or certificate, and some risky questions are left to a person.
+
+### Interrupted transfers
+
+The same command continues an interrupted download. For an upload add `--existing resume`.
+
+### Editor
+
+`--edit` uses `--application`, otherwise the program in `VISUAL` or `EDITOR`, otherwise the application of the system for this kind of file. In the last case press Enter in the terminal when you have finished.
 
 ## Preferences
 
@@ -122,4 +150,16 @@ Where names with dots are not possible, write `UPLOADDUCK_` and the name in capi
 | 130 | Interrupted with Ctrl+C |
 | 143 | Terminated |
 
-Results go to standard output, messages to standard error.
+Results go to standard output, one name per line, and messages to standard error. A line break in a name is printed as `\u000a`, so that one file cannot look like two. The file `uduck.log` in the [folder for log files](installation.md#files-and-folders) contains more.
+
+## Differences from duck
+
+If you know `duck`, the command line client of Cyberduck:
+
+- `--list` marks folders with `/` at the end.
+- A source folder without `/` at the end keeps its name at the target; with `/` only its contents are transferred.
+- Transfers use one connection unless you give `--parallel`.
+- `--delete` with a wildcard deletes folders only if the pattern ends with `/`.
+- `--nokeychain` also ignores passwords that are saved already.
+- `--password-stdin` and the variables `UDUCK_...` are new.
+- Long options can be abbreviated as long as they are unambiguous: `--user` for `--username`.

@@ -3,7 +3,12 @@ import { sameHash } from './checksum.ts'
 import type { Facts } from './model.ts'
 
 /** One side of a comparison. Local files calculate the checksum on demand. */
-export interface Side { facts: Facts; hash?: (algorithm: ChecksumAlgorithm) => Promise<Checksum> }
+export interface Side {
+  facts: Facts
+  hash?: (algorithm: ChecksumAlgorithm) => Promise<Checksum>
+  /** Asks the server, for files whose listing has no checksum. */
+  stored?: () => Promise<Checksum | undefined>
+}
 
 const MINUTE = 60_000
 
@@ -19,7 +24,9 @@ export function compareTime(a: number | undefined, b: number | undefined): numbe
 
 /** True or false when the contents are known to be the same or different, undefined when there is no common checksum. */
 async function sameContents(a: Side, b: Side): Promise<boolean | undefined> {
-  const x = a.facts.checksum, y = b.facts.checksum
+  // One request per file is only worth it when the dates do not agree already.
+  const ask = compareTime(a.facts.modified, b.facts.modified) !== 0
+  const x = a.facts.checksum ?? (ask ? await a.stored?.() : undefined), y = b.facts.checksum ?? (ask ? await b.stored?.() : undefined)
   if (x && y && x.algorithm === y.algorithm) return sameHash(x, y)
   if (x && b.hash) return sameHash(x, await b.hash(x.algorithm))
   if (y && a.hash) return sameHash(y, await a.hash(y.algorithm))

@@ -46,7 +46,7 @@ export const isStorableTime = (ms: number): boolean => ms > 86_400_000 + 999
 
 type Times = { modified?: number; created?: number }
 type Strategy = (times: Times, server: number | undefined) => PropertyValue[]
-const strategies: Record<'live' | 'both' | 'custom' | 'win32', Strategy> = {
+const strategies: Record<'live' | 'both' | 'custom' | 'win32' | 'seconds', Strategy> = {
   live: ({ modified }) => modified === undefined ? [] : [{ ...SERVER_MODIFIED, value: httpDate(modified) }],
   custom: ({ modified }, server) => modified === undefined ? [] : [
     { ...MODIFIED, value: httpDate(modified) }, ...(server === undefined ? [] : [{ ...MODIFIED_SERVER, value: httpDate(server) }]),
@@ -56,6 +56,8 @@ const strategies: Record<'live' | 'both' | 'custom' | 'win32', Strategy> = {
     ...(created === undefined ? [] : [{ ...WIN32_CREATED, value: httpDate(created) }]),
   ],
   both: (times, server) => [...strategies.custom(times, server), ...strategies.win32(times, server)],
+  // Property of ownCloud, which rclone has adopted.
+  seconds: ({ modified }) => modified === undefined ? [] : [{ ...dav('lastmodified'), value: String(Math.floor(modified / 1000)) }],
 }
 
 const refused = (failed: (PropertyName & { status: number })[], path: string): BackendError =>
@@ -63,7 +65,7 @@ const refused = (failed: (PropertyName & { status: number })[], path: string): B
 
 /**
  * Servers differ in what they accept: a writable `getlastmodified`, custom properties, or the property used by the
- * Windows client. The first way whose result can be read back is used for the rest of the session.
+ * Windows client or by ownCloud. The first way whose result can be read back is used for the rest of the session.
  */
 export function timestampFeature(access: PropertyAccess, microsoft: () => boolean): TimestampFeature {
   let chosen: Strategy | 'none' | undefined
@@ -71,7 +73,7 @@ export function timestampFeature(access: PropertyAccess, microsoft: () => boolea
   let denials = 0
   /** Resolves with the properties the server refused. */
   const send = async (strategy: Strategy, ref: PathRef, times: Times, signal?: AbortSignal) => {
-    const server = strategy === strategies.live || strategy === strategies.win32 ? undefined : propertyDate(await access.lookup(ref, [SERVER_MODIFIED], signal), SERVER_MODIFIED)
+    const server = strategy !== strategies.custom && strategy !== strategies.both ? undefined : propertyDate(await access.lookup(ref, [SERVER_MODIFIED], signal), SERVER_MODIFIED)
     return access.patch(ref, strategy(times, server), [], signal)
   }
   const apply = async (...request: Parameters<typeof send>) => {
@@ -87,9 +89,10 @@ export function timestampFeature(access: PropertyAccess, microsoft: () => boolea
         return
       }
       if (chosen) return apply(chosen, ref, times, signal)
-      const { live, both, custom, win32 } = strategies
+      const { live, both, custom, win32, seconds } = strategies
       let denied: BackendError | undefined
-      for (const strategy of microsoft() ? [win32, live, both, custom] : [live, both, custom, win32]) {
+      // The last one leaves a useless property behind on servers that store everything, so it is tried when all others have failed.
+      for (const strategy of microsoft() ? [win32, live, both, custom, seconds] : [live, both, custom, win32, seconds]) {
         try {
           if ((await send(strategy, ref, times, signal)).length) continue
         } catch (e) {

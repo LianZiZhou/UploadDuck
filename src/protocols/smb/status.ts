@@ -14,6 +14,7 @@ export const Status = {
   END_OF_FILE: 0xc0000011,
   MORE_PROCESSING_REQUIRED: 0xc0000016,
   ACCESS_DENIED: 0xc0000022,
+  SHARING_VIOLATION: 0xc0000043,
   OBJECT_NAME_COLLISION: 0xc0000035,
   LOGON_FAILURE: 0xc000006d,
   FILE_IS_A_DIRECTORY: 0xc00000ba,
@@ -116,10 +117,10 @@ export class SmbError extends BackendError {
   readonly ntstatus: number
   /** Error data of the response, e.g. the target of a symbolic link. */
   readonly data: Buffer
-  constructor(ntstatus: number, options: BackendErrorOptions & { data?: Buffer } = {}) {
-    const { data, ...rest } = options
+  constructor(ntstatus: number, options: BackendErrorOptions & { data?: Buffer; message?: string } = {}) {
+    const { data, message, ...rest } = options
     const known = TABLE[ntstatus]
-    super(known?.[1] ?? 'unknown', known?.[2] ?? (known ? undefined : `The server reported error ${statusName(ntstatus)}`), { ...rest, status: statusName(ntstatus) })
+    super(known?.[1] ?? 'unknown', message ?? known?.[2] ?? (known ? undefined : `The server reported error ${statusName(ntstatus)}`), { ...rest, status: statusName(ntstatus) })
     this.ntstatus = ntstatus
     this.data = data ?? Buffer.alloc(0)
   }

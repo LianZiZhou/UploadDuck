@@ -77,9 +77,11 @@ export async function upload(target: UploadTarget, file: PathRef, source: Readab
     let stored: StoregateFile | undefined
     let offset = 0
     try {
-      for await (const part of chunked(abortable(source, signal), PART_SIZE)) {
+      const parts = chunked(abortable(source, signal), PART_SIZE)
+      for await (const part of parts) {
         const end = offset + part.length
-        if (end > size) throw wrongSize('more')
+        // The last part completes the file, so the source has to end with it.
+        if (end > size || (end === size && !(await parts.next()).done)) throw wrongSize('more')
         // Only the last part may be short.
         if (part.length < PART_SIZE && end < size) throw wrongSize(String(end))
         const start = offset

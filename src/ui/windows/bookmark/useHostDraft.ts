@@ -3,7 +3,7 @@ import type { Host, ProtocolDescriptor } from '../../../core/contracts/index.ts'
 import type { EngineMethods } from '../../../shared/api.ts'
 import { showError } from '../shared/errors.ts'
 import { findDescriptor, MORE_PROTOCOLS, protocolKey } from '../shared/protocols.ts'
-import { applyUrl, isPastedUrl, isPlainHostname, isUrl, patchHost, splitPassword, switchProtocol } from './draft.ts'
+import { blankHost, applyUrl, isPastedUrl, isPlainHostname, isUrl, patchHost, splitPassword, switchProtocol } from './draft.ts'
 
 export interface HostDraft {
   host: Host | undefined
@@ -44,6 +44,8 @@ export function useHostDraft(initial: Host | undefined, options: { create: boole
   const serverText = useRef(server)
   const marks = useRef(NONE)
   const known = useRef(protocols)
+  /** Preference `connection.login.name`. */
+  const loginName = useRef('')
 
   const showServer = (text: string) => { serverText.current = text; setServerText(text) }
   const replace = (next: Host) => {
@@ -65,10 +67,11 @@ export function useHostDraft(initial: Host | undefined, options: { create: boole
     return engine.on('protocols.changed', load)
   }, [])
   useEffect(() => {
-    if (latest.current || !options.create) return
     void (async () => {
       try {
         const prefs = await engine.call('prefs.all')
+        loginName.current = prefs['connection.login.name'] ?? ''
+        if (latest.current || !options.create) return
         const created = await engine.call('host.create', prefs['connection.protocol.default'] || 'ftp')
         if (!latest.current) replace(created)
       } catch (e) { void showError(e) }
@@ -134,14 +137,12 @@ export function useHostDraft(initial: Host | undefined, options: { create: boole
       if (key === MORE_PROTOCOLS) { shell.call('window.open', 'preferences', { tab: 'profiles' }).catch(showError); return }
       const to = known.current.find(d => protocolKey(d) === key)
       if (!to) return
-      engine.call('host.create', to.id, to.vendor).then(blank => {
-        const current = latest.current
-        if (!current) return
-        const from = findDescriptor(known.current, current)
-        replace(switchProtocol(from ? own(current, from) : current, from, to, blank))
-        mark(NONE)
-        return suggest()
-      }).catch(showError)
+      const current = latest.current
+      if (!current) return
+      const from = findDescriptor(known.current, current)
+      replace(switchProtocol(from ? own(current, from) : current, from, to, blankHost(to, loginName.current)))
+      mark(NONE)
+      void suggest()
     },
   }
 }

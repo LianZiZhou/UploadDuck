@@ -164,7 +164,8 @@ it('masks tokens in quoted headers and JSON, but not the reason of a failure', (
   expect(redact('host:sts.amazonaws.com\nx-amz-date:20261226T000000Z\nx-amz-security-token:FwoGZXIvYXdz//topsecret==\n\nhost')).toBe('host:sts.amazonaws.com\nx-amz-date:20261226T000000Z\nx-amz-security-token:********\n\nhost')
   expect(redact('authorization: Bearer topsecret')).toBe('authorization: Bearer ********')
   expect(redact('{"access_token": "topsecret","expires_in":3600,"password":"topsecret"}')).toBe('{"access_token": "********","expires_in":3600,"password":"********"}')
-  for (const text of ['Code: 403', 'Invalid password: too short', '{"code":"token_expired","message":"The token is not valid"}']) expect(redact(text)).toBe(text)
+  expect(redact('Negotiate oRQwEqADCgEAoQsGCSqGSIb3EgECAg==, NTLM TlRMTVNTUAACAAAADAAMADgAAAA=')).toBe('Negotiate ********, NTLM ********')
+  for (const text of ['The server does not accept NTLM authentication', 'Code: 403', 'Invalid password: too short', '{"code":"token_expired","message":"The token is not valid"}']) expect(redact(text)).toBe(text)
 })
 it('resolves XML namespaces and entities', () => {
   const n = parseXml('<?xml version="1.0"?><d:a xmlns:d="DAV:"><d:b x="1"> a &amp; b&#10;</d:b><c xmlns="urn:x"/></d:a>')

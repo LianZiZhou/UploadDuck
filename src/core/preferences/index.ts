@@ -21,7 +21,8 @@ const variable = (key: string) => 'UPLOADDUCK_' + key.toUpperCase().replace(/[^A
  * passwords meant for another one.
  */
 const NOT_IN_PROFILES = [
-  'ssh.config.file', 's3.aws.directory', 's3.sso.endpoint', 's3.sso-oidc.endpoint', 's3.signin.endpoint', 'sharepoint.graph.url', 'cdn.keycdn.endpoint', 'connection.proxy.url',
+  'ssh.config.file', 's3.aws.directory', 's3.sso.endpoint', 's3.sso-oidc.endpoint', 's3.signin.endpoint', 'sharepoint.graph.url', 'cdn.keycdn.endpoint', 's3.kms.endpoint', 's3.cloudfront.endpoint',
+  'connection.proxy.url',
 ]
 /** Profiles have a documented key for this one and bring their own login. */
 const NOT_IN_BOOKMARKS = [...NOT_IN_PROFILES, 's3.sts.endpoint']

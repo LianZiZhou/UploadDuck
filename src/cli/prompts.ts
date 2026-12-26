@@ -27,11 +27,11 @@ export function createPrompts(o: PromptOptions): Prompts {
   async function yes(question: string, signal?: AbortSignal): Promise<boolean> {
     return /^y(es)?$/i.test((await input(`${question} [y/N] `, { signal })).trim())
   }
-  /** Repeats the question until one of the letters is entered. Enter alone is the last one, which never changes anything. */
-  async function choose<T extends string>(question: string, choices: [letter: string, label: string, value: T][], signal?: AbortSignal): Promise<T> {
-    const prompt = `${question}\n${choices.map(([letter, label]) => `  ${letter}  ${label}`).join('\n')}\nChoice [${choices.at(-1)![0]}]: `
+  /** Repeats the question until one of the letters is entered. Enter alone is `preset`, normally the last one, which never changes anything. */
+  async function choose<T extends string>(question: string, choices: [letter: string, label: string, value: T][], signal?: AbortSignal, preset = choices.at(-1)![0]): Promise<T> {
+    const prompt = `${question}\n${choices.map(([letter, label]) => `  ${letter}  ${label}`).join('\n')}\nChoice [${preset}]: `
     for (;;) {
-      const answer = (await input(prompt, { signal })).trim().toLowerCase() || choices.at(-1)![0]
+      const answer = (await input(prompt, { signal })).trim().toLowerCase() || preset
       const found = choices.find(([letter, , value]) => letter === answer || value === answer)
       if (found) return found[2]
     }
@@ -100,11 +100,18 @@ export function createPrompts(o: PromptOptions): Prompts {
 
   async function certificate(q: PromptQuestion<'certificate'>, signal?: AbortSignal): Promise<PromptAnswers['certificate']> {
     const leaf = q.chain[0]
+    const { changed = false } = q
     const day = (time: number) => new Date(time).toISOString().slice(0, 10)
     terminal.message([
-      `The certificate of ${q.hostname} is not valid.`, q.reason,
+      ...(changed ? [`WARNING: THE CERTIFICATE OF ${q.hostname} HAS CHANGED`, 'Another one was accepted for this server before. Somebody may be intercepting the connection, or the certificate was renewed.'] : [`The certificate of ${q.hostname} is not valid.`]), q.reason,
       ...(leaf ? [`  Subject: ${leaf.subject}`, `  Issuer:  ${leaf.issuer}`, `  Valid:   ${day(leaf.validFrom)} to ${day(leaf.validTo)}`, `  SHA-256: ${leaf.sha256}`] : []),
     ].join('\n'))
+    if (changed) {
+      // Deliberately not covered by --assumeyes.
+      if (!terminal.interactive) { terminal.message('The connection is refused. If the change is expected, run the command in a terminal to accept the new certificate.'); return { accept: false, always: false } }
+      const accept = (await input('Type "replace" to trust the new certificate: ', { signal })).trim().toLowerCase() === 'replace'
+      return { accept, always: accept }
+    }
     if (assumeYes) { terminal.message('Continuing because of --assumeyes. The server may not be the one it claims to be.'); return { accept: true, always: false } }
     if (!terminal.interactive) { terminal.message('There is no terminal to ask. Use --assumeyes to connect anyway.'); return { accept: false, always: false } }
     const answer = await choose('Connect to this server?', [['y', 'Yes, always accept this certificate', 'always'], ['o', 'Yes, this time only', 'once'], ['n', 'No', 'no']], signal)
@@ -147,13 +154,16 @@ export function createPrompts(o: PromptOptions): Prompts {
   const answers: { [K in keyof PromptAnswers]: (q: PromptQuestion<K>, signal?: AbortSignal) => Promise<PromptAnswers[K]> } = {
     login, text, certificate, exists, sync, oauth, 'host-key': hostKey,
     async confirm(q, signal) {
-      if (assumeYes && !q.cautious) { terminal.message(`${q.title}: ${q.message} Yes, because of --assumeyes.`); return { ok: true } }
+      const text = `${q.title}: ${q.message}`
+      // With a third answer, the first one is the safe choice, which does not need anybody.
+      if (q.other !== undefined && !q.cautious && (assumeYes || !terminal.interactive)) { terminal.message(`${text} Chosen: ${q.ok}.`); return { ok: true } }
+      if (assumeYes && !q.cautious) { terminal.message(`${text} Yes, because of --assumeyes.`); return { ok: true } }
       if (!terminal.interactive) {
-        const hint = q.cautious ? 'Nobody but you can decide this: run the command in a terminal.' : `Use --assumeyes to agree${q.suppressKey ? `, or set the preference ${q.suppressKey} to false` : ''}.`
-        throw unanswered(`${q.title}: ${q.message} There is no terminal to ask. ${hint}`)
+        if (q.cautious) throw new BackendError('canceled', `${text} Only a person can decide this: run the command in a terminal.`)
+        throw unanswered(`${text} There is no terminal to ask. Use --assumeyes to agree${q.suppressKey ? `, or set the preference ${q.suppressKey} to false` : ''}.`)
       }
       if (q.other === undefined) return { ok: await yes(`${q.title}\n${q.message}`, signal) }
-      const answer = await choose(`${q.title}\n${q.message}`, [['1', q.ok, 'ok'], ['2', q.other, 'other'], ['3', q.cancel, 'cancel']], signal)
+      const answer = await choose(`${q.title}\n${q.message}`, [['1', q.ok, 'ok'], ['2', q.other, 'other'], ['3', q.cancel, 'cancel']], signal, q.cautious ? '3' : '1')
       return { ok: answer === 'ok', ...(answer === 'other' && { other: true }) }
     },
     'transfer-error': async () => 'continue',
@@ -168,6 +178,11 @@ function listing(items: TransferPromptItem[], describe: (item: TransferPromptIte
 function describeExisting(items: TransferPromptItem[]): string {
   const found = items.filter(i => !i.create && !i.folder)
   return `${found.length === 1 ? 'This file already exists' : 'These files already exist'} at the target:\n${listing(found, describeConflict)}`
+}
+/** What a synchronization leaves as it is. All of them are listed, because nothing else tells about them. */
+export function describeUnresolved(items: TransferPromptItem[]): string {
+  // Identifiers are paths that begin with the number of the folder.
+  return `Not synchronized:\n${items.map(i => `  ${printable(i.id.slice(i.id.indexOf('/') + 1) || i.name)}: ${i.warning}`).join('\n')}`
 }
 function describeConflict({ name, local, remote, warning }: TransferPromptItem): string {
   const sizes = local?.size !== undefined && remote?.size !== undefined ? ` (local ${formatSize(local.size)}, remote ${formatSize(remote.size)})` : ''

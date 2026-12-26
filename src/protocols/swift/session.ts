@@ -51,7 +51,8 @@ export class SwiftSession extends BaseSession {
     const { host, descriptor, context } = this
     const name = host.hostname.includes(':') && !host.hostname.startsWith('[') ? `[${host.hostname}]` : host.hostname
     const http = this.#identity = new HttpClient({ context, baseUrl: `${descriptor.secure ? 'https' : 'http'}://${name}:${host.port}`, mapError: identityError })
-    const identity = descriptor.context ? identityFor(descriptor.context, isRackspace(host, descriptor)) : await discoverIdentity(http, signal)
+    const rackspace = isRackspace(host, descriptor)
+    const identity = descriptor.context ? identityFor(descriptor.context, rackspace) : await discoverIdentity(http, rackspace, signal)
     await this.#authenticate(http, identity, signal)
     const storage = this.#storage = new HttpClient({
       context, mapError: storageError,
@@ -93,7 +94,7 @@ export class SwiftSession extends BaseSession {
 
   async #authenticate(http: HttpClient, identity: Identity, signal?: AbortSignal): Promise<void> {
     const { host, descriptor, context } = this
-    const title = `Login ${host.hostname}`
+    const title = `Log in to ${host.hostname}`
     await this.authenticate({
       title,
       fields: {
@@ -160,7 +161,7 @@ export class SwiftSession extends BaseSession {
 
   #createFeatures(store: SwiftStore): SessionFeatures {
     const multipart = createMultipart(store)
-    const optional = { multipart, storageClass: createStorageClass(store), location: createLocation(store), versioning: createVersioning(store), cdn: this.#createCdn(store) }
+    const optional = { multipart, storageClass: createStorageClass(store), location: createLocation(store, this.descriptor.regions), versioning: createVersioning(store), cdn: this.#createCdn(store) }
     const supported = (source: PathRef, target: PathRef) => transferSupported(store, source, target)
     return {
       home: async () => ({ path: '/', type: 'directory' }),
@@ -209,5 +210,5 @@ export class SwiftSession extends BaseSession {
 }
 
 function isRackspace(host: Host, descriptor: ProtocolDescriptor): boolean {
-  return descriptor.vendor?.startsWith('rackspace') === true || host.hostname.endsWith('.api.rackspacecloud.com')
+  return descriptor.vendor?.startsWith('rackspace') === true || /\.api\.rackspacecloud\.com$/i.test(host.hostname)
 }

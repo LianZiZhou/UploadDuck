@@ -4,7 +4,7 @@ import { Writable } from 'node:stream'
 import { ReadStream } from 'node:tty'
 import { BackendError } from '../core/errors.ts'
 import { Mutex } from '../core/util/async.ts'
-import { fit, printable, printableLines } from './format.ts'
+import { fit, oneLine, printable, printableLines } from './format.ts'
 
 /** Results go to standard output, everything else to standard error. */
 export interface Terminal {
@@ -14,7 +14,7 @@ export interface Terminal {
   readonly live: boolean
   /** One result. Resolves when more can be written. */
   print(line: string): Promise<void>
-  /** A remote name for `print`: unchanged for other programs, without control characters for people. */
+  /** A remote name for `print`: without control characters for people, unchanged for other programs except for line breaks. */
   name(text: string): string
   message(text: string): void
   /** Replaces the changing line; undefined removes it. */
@@ -45,7 +45,7 @@ export function createTerminal(o: { signal: AbortSignal; onInterrupt: () => void
       if (stdout.isTTY) clear()
       if (!stdout.write(line + '\n')) await drained(stdout)
     },
-    name: text => stdout.isTTY ? printable(text) : text,
+    name: text => stdout.isTTY ? printable(text) : oneLine(text),
     message(text) {
       const status = shown
       clear()

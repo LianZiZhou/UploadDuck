@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import { Icon } from '../icons/index.tsx'
-import { cx, parseLabel, plain, root } from './dom.ts'
+import { cx, logicalKey, parseLabel, plain, root } from './dom.ts'
 import { Glyph } from './glyph.tsx'
 import { LabelText } from './label.tsx'
 import { MenuTree } from './menu.tsx'
@@ -30,8 +30,9 @@ export function Toolbar(p: ToolbarProps) {
     if (at < 0) return
     const id = buttons[at]!.closest<HTMLElement>('[data-item]')!.dataset.item!
     const item = p.items.find(i => i.id === id)
-    if (e.key === 'ArrowDown' && item?.menu) openMenu(id, resolve(item.menu))
-    else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') buttons[(at + (e.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length]!.focus()
+    const key = logicalKey(e.key)
+    if (key === 'ArrowDown' && item?.menu) openMenu(id, resolve(item.menu))
+    else if (key === 'ArrowRight' || key === 'ArrowLeft') buttons[(at + (key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length]!.focus()
     else return
     e.preventDefault()
   }

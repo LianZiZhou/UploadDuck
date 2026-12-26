@@ -130,6 +130,14 @@ describe('iRODS verification of uploads', () => {
     await settled(server)
     expect(good(server, `${HOME}/x`)).toEqual([])
   })
+  it('leaves no intact replica with the old contents when the new ones are empty', async () => {
+    const { server, session } = await connect()
+    await put(session, `${HOME}/x`, 'old')
+    replicate(server, `${HOME}/x`, Buffer.from('old'))
+    expect((await put(session, `${HOME}/x`, '', { exists: true })).attributes.size).toBe(0)
+    expect(good(server, `${HOME}/x`).map(r => r.size)).toEqual([0])
+    expect(await text(session, `${HOME}/x`)).toBe('')
+  })
   it('notices that the server has stored less, although the previous version has the same size', async () => {
     const { server, session } = await connect({ host: { region: 'tempZone:otherResc' } })
     await put(session, `${HOME}/x`, 'first')
@@ -238,6 +246,19 @@ describe('iRODS replacing and moving', () => {
   })
 })
 
+describe('iRODS broken connections', () => {
+  it.each(['RM_COLL', 'DATA_OBJ_RENAME', 'DATA_OBJ_COPY', 'DATA_OBJ_CHKSUM'])('end %s at once, although it may take any time', async api => {
+    const { server, session } = await connect()
+    await session.features.mkdir!(folder(`${HOME}/dir`))
+    await put(session, `${HOME}/x`, 'x')
+    server.before = name => { if (name === api) for (const p of server.peers) p.destroy() }
+    const { features } = session, target = file(`${HOME}/y`)
+    const run = { RM_COLL: () => features.delete!.run([folder(`${HOME}/dir`)]), DATA_OBJ_RENAME: () => features.move!.run(file(`${HOME}/x`), target), DATA_OBJ_COPY: () => features.copy!.run(file(`${HOME}/x`), target), DATA_OBJ_CHKSUM: () => features.checksum!(file(`${HOME}/x`)) }[api]!
+    await expect(run()).rejects.toMatchObject({ code: 'connection-lost' })
+    expect(session.connected).toBe(false)
+  })
+})
+
 describe('iRODS unencrypted connections', () => {
   it('need the consent of the user, once for all connections', async () => {
     const server = await start()
@@ -317,7 +338,6 @@ describe('iRODS hostile input', () => {
     const error = await session.features.mkdir!(folder(`${HOME}/a\r\nRODS_VERSION 1`)).catch(e => e as Error) as Error
     expect(error.message).toContain('no access')
     expect(error.message.length).toBeLessThan(1000)
-    // eslint-disable-next-line no-control-regex
     expect(context.lines.filter(l => /[\x00-\x1f]/.test(l.line))).toEqual([])
   })
   it('ignores collections that do not belong to the listed one', async () => {
