@@ -22,8 +22,8 @@ const vaults = new Map<string, Vault>()
 
 /** Character classes of password policies. */
 const CHARACTERS: Record<string, { label: string; pattern: RegExp }> = {
-  alpha: { label: 'letters', pattern: /[a-z]/i }, uppercase: { label: 'uppercase letters', pattern: /[A-Z]/ }, lowercase: { label: 'lowercase letters', pattern: /[a-z]/ },
-  numeric: { label: 'digits', pattern: /\d/ }, special: { label: 'special characters', pattern: /[!"#$%()*+,\-./:;=?@[\\\]^_{|}~]/ },
+  alpha: { label: 'Letters', pattern: /[a-z]/i }, uppercase: { label: 'Uppercase letters', pattern: /[A-Z]/ }, lowercase: { label: 'Lowercase letters', pattern: /[a-z]/ },
+  numeric: { label: 'Digits', pattern: /\d/ }, special: { label: 'Special characters', pattern: /[!"#$%()*+,\-./:;=?@[\\\]^_{|}~]/ },
 }
 /** Limit of the API for missing file keys. */
 const BATCH = 100
@@ -104,7 +104,9 @@ export class KeyRing {
     const missing = demanded.filter(c => !CHARACTERS[c]!.pattern.test(password))
     const count = Math.min(required, demanded.length)
     if (demanded.length - missing.length >= count) return undefined
-    return `The password must contain ${count === demanded.length ? '' : `${count} of these: `}${demanded.map(c => CHARACTERS[c]!.label).join(', ')}.`
+    const rule = count === demanded.length ? 'The password must contain all of these kinds of characters:' : `The password must contain ${count} of these kinds of characters:`
+    // One text on each line, so that the interface can translate them.
+    return [rule, ...demanded.map(c => CHARACTERS[c]!.label)].join('\n')
   }
 
   /** Key for the own copy of file keys. Offers to create a key pair for accounts without one. */

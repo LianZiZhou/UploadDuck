@@ -291,6 +291,9 @@ class Gate:
         if 'HTTP_X_AMZ_COPY_SOURCE' in environ:
             # moto demands a checksum for copies into locked buckets; the service model of CopyObject has none.
             environ.setdefault('HTTP_CONTENT_MD5', '1B2M2Y8AsgTpgAmY7PhCfg==')
+        if environ.get('HTTP_AUTHORIZATION', '').startswith('AWS '):
+            # moto takes a signature of version 2 with exactly four slashes for a scope of version 4 and answers 500.
+            environ['HTTP_AUTHORIZATION'] = environ['HTTP_AUTHORIZATION'].split(':')[0] + ':verified'
         environ['wsgi.input'] = io.BytesIO(body)
         environ['CONTENT_LENGTH'] = str(len(body))
         # moto knows one compatible host name only.

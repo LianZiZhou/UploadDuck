@@ -73,7 +73,7 @@ const DYNAMIC = {
 
 /** Texts of the engine are found by the shape of the code: members of object literals and arguments of methods. */
 const ENGINE = /^src\/(core|engine|protocols|main)\//
-const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'other', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'regionLabel', 'warning'])
+const ENGINE_MEMBERS = new Set(['title', 'reason', 'message', 'ok', 'cancel', 'other', 'label', 'displayName', 'placeholder', 'usernamePlaceholder', 'passwordPlaceholder', 'regionLabel', 'warning', 'status'])
 const ENGINE_METHODS = { status: 0, task: 0, notify: 0, message: 0, run: 1 }
 
 /** Names, identifiers and formats that are the same in every language. */
@@ -200,7 +200,7 @@ const FORMATS = new Set(['{0} B', '{0}:'])
 const isText = text => FORMATS.has(text) || /\p{L}{2}/u.test(text.replace(/\{\d+\}/g, ''))
 export const isName = text => !isText(text) || NAMES.some(n => typeof n === 'string' ? n === text : n.test(text))
 /** Text of the engine that is meant to be read: starts like a sentence or a heading and is no identifier. */
-const isReadable = text => /^(\p{Lu}|\{\d\} \p{L}|")/u.test(text) && !/^[\w-]*[\d_-][\w-]*$|^\w+[A-Z]\w*$|^[A-Z]+$|<\?xml|https?:/.test(text)
+const isReadable = text => /^(\p{Lu}|(\{\d\}|\d+) \p{L}|")/u.test(text) && !/^[\w-]*[\d_-][\w-]*$|^\w+[A-Z]\w*$|^[A-Z]+$|^[A-Z]+_|<\?xml|https?:/.test(text)
 
 /** Messages may have several lines, which t() translates one by one. The placeholders of each line start at {0}. */
 function lines(text) {
@@ -295,6 +295,11 @@ export function extract(files = globSync('src/{ui,shared,main,core,engine,protoc
         if (!engine) return
         if ((node.type === 'Literal' && typeof node.value === 'string') || node.type === 'TemplateLiteral') {
           for (const f of resolve(node, m).texts) for (const text of lines(f.text)) if (isSentence(text) && !isInternal(parents, m)) add({ ...f, text }, 'engine')
+        }
+        if (node.type === 'ConditionalExpression' && !isInternal(parents, m)) {
+          // Opposite a sentence there is another text, however short: `n ? `In progress: ${n}` : 'Deployed'`.
+          const branches = [node.consequent, node.alternate].flatMap(b => resolve(b, m).texts).flatMap(f => lines(f.text).map(text => ({ ...f, text })))
+          if (branches.some(f => isSentence(f.text))) for (const f of branches) if (isReadable(f.text)) add(f, 'engine')
         }
         if (node.type === 'BinaryExpression' && node.operator === '+' && !isInternal(parents, m)) {
           // t() sees the joined text and finds neither part. A line break between sentences solves it, see lines().

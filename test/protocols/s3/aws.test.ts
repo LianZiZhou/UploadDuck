@@ -428,7 +428,7 @@ describe.skipIf(!available)('Amazon S3 against moto', () => {
     await put(p, 'shared')
     const item = await s.features.stat(file(p))
     const urls = await s.features.urls!(item)
-    expect(urls.map(u => u.label)).toEqual(expect.arrayContaining(['HTTPS URL', 'HTTP URL', 'S3 URL', 'Pre-Signed URL (expires in 1 hour)', 'Pre-Signed URL (expires in 24 hours)', 'Pre-Signed URL (expires in 1 week)']))
+    expect(urls.map(u => u.label)).toEqual(expect.arrayContaining(['HTTPS URL', 'HTTP URL', 'S3 URL', 'Pre-Signed URL (expires in 1 hour)', 'Pre-Signed URL (expires in 24 hours)', 'Pre-Signed URL (expires in 7 days)']))
     expect(urls.find(u => u.label === 'HTTPS URL')!.url).toBe('https://work.s3.eu-west-1.amazonaws.com/share/%C3%A4%20b%2Bc.txt')
     const get = async (url: string) => { const u = new URL(url); const { default: http } = await import('node:http'); return new Promise<[number, string]>((resolve, reject) => http.get({ host: '127.0.0.1', port: peer.port, path: u.pathname + u.search, headers: { host: u.host }, agent: false }, r => { let t = ''; r.on('data', d => { t += d }).on('end', () => resolve([r.statusCode!, t])) }).on('error', reject)) }
     for (const u of urls.filter(u => u.kind === 'signed')) expect(await get(u.url)).toEqual([200, 'shared'])
@@ -441,7 +441,7 @@ describe.skipIf(!available)('Amazon S3 against moto', () => {
     expect(await get(limited.url)).toEqual([200, 'shared'])
     const legacy = await connect(peer.port, { descriptor: { ...s3, authorization: 'AWS2' }, host: { region: 'eu-west-1' } })
     const old = (await legacy.features.urls!(item)).filter(u => u.kind === 'signed')
-    expect(old.map(u => u.label)).toContain('Pre-Signed URL (expires in 1 month)')
+    expect(old.map(u => u.label)).toContain('Pre-Signed URL (expires in 30 days)')
     for (const u of old) expect(await get(u.url)).toEqual([200, 'shared'])
     await legacy.close()
   })

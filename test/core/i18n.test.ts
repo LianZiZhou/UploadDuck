@@ -14,6 +14,10 @@ it('translates texts, arguments and filled-in engine messages', () => {
   expect(t('Something new')).toBe('Something new')
   expect(t('The folder /x does not exist\n\nCancel')).toBe('Der Ordner /x ist nicht vorhanden\n\nAbbrechen')
 })
+it('translates counted values inside of engine messages', () => {
+  setCatalogue('ru', { 'Signed URL (expires in {0})': 'Ссылка (срок: {0})', '{0} minutes': '{0} минут', '{0} minutes|few': '{0} минуты', '{0} days': '{0} дней' })
+  expect(['90 minutes', '3 minutes', '7 days'].map(v => t(`Signed URL (expires in ${v})`))).toEqual(['Ссылка (срок: 90 минут)', 'Ссылка (срок: 3 минуты)', 'Ссылка (срок: 7 дней)'])
+})
 it('is safe with texts from servers', () => {
   setCatalogue('de', { 'Copy {0} to {1} and {2}': '{0} {1} {2}' })
   expect(t('constructor')).toBe('constructor')

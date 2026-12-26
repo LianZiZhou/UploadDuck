@@ -8,7 +8,7 @@ const HOUR = 3600
 const DAY = 24 * HOUR
 
 function duration(seconds: number): string {
-  const names: [number, string][] = [[30 * DAY, 'month'], [7 * DAY, 'week'], [DAY, 'day'], [HOUR, 'hour'], [60, 'minute'], [1, 'second']]
+  const names: [number, string][] = [[DAY, 'day'], [HOUR, 'hour'], [60, 'minute'], [1, 'second']]
   // One day is called 24 hours, as in the documentation.
   const [unit, name] = names.find(([u]) => seconds % u === 0 && !(u === DAY && seconds === DAY))!
   const n = seconds / unit

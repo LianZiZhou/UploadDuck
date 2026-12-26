@@ -12,6 +12,11 @@ afterAll(() => setCatalogue('en', {}))
 it('every text of the application can be translated', () => {
   expect([...problems, ...sourceCollisions(scopes)].map(p => `${p.at} ${p.kind}: ${p.text}`)).toEqual([])
 })
+it('finds texts of the engine that are no sentences or begin with a number', () => {
+  const engine = new Set(texts.filter(x => x.uses.includes('engine')).map(x => x.text))
+  for (const text of ['1 item could not be read', '30 days', 'Deployed', 'Inactive', 'Preparing {0}', 'Uppercase letters']) expect(engine, text).toContain(text)
+  for (const code of ['STATUS_{0}', 'InProgress']) expect(engine).not.toContain(code)
+})
 it('every language has a glossary', () => {
   const terms = Object.keys(glossary.de!)
   for (const tag of TAGS) expect(Object.keys(glossary[tag]!), tag).toEqual(terms)
@@ -53,6 +58,12 @@ describe.each(TAGS)('%s', tag => {
       const shown = group.filter(x => catalogue[x]).map(x => plain(catalogue[x]!))
       expect(new Set(shown).size, shown.join(' | ')).toBe(shown.length)
     }
+  })
+  it('translates lists and values inside messages', () => {
+    setCatalogue(tag, catalogue)
+    const rule = t('The password must contain 3 of these kinds of characters:\nUppercase letters\nDigits').split('\n')
+    expect(rule).toEqual([catalogue['The password must contain {0} of these kinds of characters:']!.replace('{0}', '3'), catalogue['Uppercase letters'], catalogue.Digits])
+    expect(t('Pre-Signed URL (expires in 1 year)')).toContain(catalogue['1 year'])
   })
   it('counts', () => {
     setCatalogue(tag, catalogue)

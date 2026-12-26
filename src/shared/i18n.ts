@@ -44,8 +44,8 @@ export function t(text: string, ...args: (string | number)[]): string {
     // Values are names, except durations (`1 hour`) and whole sentences.
     order.forEach((n, i) => {
       const v = found[i + 1]!
-      const items = /^(\d+) items$/.exec(v)
-      values[n] = items ? tn(Number(items[1]), '1 item', '{0} items') : /^\d|\S+ \S+ \S+/.test(v) ? catalogue[v] ?? v : v
+      const counted = /^(\d+) (item|second|minute|hour|day)s$/.exec(v)
+      values[n] = counted ? tn(Number(counted[1]), `1 ${counted[2]}`, `{0} ${counted[2]}s`) : /^\d|\S+ \S+ \S+/.test(v) ? catalogue[v] ?? v : v
     })
     return fill(template, values)
   }

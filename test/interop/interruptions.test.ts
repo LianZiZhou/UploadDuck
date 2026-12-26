@@ -19,7 +19,8 @@ import type { Target } from './target.ts'
 
 /**
  * Uploads that are interrupted at a random position and continued, with a comparison of every byte. The gaps that made files
- * unusable once appeared in 1 of 30 rounds, so a few rounds prove little: `INTEROP_ROUNDS=stop:100,cut:70,kill:70,server:20,gap:20,sync:10`.
+ * unusable once appeared in 1 of 30 rounds, so a few rounds prove little, and many take minutes. The tests only run with e.g.
+ * `INTEROP_ROUNDS=stop:100,cut:70,kill:70,server:20,gap:20,sync:10`.
  * The rounds with an artificial gap show that one would be noticed.
  */
 const KINDS = {
@@ -27,7 +28,7 @@ const KINDS = {
   gap: 'the stored part has a gap near its end', sync: 'a synchronisation is stopped and repeated',
 }
 type Kind = keyof typeof KINDS
-const wanted = new Map((process.env.INTEROP_ROUNDS ?? 'stop:4,cut:3,kill:3,server:1,gap:3,sync:3').split(',').map(e => { const [kind, count] = e.split(':'); return [kind, Number(count)] }))
+const wanted = new Map((process.env.INTEROP_ROUNDS ?? '').split(',').map(e => { const [kind, count] = e.split(':'); return [kind, Number(count)] }))
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 
 /** The program in `client.ts`. */

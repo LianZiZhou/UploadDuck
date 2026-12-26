@@ -388,7 +388,7 @@ describe('S3 protects credentials', () => {
     const s = await temporary(server)
     const item: RemoteItem = { path: '/one/a', type: 'file', name: 'a', attributes: {} }
     const signed = async () => (await s.features.urls!(item)).filter(u => u.kind === 'signed').map(u => [u.label, Number(new URL(u.url).searchParams.get('X-Amz-Expires'))] as const)
-    expect((await signed()).at(-1)).toEqual(['Pre-Signed URL (expires in 1 week or with the session)', 604_800])
+    expect((await signed()).at(-1)).toEqual(['Pre-Signed URL (expires in 7 days or with the session)', 604_800])
     s.expiresAt = Date.now() + 90.5 * 60_000
     const limited = await signed()
     expect(limited.map(l => l[0])).toEqual(['Pre-Signed URL (expires in 1 hour)', 'Pre-Signed URL (expires in 90 minutes)'])
