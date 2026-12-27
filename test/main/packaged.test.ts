@@ -26,7 +26,8 @@ describe.runIf(executable)('packaged application', () => {
   let app: ChildProcess, browser: Browser, page: Page
   const errors: string[] = []
   const log = () => readFile(join(support, 'Logs', 'main.log'), 'utf8')
-  const packedFiles = () => listPackage(join(dirname(executable!), process.platform === 'darwin' ? '../Resources' : 'resources', 'app.asar'), { isPack: false }).map(f => f.replaceAll('\\', '/'))
+  const resources = join(dirname(executable ?? ''), process.platform === 'darwin' ? '../Resources' : 'resources')
+  const packedFiles = () => listPackage(join(resources, 'app.asar'), { isPack: false }).map(f => f.replaceAll('\\', '/'))
 
   beforeAll(async () => {
     // Without this file Electron would start all the same, and use the profile of the user.
@@ -86,9 +87,9 @@ describe.runIf(executable)('packaged application', () => {
     expect(await about.locator('.about-packages .k-row').count()).toBeGreaterThan(5)
     expect(await about.locator('.about-license textarea, textarea.about-license').inputValue()).toMatch(/copyright|licen[cs]e/i)
     await close(about)
-    const root = dirname(executable!), resources = process.platform === 'darwin' ? join(root, '../Resources') : join(root, 'resources')
     expect(await readFile(join(resources, 'THIRD-PARTY-NOTICES.txt'), 'utf8')).toContain('ssh2')
-    if (process.platform !== 'darwin') expect(readdirSync(root)).toEqual(expect.arrayContaining(['LICENSE.electron.txt', 'LICENSES.chromium.html']))
+    expect(await readFile(join(resources, 'LICENSE'), 'utf8')).toContain('GNU AFFERO GENERAL PUBLIC LICENSE')
+    if (process.platform !== 'darwin') expect(readdirSync(dirname(executable!))).toEqual(expect.arrayContaining(['LICENSE.electron.txt', 'LICENSES.chromium.html']))
   }, 30_000)
   test('the package contains what the application needs and nothing else', () => {
     const files = packedFiles()
@@ -110,35 +111,66 @@ describe.runIf(executable)('packaged application', () => {
     }, { timeout: 10_000, interval: 200 })
     expect((await log()).split('\n').filter(l => / ERROR /.test(l))).toEqual([])
   })
-  test('updates are looked up on the configured server and channel', async () => {
-    expect(await page.evaluate(() => window.duck.shell.call('updates.check').catch((e: { code: string }) => e.code))).toBe('unsupported')
-    const asked: string[] = []
-    const server = createServer((request, response) => {
-      const file = new URL(request.url!, 'http://x').pathname
-      asked.push(file)
-      const version = file === '/latest.yml' ? '0.0.1' : file === '/beta.yml' ? '99.0.0-beta.1' : undefined
-      response.writeHead(version ? 200 : 404).end(version && `version: ${version}\nreleaseNotes: New things\nfiles:\n  - url: x.exe\n    sha512: AA==\n    size: 1\npath: x.exe\nsha512: AA==\n`)
+  describe('updates', () => {
+    // `electron-builder --dir` does not write it.
+    const file = join(resources, 'app-update.yml')
+    let original: string | undefined
+    beforeAll(async () => { original = await readFile(file, 'utf8').catch(() => undefined) })
+    afterAll(async () => { if (original === undefined) await rm(file, { force: true }); else await writeFile(file, original) })
+    const check = () => page.evaluate(() => window.duck.shell.call('updates.check').catch((e: Error & { code: string }) => ({ code: e.code, message: e.message })))
+    const channel = (feed: string) => page.evaluate(f => window.duck.engine.call('prefs.set', 'update.feed', f), feed)
+    const manifest = (version: string) => `version: ${version}\nfiles:\n  - url: x.exe\n    sha512: AA==\n    size: 1\npath: x.exe\nsha512: AA==\n`
+    const unavailable = { message: expect.stringContaining('The update server could not be used') as string }
+
+    test('come from the releases of the project', () => {
+      if (original !== undefined) expect(original).toMatch(/^owner: LianZiZhou\nrepo: UploadDuck\nprovider: github$/m)
     })
-    await new Promise<void>(done => { server.listen(0, '127.0.0.1', done) })
-    const config = join(dirname(executable!), 'resources', 'app-update.yml')
-    // Whoever is on the way could replace the update.
-    await writeFile(config, 'provider: generic\nurl: http://updates.example.net/\n', { flag: 'wx' })
-    const refused = await page.evaluate(() => window.duck.shell.call('updates.check').catch((e: Error) => e.message))
-    await rm(config)
-    expect(refused).toBe('The update server does not use an encrypted connection.')
-    await writeFile(config, `provider: generic\nurl: http://127.0.0.1:${(server.address() as AddressInfo).port}\nupdaterCacheDirName: uploadduck-test\n`, { flag: 'wx' })
-    try {
-      const check = () => page.evaluate(() => window.duck.shell.call('updates.check').catch((e: Error & { code: string }) => ({ code: e.code, message: e.message })))
-      expect(await check()).toEqual({ available: false })
-      await page.evaluate(() => window.duck.engine.call('prefs.set', 'update.feed', 'beta'))
-      await vi.waitFor(async () => expect(await check()).toEqual({ available: true, version: '99.0.0-beta.1', notes: 'New things' }))
-      await page.evaluate(() => window.duck.engine.call('prefs.set', 'update.feed', 'nightly'))
-      await vi.waitFor(async () => expect(await check()).toMatchObject({ message: expect.stringContaining('The update server could not be used') as string }))
-      expect(new Set(asked)).toEqual(new Set(['/latest.yml', '/beta.yml', '/nightly.yml']))
-    } finally { await rm(config); server.close() }
+    test('are not looked up without a server or without encryption', async () => {
+      await rm(file, { force: true })
+      expect(await check()).toMatchObject({ code: 'unsupported' })
+      // Whoever is on the way could replace the update.
+      await writeFile(file, 'provider: generic\nurl: http://updates.example.net/\n')
+      expect(await check()).toMatchObject({ message: 'The update server does not use an encrypted connection.' })
+    })
+    test('are found among published releases', async () => {
+      let tags: string[] = []
+      const asked: string[] = []
+      const server = createServer((request, response) => {
+        const path = new URL(request.url!, 'http://x').pathname
+        asked.push(path)
+        const answer = (body?: string) => { response.writeHead(body === undefined ? 404 : 200).end(body) }
+        const stable = tags.find(tag => !tag.includes('-'))
+        if (path === '/api/v3/repos/duck/pond/releases/latest') answer(stable && JSON.stringify({ tag_name: stable }))
+        else if (path === '/duck/pond/releases.atom') answer(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">${tags.map(tag => `<entry><title>${tag}</title><link rel="alternate" href="http://x/duck/pond/releases/tag/${tag}"/><content type="html">&lt;ul&gt;&lt;li&gt;Notes of ${tag}&lt;/li&gt;&lt;/ul&gt;</content></entry>`).join('')}</feed>`)
+        else {
+          const [, tag, name] = /^\/duck\/pond\/releases\/download\/([^/]+)\/(\w+)(?:-mac|-linux(?:-\w+)?)?\.yml$/.exec(path) ?? []
+          answer(tag && tags.includes(tag) && name === (/-(\w+)/.exec(tag)?.[1] ?? 'latest') ? manifest(tag.slice(1)) : undefined)
+        }
+      })
+      await new Promise<void>(done => { server.listen(0, '127.0.0.1', done) })
+      await writeFile(file, `provider: github\nprotocol: http\nhost: 127.0.0.1:${(server.address() as AddressInfo).port}\nowner: duck\nrepo: pond\nupdaterCacheDirName: uploadduck-test\n`)
+      // The unpacked application cannot replace itself, so it names the page.
+      const found = (version: string) => ({ available: true, version, notes: `• Notes of v${version}`, page: `https://github.com/LianZiZhou/UploadDuck/releases/tag/v${version}` })
+      try {
+        expect(await check()).toMatchObject(unavailable)
+        tags = ['v0.0.1']
+        expect(await check()).toEqual({ available: false })
+        tags = ['v99.1.0-beta.1', 'v99.0.0', 'v0.0.1']
+        expect(await check()).toEqual(found('99.0.0'))
+        await channel('beta')
+        await vi.waitFor(async () => expect(await check()).toEqual(found('99.1.0-beta.1')))
+        await channel('nightly')
+        await vi.waitFor(async () => expect(await check()).toEqual(found('99.1.0-beta.1')))
+        tags = ['v99.2.0', 'v99.2.0-nightly.7', 'v99.1.0-beta.1']
+        expect(await check()).toEqual(found('99.2.0-nightly.7'))
+        await channel('beta')
+        await vi.waitFor(async () => expect(await check()).toEqual(found('99.2.0')))
+        expect(asked.some(path => path.includes('/download/v99.1.0-beta.1/beta'))).toBe(true)
+      } finally { await channel('release'); server.close() }
+    })
   })
   test('the command line client runs from any folder', async () => {
-    const bin = join(dirname(executable!), process.platform === 'darwin' ? '../Resources/bin' : 'resources/bin')
+    const bin = join(resources, 'bin')
     const [file, args] = process.platform === 'win32' ? [join(bin, 'uduck.exe'), ['--version']] as const : [join(bin, 'uduck'), ['--version']] as const
     const { stdout } = await promisify(execFile)(file, args, { cwd: home, env, timeout: 30_000 })
     expect(stdout).toMatch(/\d+\.\d+\.\d+/)

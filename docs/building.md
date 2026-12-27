@@ -77,7 +77,7 @@ If it is missing, the build does not fail, but the application cannot use the cr
 npm run dist -- -c.mac.identity=- -c.mac.hardenedRuntime=false
 ```
 
-**Updates.** Set `publish` in `electron-builder.yml` to the address of your update server. It is empty at present.
+**Updates.** The application looks for new versions among the published releases of the repository that `publish` in `electron-builder.yml` names. If you distribute a fork, enter your own repository there and in `src/shared/links.ts`; otherwise your users are offered the versions of this project.
 
 ## Releases with GitHub Actions
 
@@ -93,7 +93,7 @@ To make a release:
 
 1. Set the version in `package.json` and commit.
 2. Create and push the tag: `git tag v1.2.0`, `git push origin v1.2.0`. The workflow stops if the tag and the version differ.
-3. Check the draft release, test the packages, and publish it.
+3. Check the draft release, test the packages, and publish it. From then on, installed copies offer it as an update. Leave the files `latest*.yml` and `*.blockmap` in the release, because the updates need them.
 
 Versions such as `1.2.0-beta.1` become pre-releases.
 

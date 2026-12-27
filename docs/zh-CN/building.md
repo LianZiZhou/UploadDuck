@@ -77,7 +77,7 @@ npm install --no-save --force @napi-rs/keyring-win32-arm64-msvc
 npm run dist -- -c.mac.identity=- -c.mac.hardenedRuntime=false
 ```
 
-**更新。** 请把 `electron-builder.yml` 中的 `publish` 设为您的更新服务器地址。目前为空。
+**更新。** 应用程序在 `electron-builder.yml` 的 `publish` 所指定的仓库中，从已发布的版本里查找新版本。如果您分发自己的分支版本，请在那里和 `src/shared/links.ts` 中填写您自己的仓库，否则您的用户会收到本项目的版本。
 
 ## 用 GitHub Actions 发布
 
@@ -93,7 +93,7 @@ npm run dist -- -c.mac.identity=- -c.mac.hardenedRuntime=false
 
 1. 在 `package.json` 中设置版本并提交。
 2. 创建并推送标签：`git tag v1.2.0`、`git push origin v1.2.0`。标签与版本不一致时工作流会停止。
-3. 检查发布草稿，测试安装包，然后发布。
+3. 检查发布草稿，测试安装包，然后发布。从这时起，已安装的应用会提示这个更新。请把 `latest*.yml` 和 `*.blockmap` 文件留在发布中，更新需要它们。
 
 `1.2.0-beta.1` 这样的版本会成为预发布版本。
 

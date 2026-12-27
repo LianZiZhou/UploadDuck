@@ -363,10 +363,17 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
         overrides['updates.install'] = () => {}
         await click(find('button', 'Check Now'))
         const found = textOf(document.querySelector('[role=status]'))
+        const check = overrides['updates.check']
+        overrides['updates.check'] = () => ({ available: true, version: '9.9.9', page: 'https://example.net/v9.9.9' })
+        await click(find('button', 'Check Now'))
+        await click(find('button', 'Download'))
+        const opened = did('shell.openExternal')
+        overrides['updates.check'] = check
+        await click(find('button', 'Check Now'))
         await click(find('button', 'Install and Restart'))
-        return { none, found, installed: did('updates.install').length }
+        return { none, found, opened, installed: did('updates.install').length }
       `, { size: '740x600', params: { tab: 'update' } })
-      expect(r).toEqual({ none: 'UploadDuck is up to date.', found: 'Version 9.9.9 is available.', installed: 1 })
+      expect(r).toEqual({ none: 'UploadDuck is up to date.', found: 'Version 9.9.9 is available.', opened: [['https://example.net/v9.9.9']], installed: 1 })
     })
   })
 
@@ -393,7 +400,7 @@ describe.skipIf(!hasDisplay)('panel windows', () => {
       await click(find('[role=tab]', 'Credits'))
       const credits = textOf(document.querySelector('.about-text'))
       await key('Escape')
-      return { first: first.length > 200, second: second.includes('PYTHON SOFTWARE FOUNDATION'), credits, closed: did('window.control') }
+      return { first: first.includes('GNU AFFERO GENERAL PUBLIC LICENSE'), second: second.includes('PYTHON SOFTWARE FOUNDATION'), credits, closed: did('window.control') }
     `, { size: '480x470', params: { tab: 'licenses' } })
     expect(r).toEqual({ first: true, second: true, credits: expect.stringContaining('neither affiliated with nor endorsed by'), closed: [['close']] })
   })

@@ -212,7 +212,8 @@ async def main():
         asyncssh.stream.run_sftp_server = openssh_sftp
     if config.get('sftp', True):
         options['sftp_factory'] = Files
-    server = await asyncssh.create_server(Server, '127.0.0.1', 0, server_host_keys=host_keys, encoding=None, **options)
+    # Without `gss_host` it looks up the name of this computer at every login, which can take five seconds.
+    server = await asyncssh.create_server(Server, '127.0.0.1', 0, server_host_keys=host_keys, encoding=None, gss_host=None, **options)
     print(json.dumps({'port': server.sockets[0].getsockname()[1]}), flush=True)
     # Ends with the test process.
     await asyncio.get_running_loop().run_in_executor(None, sys.stdin.read)

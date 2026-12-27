@@ -1,14 +1,20 @@
 import { useEffect, useState } from 'react'
 import type { ShellMethods, WindowParams } from '../../../shared/api.ts'
 import { t } from '../../../shared/i18n.ts'
+import { LINKS } from '../../../shared/links.ts'
 import { Button, DialogHost, Icon, ListView, Tabs, TextBox, WindowFrame } from '../../kit/index.ts'
 import type { Column } from '../../kit/index.ts'
 import { showError } from '../shared/errors.ts'
+import ownLicense from '../../../../LICENSE'
 import licenses from './licenses.json' with { type: 'json' }
 import './about.css'
 
 type AppInfo = Awaited<ReturnType<ShellMethods['app.info']>>
-type Package = (typeof licenses.packages)[number]
+interface Package { name: string; version: string; license: string; text: string }
+const PACKAGES: Package[] = [
+  { name: 'UploadDuck', version: __VERSION__, license: 'AGPL-3.0', text: ownLicense },
+  ...licenses.packages.map(p => ({ ...p, text: licenses.texts[p.text]! })),
+]
 const TABS = ['about', 'credits', 'licenses', 'system'] as const
 type TabId = (typeof TABS)[number]
 
@@ -16,7 +22,9 @@ function AboutTab() {
   return (
     <div className="about-text">
       <p>{t('File transfer client for servers and cloud storage: FTP, SFTP, WebDAV, SMB, Amazon S3, Google Cloud Storage, Azure, Backblaze B2, OpenStack Swift, Google Drive, Dropbox, OneDrive, Box and others.')}</p>
+      <p>{t('UploadDuck is free software under the GNU Affero General Public License, version 3.')}</p>
       <p>{t('This program comes with no warranty of any kind.')}</p>
+      <p><a href={LINKS.source} onClick={e => { e.preventDefault(); window.duck.shell.call('shell.openExternal', LINKS.source).catch(showError) }}>{LINKS.source}</a></p>
     </div>
   )
 }
@@ -34,7 +42,7 @@ function CreditsTab() {
 
 function LicensesTab() {
   const key = (p: Package) => `${p.name}@${p.version}`
-  const [selected, setSelected] = useState(licenses.packages[0]!)
+  const [selected, setSelected] = useState(PACKAGES[0]!)
   const columns: Column<Package>[] = [
     { id: 'name', label: t('Package'), width: 200, render: p => p.name },
     { id: 'version', label: t('Version'), width: 70, render: p => p.version },
@@ -43,10 +51,10 @@ function LicensesTab() {
   return (
     <div className="about-licenses">
       <ListView
-        className="about-packages" rows={licenses.packages} rowKey={key} columns={columns} selection={new Set([key(selected)])}
-        onSelectionChange={keys => { const next = licenses.packages.find(p => keys.has(key(p))); if (next) setSelected(next) }}
+        className="about-packages" rows={PACKAGES} rowKey={key} columns={columns} selection={new Set([key(selected)])}
+        onSelectionChange={keys => { const next = PACKAGES.find(p => keys.has(key(p))); if (next) setSelected(next) }}
       />
-      <TextBox className="about-license" value={licenses.texts[selected.text]!} onChange={() => {}} readOnly multiline rows={9} width="100%" />
+      <TextBox className="about-license" value={selected.text} onChange={() => {}} readOnly multiline rows={9} width="100%" />
       <div>{t('The licences of Chromium and of the native parts of @napi-rs/keyring are stored in the program folder.')}</div>
     </div>
   )

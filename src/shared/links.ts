@@ -1,5 +1,9 @@
-/** Project web pages. The project has no public site yet: menu items whose link is empty are hidden. */
+const REPOSITORY = 'https://github.com/LianZiZhou/UploadDuck'
+
+/** Project web pages. */
 export const LINKS = {
-  help: '',
-  issues: '',
+  source: REPOSITORY,
+  help: `${REPOSITORY}#documentation`,
+  issues: `${REPOSITORY}/issues`,
+  releases: `${REPOSITORY}/releases`,
 }

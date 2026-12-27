@@ -260,7 +260,8 @@ export interface ShellMethods {
   'print.listing'(html: string): P<void>
   'handler.isDefault'(scheme: string): P<boolean>
   'handler.setDefault'(scheme: string, enabled: boolean): P<void>
-  'updates.check'(): P<{ available: boolean; version?: string; notes?: string }>
+  /** `page` is the place to download the new version when this copy cannot replace itself. */
+  'updates.check'(): P<{ available: boolean; version?: string; notes?: string; page?: string }>
   'updates.install'(): P<void>
 }
 export interface ShellEvents {

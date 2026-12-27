@@ -45,9 +45,11 @@ npm run dev
 
 ## Licence
 
-> **NOT DECIDED YET.** The owner of this project has not chosen a licence for UploadDuck. Until a file `LICENSE` exists, nobody has permission to use, change or distribute the code beyond what the law allows without one. Decide this before you publish the repository or a release.
+UploadDuck is free software: you may use, change and pass it on under the terms of the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0-only). If you distribute it, changed or not, or let others use a changed version over a network, you have to give them the source code under the same licence. It comes with no warranty.
 
-The licences of the included packages are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+Copyright © 2026 The UploadDuck contributors
+
+The licences of the included packages are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). Test data from other projects names its origin and licence in the files or beside them.
 
 ## Relation to Cyberduck
 

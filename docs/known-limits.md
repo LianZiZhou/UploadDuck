@@ -128,7 +128,7 @@ If the data policy of a bucket keeps only one version of a file, the gateway ref
 
 ### Installation
 
-There are no automatic updates, because no update server is configured. There is no MSI package and no package for Homebrew, Chocolatey, apt or yum, no Docker image and no GitHub Action.
+[Updates](installation.md#updates) were tested with a stand-in for GitHub up to the point where a new version is found; none was ever installed that way. The portable version, the archives and the unsigned application for macOS cannot update themselves. There is no MSI package and no package for Homebrew, Chocolatey, apt or yum, no Docker image and no GitHub Action.
 
 ## Never tried
 

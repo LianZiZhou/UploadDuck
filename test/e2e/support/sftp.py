@@ -70,7 +70,8 @@ class Files(asyncssh.SFTPServer):
 
 
 async def main():
-    server = await asyncssh.create_server(Server, '127.0.0.1', config.get('port', 0), server_host_keys=[config['hostKey']], sftp_factory=Files, encoding=None)
+    # Without `gss_host` it looks up the name of this computer at every login, which can take five seconds.
+    server = await asyncssh.create_server(Server, '127.0.0.1', config.get('port', 0), server_host_keys=[config['hostKey']], sftp_factory=Files, encoding=None, gss_host=None)
     print(server.sockets[0].getsockname()[1], flush=True)
     # Every line asks for the bytes transferred so far. Ends with the test process.
     while await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline):

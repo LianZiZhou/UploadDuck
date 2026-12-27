@@ -118,10 +118,10 @@ describe('macOS menu', () => {
   const ran: unknown[][] = []
   const build = () => macMenu({ hosts: { bookmarks: [{ ...host, nickname: 'Mirror' }, { ...host, uuid: 'w', nickname: 'Shop', labels: ['Work', 'Clients'] }], history: [host], bonjour: [] }, windows: [{ title: 'W', focused: true, focus() {} }] }, { run: (...a) => { ran.push(a) }, connect: h => { ran.push(['connect', h.uuid]) } })
   const flat = (items: MenuItemConstructorOptions[]): MenuItemConstructorOptions[] => items.flatMap(i => [i, ...flat((i.submenu ?? []) as MenuItemConstructorOptions[])])
-  test('contains every command except links that do not exist', () => {
+  test('contains every command', () => {
     const ids = new Set(flat(build()).map(i => i.id))
     const listed = MENUS.flatMap(m => m.items).filter(id => id !== '-')
-    expect(listed.filter(id => !ids.has(id)).sort()).toEqual(['bookmark.list', 'help.help', 'help.report', 'window.list'])
+    expect(listed.filter(id => !ids.has(id)).sort()).toEqual(['bookmark.list', 'window.list'])
     for (const id of ids) if (id && id.includes('.')) expect(COMMANDS.some(c => c.id === id)).toBe(true)
   })
   test('has no doubled or dangling separators and no mnemonics', () => {

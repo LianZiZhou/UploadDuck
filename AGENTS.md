@@ -1,6 +1,6 @@
 # UploadDuck: rules for everyone working on this repository
 
-UploadDuck is a cross-platform (Windows, macOS, Linux) Electron file transfer client with the complete feature set of Cyberduck 9 and the look of a 1990s Win32 application.
+UploadDuck is a cross-platform (Windows, macOS, Linux) Electron file transfer client that aims at the feature set of Cyberduck 9, with the look of a 1990s Win32 application. Licence: AGPL-3.0-only.
 
 ## Layout and ownership
 

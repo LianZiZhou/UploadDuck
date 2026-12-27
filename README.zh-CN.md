@@ -45,9 +45,11 @@ npm run dev
 
 ## 许可证
 
-> **尚未决定。** 本项目的所有者还没有为 UploadDuck 选择许可证。在 `LICENSE` 文件出现之前，除法律在没有许可证时所允许的范围外，任何人都无权使用、修改或分发这些代码。请在公开仓库或发布版本之前作出决定。
+UploadDuck 是自由软件：您可以按照 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0-only）的条款使用、修改和分发它。无论是否修改过，只要您分发它，或者让他人通过网络使用您修改过的版本，就必须以同样的许可证向他们提供源代码。本软件不提供任何担保。
 
-所含软件包的许可证见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+Copyright © 2026 The UploadDuck contributors
+
+所含软件包的许可证见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。来自其他项目的测试数据，在文件中或文件旁注明了出处和许可证。
 
 ## 与 Cyberduck 的关系
 

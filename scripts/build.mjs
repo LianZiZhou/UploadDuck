@@ -31,7 +31,7 @@ const configs = [
   { ...node, entryPoints: { ...entry('main', 'src/main/index.ts'), ...entry('engine', 'src/engine/index.ts'), ...entry('cli', 'src/cli/index.ts') } },
   // Sandboxed preload scripts must be one CommonJS file without Node built-ins.
   { ...shared, platform: 'browser', format: 'cjs', target: 'chrome140', external: ['electron'], outExtension: { '.js': '.cjs' }, outdir: out, entryPoints: { ...entry('preload', 'src/preload/index.ts') } },
-  { ...shared, platform: 'browser', format: 'iife', target: 'chrome140', outdir: `${out}/ui`, entryPoints: { index: 'src/ui/index.tsx' }, loader: { '.png': 'dataurl', '.svg': 'text', '.woff2': 'dataurl' }, jsx: 'automatic' },
+  { ...shared, platform: 'browser', format: 'iife', target: 'chrome140', outdir: `${out}/ui`, entryPoints: { index: 'src/ui/index.tsx' }, loader: { '.png': 'dataurl', '.svg': 'text', '.woff2': 'dataurl', '': 'text' }, jsx: 'automatic' },
 ].filter(c => Object.keys(c.entryPoints).length && (!uiOnly || 'index' in c.entryPoints))
 
 async function assets() {

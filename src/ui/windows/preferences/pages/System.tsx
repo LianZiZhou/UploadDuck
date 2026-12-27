@@ -68,7 +68,9 @@ export function UpdatePage() {
         <div>{t('UploadDuck {0}', __VERSION__)}</div>
         <div className="pref-row">
           <Button label={t('&Check Now')} disabled={state === 'checking' || state === 'installing'} onClick={() => { void run() }} />
-          {result?.available && <Button label={t('&Install and Restart')} default onClick={() => { void install() }} />}
+          {result?.available && (result.page
+            ? <Button label={t('&Download')} default onClick={() => { window.duck.shell.call('shell.openExternal', result.page!).catch(showError) }} />
+            : <Button label={t('&Install and Restart')} default onClick={() => { void install() }} />)}
           <span role="status">{text}</span>
         </div>
         {result?.available && result.notes && <div className="pref-notes">{result.notes}</div>}

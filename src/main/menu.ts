@@ -3,7 +3,6 @@ import type { ArchiveFormat, Host } from '../core/contracts/index.ts'
 import { COMMANDS, command, MENUS } from '../shared/commands.ts'
 import type { CommandSpec } from '../shared/commands.ts'
 import { t } from '../shared/i18n.ts'
-import { LINKS } from '../shared/links.ts'
 import { ENCODINGS } from '../ui/windows/bookmark/draft.ts'
 import { COLUMNS } from '../ui/windows/browser/columns.ts'
 
@@ -25,7 +24,6 @@ export function macMenu(state: MenuState, actions: MenuActions): MenuItemConstru
   const item = (id: string, label?: string): MenuItemConstructorOptions[] => {
     const spec = command(id)
     if (spec.platform && !spec.platform.includes('darwin')) return []
-    if ((id === 'help.help' && !LINKS.help) || (id === 'help.report' && !LINKS.issues)) return []
     if (spec.dynamic === 'bookmarks') return [...labels(), ...entries(state.hosts.bookmarks.filter(h => !h.labels?.length))]
     if (spec.dynamic === 'windows') return state.windows.map(w => ({ label: w.title, type: 'checkbox', checked: w.focused, click: w.focus }))
     const submenu = choices(spec)

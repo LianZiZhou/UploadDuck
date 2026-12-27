@@ -45,7 +45,15 @@ See [Command line](cli.md).
 
 ## Updates
 
-**Help > Check for Update** needs an update server, which has to be set when the packages are built (`publish` in `electron-builder.yml`). None is configured at present, so you have to install new versions yourself. The portable version never updates itself.
+UploadDuck looks once a day for a new version among the [releases on GitHub](https://github.com/LianZiZhou/UploadDuck/releases), and tells you when there is one. Nothing is downloaded before you ask for it. **Help > Check for Update** looks at once. In **Edit > Preferences > Update** you can switch the daily check off, and choose test versions.
+
+| Package | New version |
+| --- | --- |
+| Windows installer, AppImage, deb, rpm | **Install and Restart** downloads and installs it. |
+| Portable version, `.zip`, `.tar.gz` | **Download** opens the page of the release. Replace the files yourself. |
+| macOS | The same as the installer if the application is signed with a certificate of Apple, otherwise **Download**. |
+
+The check sends nothing about you or your servers. As with every request, GitHub sees your IP address.
 
 ## Files and folders
 

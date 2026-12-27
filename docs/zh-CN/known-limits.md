@@ -128,7 +128,7 @@ Samba 服务器上的符号链接在所有 SMB 程序看来都是普通文件夹
 
 ### 安装
 
-没有自动更新，因为还没有设置更新服务器。没有 MSI 安装包，没有 Homebrew、Chocolatey、apt 或 yum 软件包，没有 Docker 映像，也没有 GitHub Action。
+[更新](installation.md#更新)功能只用 GitHub 的替代服务器测试到找到新版本为止，还从来没有这样安装过新版本。便携版、压缩包和未签名的 macOS 应用不能自动更新。没有 MSI 安装包，没有 Homebrew、Chocolatey、apt 或 yum 软件包，没有 Docker 映像，也没有 GitHub Action。
 
 ## 从未试过
 

@@ -45,7 +45,15 @@
 
 ## 更新
 
-**帮助 > 检查更新**（Help > Check for Update）需要更新服务器，其地址必须在构建安装包时设置（`electron-builder.yml` 中的 `publish`）。目前没有设置，因此您需要自己安装新版本。便携版不会自动更新。
+UploadDuck 每天在 [GitHub 的发布页](https://github.com/LianZiZhou/UploadDuck/releases)上查找一次新版本，找到后会通知您。在您确认之前不会下载任何内容。**帮助 > 检查更新**（Help > Check for Update）会立即查找。在**编辑 > 首选项 > 更新**（Edit > Preferences > Update）中可以关闭每天的检查，也可以选择测试版本。
+
+| 安装包 | 有新版本时 |
+| --- | --- |
+| Windows 安装程序、AppImage、deb、rpm | **安装并重新启动**会下载并安装新版本。 |
+| 便携版、`.zip`、`.tar.gz` | **下载**会打开该版本的发布页，请自行替换文件。 |
+| macOS | 如果应用使用 Apple 的证书签名，与安装程序相同；否则为**下载**。 |
+
+检查时不会发送有关您或您的服务器的任何信息。与所有请求一样，GitHub 能看到您的 IP 地址。
 
 ## 文件与文件夹
 

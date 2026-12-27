@@ -5,6 +5,10 @@
   "private": true,
   "type": "module",
   "description": "Cross-platform file transfer client for servers and cloud storage with a classic Win32 look",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://github.com/LianZiZhou/UploadDuck",
+  "repository": { "type": "git", "url": "git+https://github.com/LianZiZhou/UploadDuck.git" },
+  "bugs": "https://github.com/LianZiZhou/UploadDuck/issues",
   "main": "dist/main.cjs",
   "bin": {
     "uduck": "dist/cli.cjs"
@@ -21,8 +25,8 @@
     "test:electron": "node scripts/test-electron.mjs",
     "test:e2e": "playwright test -c test/e2e/playwright.config.ts",
     "cli": "node dist/cli.cjs",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
+    "pack": "npm run build && electron-builder --dir --publish never",
+    "dist": "npm run build && electron-builder --publish never",
     "licenses": "node scripts/licenses.mjs"
   },
   "dependencies": {

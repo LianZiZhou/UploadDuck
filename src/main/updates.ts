@@ -1,12 +1,21 @@
 import { app } from 'electron'
-import { readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { AppUpdater } from 'electron-updater'
 import type { Logger, OptionReader } from '../core/contracts/index.ts'
 import { BackendError, toBackendError } from '../core/errors.ts'
+import { LINKS } from '../shared/links.ts'
+import { insecureFeed, plainText } from './update-feed.ts'
 
-export interface UpdateInfo { available: boolean; version?: string; notes?: string }
+export interface UpdateInfo {
+  available: boolean
+  version?: string
+  notes?: string
+  /** Where to download the new version, for a copy that cannot replace itself. */
+  page?: string
+}
 export interface Updates {
   check(): Promise<UpdateInfo>
   /** Downloads the update found by `check`, then quits like the user would and installs it. */
@@ -30,8 +39,7 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger,
     const config = app.isPackaged && read(join(process.resourcesPath, 'app-update.yml'))
     if (!config) return 'No update server is configured in this version.'
     // Checksums come from the same server, so they do not replace the encryption.
-    if (/^\s*url:\s*["']?http:(?!\/\/(127\.0\.0\.1|localhost)[:/])/im.test(config)) return 'The update server does not use an encrypted connection.'
-    if (process.env.PORTABLE_EXECUTABLE_DIR) return 'The portable version cannot update itself. Please download the new version.'
+    if (insecureFeed(config)) return 'The update server does not use an encrypted connection.'
     return undefined
   }
 
@@ -44,6 +52,8 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger,
       updater.logger = log
       updater.autoDownload = false
       updater.autoInstallOnAppQuit = false
+      // Otherwise it does not look for updates in the unpacked archive for Linux, and reports that there are none.
+      updater.forceDevUpdateConfig = true
     }
     const instance = updater
     const feed = prefs.getString('update.feed', 'release')
@@ -57,12 +67,17 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger,
   async function check(): Promise<UpdateInfo> {
     const instance = load()
     try {
-      const result = await instance.checkForUpdates()
+      const result = await instance.checkForUpdates().catch((e: Error & { code?: string }) => {
+        // GitHub is asked for snapshot builds only. Without any, the newest other version is offered.
+        if (instance.channel !== 'nightly' || e.code !== 'ERR_UPDATER_NO_PUBLISHED_VERSIONS') throw e
+        instance.channel = 'beta'
+        return instance.checkForUpdates()
+      })
       await writeFile(stamp, JSON.stringify({ checked: Date.now() })).catch(() => {})
       if (!result?.isUpdateAvailable) return { available: false }
       const { version, releaseNotes } = result.updateInfo
-      const notes = typeof releaseNotes === 'string' ? releaseNotes : releaseNotes?.map(n => `${n.version}\n${n.note ?? ''}`).join('\n\n')
-      return { available: true, version, ...(notes && { notes }) }
+      const notes = plainText(typeof releaseNotes === 'string' ? releaseNotes : releaseNotes?.map(n => `${n.version}\n${n.note ?? ''}`).join('\n\n') ?? '')
+      return { available: true, version, ...(notes && { notes }), ...(!await replaceable() && { page: `${LINKS.releases}/tag/v${version}` }) }
     } catch (e) { throw failure(e) }
   }
 
@@ -90,6 +105,16 @@ export function createUpdates(prefs: OptionReader, support: string, log: Logger,
       setInterval(run, HOUR)
     },
   }
+}
+
+/** Whether the updater can replace this copy: installed on Windows, signed on macOS, an AppImage or a deb or rpm package on Linux. */
+async function replaceable(): Promise<boolean> {
+  // Neither the portable version nor the archive has an uninstaller.
+  if (process.platform === 'win32') return existsSync(join(dirname(process.execPath), 'Uninstall UploadDuck.exe'))
+  // Archives are packed after the packages and may contain their marker.
+  if (process.platform === 'linux') return Boolean(process.env.APPIMAGE) || (process.execPath.startsWith('/opt/') && existsSync(join(process.resourcesPath, 'package-type')))
+  // macOS compares the signatures of both versions. An ad-hoc signature names no team.
+  return new Promise(done => execFile('/usr/bin/codesign', ['--display', '--verbose=2', process.execPath], (e, _, output) => done(!e && /^TeamIdentifier=(?!not set)/m.test(output))))
 }
 
 function read(file: string): string | undefined { try { return readFileSync(file, 'utf8') } catch { return undefined } }
