@@ -63,7 +63,10 @@ export class HttpResponse {
   readonly rawHeaders: string[]
   readonly url: URL
   readonly body: Readable
-  constructor(message: http.IncomingMessage, url: URL) {
+  /** The header `authorization` of the request, to recognise answers to a token that has been renewed since. */
+  readonly authorization: string | undefined
+  constructor(message: http.IncomingMessage, url: URL, authorization?: string) {
+    this.authorization = authorization
     this.status = message.statusCode ?? 0
     this.statusText = message.statusMessage ?? ''
     this.headers = message.headers
@@ -265,7 +268,7 @@ export class HttpClient {
       req.once('error', fail)
       req.once('response', message => {
         answer = message
-        const response = new HttpResponse(message, url)
+        const response = new HttpResponse(message, url, headers.authorization?.toString())
         this.#transcribe('response', `HTTP/${message.httpVersion} ${response.status} ${response.statusText}`, message.headers)
         message.on('error', () => { /* consumers see it through the stream */ })
         if (settled) message.resume()

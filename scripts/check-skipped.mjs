@@ -12,7 +12,10 @@ const EXPECTED = [
   { file: /^test\/main\/packaged\.test/, reason: 'runs in a step of its own after packing' },
   { file: /^test\/protocols\/smb\//, on: NOT_WINDOWS, reason: 'the servers need pywin32' },
   { file: /^test\/main\/(terminal|isolated)\.test/, group: /Windows|desktop/, on: NOT_WINDOWS, reason: 'about Windows' },
-  { file: /^test\/(cli|core|protocols\/local)\//, group: /Windows|current folder|registry|shell of this computer|in use|cannot read|damaged file/, on: NOT_WINDOWS, reason: 'about Windows' },
+  { file: /^test\/(cli|core|protocols\/local|ui)\//, group: /Windows|uduck\.exe|batch files|current folder|registry|shell of this computer|in use|cannot read|damaged file/, on: NOT_WINDOWS, reason: 'about Windows' },
+  { file: /^test\/main\/launchers\.test/, on: ['darwin'], reason: 'the packed application is tested instead' },
+  { file: /^test\/main\/shell\.test/, group: /task bar button/, on: NOT_WINDOWS, reason: 'about Windows' },
+  { file: /^test\/main\/programs\.test/, group: /mark any file as executable/, on: ['win32'], reason: 'about UNIX' },
   { file: /^test\/(core|protocols\/local)\//, group: /UNIX|folder for temporary files|permissions of a file/, on: ['win32'], reason: 'about UNIX' },
 ]
 

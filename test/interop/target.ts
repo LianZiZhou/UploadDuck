@@ -21,6 +21,8 @@ export interface Target {
   oauth?: Partial<OAuthService>
   /** The folder on this computer that `root` shows. */
   disk?: string
+  /** Waits until files that are complete would survive a crash. */
+  settled?(): Promise<void>
   /** Ends the server like a crash. */
   kill?(): Promise<void>
   /** Starts it again with the same data. */

@@ -1,7 +1,7 @@
 import { execFileSync, fork, spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,10 +16,13 @@ const MODULE = pathToFileURL(join(import.meta.dirname, '../../../src/core/prefer
 /** Keeps a file open so that nobody else can read or replace it, like a virus scanner does. Resolves when the file is locked. */
 async function lockFile(path: string, milliseconds: number): Promise<() => void> {
   const powershell = join(process.env.SystemRoot!, 'System32/WindowsPowerShell/v1.0/powershell.exe')
-  const child = spawn(powershell, ['-NoProfile', '-Command', `$f = [IO.File]::Open('${path}', 'Open', 'Read', 'None'); 'locked'; Start-Sleep -Milliseconds ${milliseconds}; $f.Close()`], { stdio: ['ignore', 'pipe', 'inherit'] })
+  const child = spawn(powershell, ['-NoProfile', '-Command', `$f = $null; while (-not $f) { try { $f = [IO.File]::Open('${path}', 'Open', 'Read', 'None') } catch { Start-Sleep -Milliseconds 20 } }; 'locked'; Start-Sleep -Milliseconds ${milliseconds}; $f.Close()`], { stdio: ['ignore', 'pipe', 'inherit'] })
   await new Promise(done => child.stdout.once('data', done))
   return () => { child.kill() }
 }
+/** Accounts besides the user that have access to a file. An administrator's files also name the system and the administrators, who can read everything. */
+const strangers = (path: string) => execFileSync(join(process.env.SystemRoot!, 'System32/icacls.exe'), [path], { encoding: 'utf8' }).split(/\r?\n/).map(line => line.replace(path, '').trim())
+  .filter(line => /:\(/.test(line) && !line.toLowerCase().includes(`\\${userInfo().username.toLowerCase()}:(f)`) && !/^(NT AUTHORITY\\SYSTEM|BUILTIN\\Administrators):\(F\)$/.test(line))
 /** Runs code in another process. */
 async function inChild(code: string, cwd = dir): Promise<void> {
   const script = join(dir, `child-${Math.random().toString(36).slice(2)}.mjs`)
@@ -47,9 +50,7 @@ describe('writeFileAtomic', () => {
     const path = join(dir, 'secret')
     await writeFileAtomic(path, 'x', { private: true })
     if (!windows) return expect(statSync(path).mode & 0o777).toBe(0o600)
-    const acl = execFileSync('icacls.exe', [path], { encoding: 'utf8' }).split(/\r?\n/).filter(line => /:\(/.test(line))
-    expect(acl).toHaveLength(1)
-    expect(acl[0]).toMatch(/:\(F\)$/)
+    expect(strangers(path)).toEqual([])
     expect(readFileSync(path, 'utf8')).toBe('x')
   })
   it.runIf(windows)('does not start a program of the current folder', async () => {
@@ -197,7 +198,7 @@ describe('jsonFile', () => {
     await writeFileAtomic(path(), '{"secret":', { private: true })
     await jsonFile<Record<string, string>>(path(), { private: true }).update(() => ({ a: '1' }))
     const copy = readdirSync(dir).find(n => n !== 'data.json')!
-    expect(execFileSync('icacls.exe', [join(dir, copy)], { encoding: 'utf8' }).split(/\r?\n/).filter(line => /:\(/.test(line))).toHaveLength(1)
+    expect(strangers(join(dir, copy))).toEqual([])
   })
   it('loses no change of several processes', async () => {
     const change = (name: string) => `const file = jsonFile(${JSON.stringify(path())}); for (let i = 0; i < 40; i++) await file.update(current => ({ ...current, ['${name}' + i]: 'x' }))`

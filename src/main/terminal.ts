@@ -79,7 +79,8 @@ function windowsTerminal(host: Host, remote: string, ssh: string[], custom: stri
     file: system32('conhost.exe'), verbatim: true,
     // cmd.exe inserts !variables! after it has parsed the line, so their content is never interpreted.
     args: [`"${system32('cmd.exe')}" /d /v:on /c "title !DUCK_TITLE!&!DUCK_COMMAND!&if errorlevel 255 pause"`],
-    env: { DUCK_TITLE: host.hostname, DUCK_COMMAND: [program, ...ssh].map(windowsQuote).join(' ') },
+    // The program is always quoted: cmd.exe takes an inserted command without quotes for one long file name.
+    env: { DUCK_TITLE: host.hostname, DUCK_COMMAND: [`"${program}"`, ...ssh.map(windowsQuote)].join(' ') },
   }
 }
 

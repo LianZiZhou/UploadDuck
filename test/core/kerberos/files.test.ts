@@ -62,7 +62,7 @@ describe('krb5.conf', () => {
     expect(configFiles(environment({ KRB5_CONFIG: '' }, { platform: 'linux' }))[0]).toBe('/etc/krb5.conf')
     expect(configFiles(environment({ KRB5_CONFIG: '', HOME: '/Users/duck' }, { platform: 'darwin' }))).toEqual(['/Users/duck/Library/Preferences/edu.mit.Kerberos', '/Library/Preferences/edu.mit.Kerberos', '/etc/krb5.conf'])
   })
-  it('ignores a configuration that another user of Windows may have left', () => {
+  it.runIf(process.platform === 'win32')('ignores a configuration that another user of Windows may have left', () => {
     const variables = { KRB5_CONFIG: '', APPDATA: 'C:\\A', ProgramData: 'C:\\P', SystemRoot: 'C:\\W', ProgramFiles: file('Programs') }
     const files = () => configFiles(environment(variables, { platform: 'win32' }))
     expect(files()).toEqual(['C:\\A\\MIT\\Kerberos5\\krb5.ini', 'C:\\W\\krb5.ini'])
@@ -132,10 +132,10 @@ describe('credential cache', () => {
     const e = environment({}, { platform: 'win32' })
     const none = await loadConfig(e)
     expect(await readCaches(none, e)).toEqual([])
-    writeFileSync(file('krb5cc_duck'), cacheFile(duck, [entry()]))
+    writeFileSync(file('krb5cc_duck'), cacheFile(duck, [entry()]), { mode: 0o600 })
     expect(await readCaches(none, e)).toHaveLength(1)
     mkdirSync(file('temp'), { recursive: true })
-    writeFileSync(file('temp/krb5cc'), cacheFile(duck, [entry()]))
+    writeFileSync(file('temp/krb5cc'), cacheFile(duck, [entry()]), { mode: 0o600 })
     expect((await readCaches(none, e))[0]!.name).toBe(`FILE:${file('temp/krb5cc').replaceAll('/', process.platform === 'win32' ? '\\' : '/')}`)
   })
   it.each<[string, boolean, number, number, number, number | undefined, string | undefined]>([

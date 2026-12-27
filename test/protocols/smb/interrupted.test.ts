@@ -51,12 +51,13 @@ else describe('smb interrupted uploads', () => {
   })
   it('has gaps only within the window after a lost connection', async () => {
     let gaps = 0
-    for (let i = 0; i < 12; i++) {
+    // It depends on the speed of the computer how much has arrived by then.
+    for (let i = 0; i < 12 || (!gaps && i < 60); i++) {
       await server.set(shuffled)
       const { session } = await open()
       const window = session.features.writeWindow!
       const writing = session.features.write!(f, source(), { size: data.length })
-      setTimeout(() => void server.interrupt('disconnect'), 40 + i * 12)
+      setTimeout(() => void server.interrupt('disconnect'), 40 + (i % 12) * 12 * (1 + Math.floor(i / 12)))
       await expect(writing).rejects.toMatchObject({ code: 'connection-lost' })
       await session.close()
       await settled()

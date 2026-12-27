@@ -29,7 +29,7 @@ describe.skipIf(!python)('uduck with an SFTP server', () => {
   it('prints permissions, size and date', async () => {
     store(`${top}/a.txt`, '12345')
     const { stdout, code } = await run(['--longlist', url(`/${top}/`)])
-    expect(stdout).toMatch(/^-rw-rw-rw- +5 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d a\.txt\n$/)
+    expect(stdout).toMatch(process.platform === 'win32' ? /^-rw-rw-rw- +5 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d a\.txt\n$/ : /^-rw-r--r-- +5 \d{4}-\d\d-\d\d \d\d:\d\d:\d\d a\.txt\n$/)
     expect(code).toBe(0)
   })
 

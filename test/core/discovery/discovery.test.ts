@@ -213,7 +213,12 @@ describe('discovery', () => {
     const browser = browseInterface(LOOPBACK, ['ftp'], { port, bind: '0.0.0.0', interfaces: () => [] }, { up: (_, service) => { seen.add(service.fqdn) }, down() {}, failed() {} }, log)
     cleanup.push(() => browser.close())
     const send = await rawSender(port)
-    await eventually(() => { for (let i = 0; i < 400; i++) send(announcement(`n${i}`, 'ftp', {})); expect(seen.size).toBe(400) })
+    // A few at a time: systems drop datagrams that arrive faster than they are read.
+    await eventually(() => {
+      const missing = Array.from({ length: 400 }, (_, i) => `n${i}`).filter(n => ![...seen].some(s => s.startsWith(`${n}.`)))
+      for (const n of missing.slice(0, 50)) send(announcement(n, 'ftp', {}))
+      expect(seen.size).toBe(400)
+    })
     for (let i = 400; i < 700; i++) send(announcement(`n${i}`, 'ftp', {}))
     await new Promise(done => setTimeout(done, 300))
     expect(seen.size).toBe(400)

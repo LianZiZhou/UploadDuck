@@ -20,6 +20,8 @@ import type { S3Session } from './session.ts'
 export interface CopyChanges { metadata?: Record<string, string>; storageClass?: string; encryption?: EncryptionSetting }
 
 const PARALLEL = 8
+/** Time for copies of parts that are running when another one fails. */
+const PATIENCE = 30_000
 const LOCK_HEADERS = ['x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold']
 const MIB = 1024 * 1024
 
@@ -119,9 +121,10 @@ async function copyParts(s: S3Session, copySource: string, from: ObjectId, to: O
     })
     await completeUpload(s, upload, parts, { ...(signal && { signal }) })
   } catch (e) {
-    // A part that arrives after the upload was aborted would stay and cost money.
-    stop.abort()
+    // A part that arrives after the upload was aborted would stay and cost money. The server goes on when only the connection ends.
+    const patience = setTimeout(() => stop.abort(), PATIENCE)
     await Promise.allSettled(running)
+    clearTimeout(patience)
     await discardUpload(s, upload)
     throw e
   }

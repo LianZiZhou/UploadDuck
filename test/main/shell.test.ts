@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { buildApp, calls, electronPath, environment, launch, ready, removeApp, startAgain } from './support/app.ts'
@@ -188,7 +189,8 @@ test('a page that crashes is loaded again once; stuck pages can be closed', asyn
   const crash = () => app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')!.webContents.forcefullyCrashRenderer() })
   const isOpen = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(w => w.getTitle() === 'Übertragungen'))
   void transfers
-  const loaded = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')?.webContents.executeJavaScript('document.body.dataset.ready ?? ""').catch(() => ''))
+  // A script that was sent to an ending page is never answered.
+  const loaded = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().filter(w => w.getTitle() === 'Übertragungen').map(w => Promise.race([w.webContents.executeJavaScript('document.body.dataset.ready ?? ""').catch(() => ''), new Promise(done => setTimeout(done, 500, ''))]))[0])
   await crash()
   await vi.waitFor(async () => expect(await loaded()).toMatch(/^transfers-/), 5000)
   await crash()
@@ -209,15 +211,20 @@ test('a page that crashes is loaded again once; stuck pages can be closed', asyn
 
 test('platform services for the engine', async () => {
   const secret = 'pässwörd'
-  const cipher = await control(page, 'platform', 'encrypt', secret) as string
-  expect(Buffer.from(cipher, 'base64').includes(secret)).toBe(false)
-  expect(await control(page, 'platform', 'decrypt', cipher)).toBe(secret)
+  const { value: cipher, error } = await attempt(page, 'engine', 'browser.command', 'x', JSON.stringify(['platform', 'encrypt', secret]), {}) as { value: string; error?: unknown }
+  // Linux needs a keyring, which a computer without a desktop does not have.
+  if (error && process.platform === 'linux') expect(error).toMatchObject({ code: 'unsupported' })
+  else {
+    expect(error).toBeUndefined()
+    expect(Buffer.from(cipher, 'base64').includes(secret)).toBe(false)
+    expect(await control(page, 'platform', 'decrypt', cipher)).toBe(secret)
+  }
   expect(await control(page, 'platform', 'resolveSystemProxy', 'http://127.0.0.1/')).toBe('DIRECT')
   await control(page, 'platform', 'setProgress', 0.5, 2)
   await control(page, 'platform', 'setProgress', undefined, 0)
   await control(page, 'platform', 'openExternal', `https://login.example.net/authorize?redirect_uri=${encodeURIComponent('x-uploadduck-action:oauth')}`)
-  await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.pdf').replaceAll('\\', '/')}`)
-  await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.exe').replaceAll('\\', '/')}`)
+  await control(page, 'platform', 'openExternal', pathToFileURL(join(home, 'a.pdf')).href)
+  await control(page, 'platform', 'openExternal', pathToFileURL(join(home, 'a.exe')).href)
   // Only recorded: the trash belongs to the person at the computer.
   await control(page, 'platform', 'trash', join(home, 'report.txt'))
   const refused = async (path: string) => (await attempt(page, 'engine', 'browser.command', 'x', JSON.stringify(['platform', 'trash', path]), {})).error?.code

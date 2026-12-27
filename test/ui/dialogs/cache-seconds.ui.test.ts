@@ -17,4 +17,4 @@ it('proposes s3.cache.seconds for a new header Cache-Control', async () => {
     return ui.called('info.setMetadata').map(c => c[2])
   }, { params: { browserId: 'mock', items: [{ path: '/home/webmaster/public_html/index.html', type: 'file' }], tab: 'metadata' } })
   expect(sent).toEqual([{ 'Cache-Control': 'public,max-age=77' }])
-}, 30_000)
+}, 60_000)

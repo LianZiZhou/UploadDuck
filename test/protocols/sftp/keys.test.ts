@@ -78,8 +78,10 @@ describe.skipIf(!keygen)('keys written by ssh-keygen', () => {
   const types: [string, string[]][] = [['rsa', ['-t', 'rsa', '-b', '2048']], ['ed25519', ['-t', 'ed25519']], ['ecdsa256', ['-t', 'ecdsa', '-b', '256']], ['ecdsa384', ['-t', 'ecdsa', '-b', '384']], ['ecdsa521', ['-t', 'ecdsa', '-b', '521']]]
   const formats: [string, string[]][] = [['OpenSSH', []], ['PEM', ['-m', 'PEM']], ['PKCS8', ['-m', 'PKCS8']]]
   for (const [type, typeArgs] of types) for (const [format, formatArgs] of formats) for (const passphrase of ['', 'secret ü']) {
-    it(`${type} ${format}${passphrase && ' encrypted'}`, () => {
-      const path = generate(`${type}-${format}-${passphrase.length}`, ...typeArgs, ...formatArgs, '-N', passphrase)
+    it(`${type} ${format}${passphrase && ' encrypted'}`, t => {
+      let path: string
+      // The ssh-keygen of macOS writes Ed25519 keys in its own format only.
+      try { path = generate(`${type}-${format}-${passphrase.length}`, ...typeArgs, ...formatArgs, '-N', passphrase) } catch (e) { if (/error in libcrypto/.test(String(e))) return t.skip(); throw e }
       const file = parsePrivateKey(read(path))!
       const publicKey = parsePublicKey(read(path + '.pub'))!
       expect(file.encrypted).toBe(passphrase !== '')

@@ -32,7 +32,7 @@ describe('answers', () => {
       }
       let listings = 0
       const t = await h.run({ kind, roots: roots(h) })
-      expect([kind, asked, t.state, t.files.skipped]).toEqual([kind, [['2'], ['3']], 'complete', 1])
+      expect([kind, asked.sort(), t.state, t.files.skipped]).toEqual([kind, [['2'], ['3']], 'complete', 1])
       expect(kind === 'download' ? tree(h.local('data')) : remoteTree(h.server, '/data')).toEqual({ 1: 'new', 2: 'theirs', 3: 'new' })
     }
   })

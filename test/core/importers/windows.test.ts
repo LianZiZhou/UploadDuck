@@ -161,7 +161,8 @@ describe('PuTTY', () => {
 describe('Total Commander', () => {
   const ini = lines('[General]', 'LogFile=x', '[default]', 'pasvmode=1', '[connections]', '1=Site1', '2=Work\\Site2', '[Site1]', 'host=ftp.site1.com:2121', 'username=test', 'password=00112233445566778899aabbccddeeff',
     'directory=/pub/subdir', 'localdir=c:\\local', 'pasvmode=0', '[Work\\Site2]', 'host=ftps://secure.example.com', 'anonymous=1', 'password=!', 'pasvmode=1')
-  it('reads the location from the registry', async () => {
+  // The path in the registry contains the separators of Windows.
+  it.runIf(process.platform === 'win32')('reads the location from the registry', async () => {
     const machine = await fakeMachine(lines('Windows Registry Editor Version 5.00', `[${HKCU}\\Ghisler\\Total Commander]`, '"FtpIniName"="%APPDATA%\\\\custom\\\\my_ftp.ini"'))
     await machine.file('AppData/Roaming/custom/my_ftp.ini', ini)
     expect(await machine.importer('totalcommander').locate()).toMatch(/my_ftp\.ini$/)

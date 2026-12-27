@@ -277,7 +277,7 @@ describe('safety of local files', () => {
 
 /** Lets reading and, on Windows, deleting fail until the returned function is called. */
 function lockFile(path: string): () => void {
-  if (!WINDOWS) { chmodSync(path, 0); return () => { chmodSync(path, 0o600) } }
+  if (!WINDOWS) { chmodSync(path, 0); return () => { if (existsSync(path)) chmodSync(path, 0o600) } }
   const EXCLUSIVE = 0x10000000 // UV_FS_O_EXLOCK: nobody else may open the file
   const lock = openSync(path, constants.O_RDWR | EXCLUSIVE)
   return () => closeSync(lock)

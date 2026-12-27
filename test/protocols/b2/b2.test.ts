@@ -67,7 +67,7 @@ describe('b2', () => {
       server.calls.length = 0
       const results = await Promise.all(Array.from({ length: 5 }, () => session.features.stat(file(`${base}/a.txt`))))
       expect(results.every(r => r.attributes.size === 1)).toBe(true)
-      expect(server.count('b2_authorize_account')).toBeLessThan(3)
+      expect(server.count('b2_authorize_account')).toBe(1)
       server.expireTokens()
       expect(await text(session, file(`${base}/a.txt`))).toBe('a')
       await session.close()
@@ -348,7 +348,7 @@ describe('b2', () => {
       const put = (n: number) => f.write!(file(`${base}/${n}`), bufferStream(randomBytes(200_000)), { size: 200_000 })
       for (let n = 0; n < 3; n++) await put(n)
       expect(server.count('b2_get_upload_url')).toBe(1)
-      server.latency = 50
+      server.latency = 500
       await Promise.all(Array.from({ length: 6 }, (_, n) => put(n)))
       expect(server.peak).toBe(6)
       expect(server.count('b2_get_upload_url')).toBe(6)

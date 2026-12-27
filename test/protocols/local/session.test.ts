@@ -285,7 +285,7 @@ describe('local disk', () => {
     })
     it('lists the system drive although some of its files are locked', async () => {
       const items = await listAll(s, folder('/C:'))
-      expect(items.find(i => i.name === 'pagefile.sys' || i.name === 'swapfile.sys')).toMatchObject({ type: 'file', attributes: { hidden: true } })
+      if (existsSync('C:\\pagefile.sys')) expect(items.find(i => i.name === 'pagefile.sys')).toMatchObject({ type: 'file', attributes: { hidden: true } })
       expect(items.find(i => i.name === 'Documents and Settings')).toMatchObject({ type: 'symlink', linkTarget: '/C:/Users', attributes: { hidden: true } })
     })
     it('knows hidden and read-only files', async () => {

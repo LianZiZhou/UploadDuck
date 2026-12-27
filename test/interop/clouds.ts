@@ -40,6 +40,7 @@ export async function startAzurite(): Promise<Target> {
     protocol: 'azure', vendor: 'azurite', root: '/uploadduck', host: { port },
     // Published by Microsoft for the emulator.
     credentials: { username: 'devstoreaccount1', password: 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==' },
-    kill: service.kill, start: service.start, close: service.close,
+    // It saves its index every five seconds.
+    settled: () => new Promise(done => setTimeout(done, 6000)), kill: service.kill, start: service.start, close: service.close,
   }
 }

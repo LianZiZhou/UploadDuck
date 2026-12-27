@@ -28,7 +28,8 @@ export function fileTarget(path: string): OpenTarget {
   }
 }
 
-function localPath(url: string): string | undefined { try { return fileURLToPath(url) } catch { return undefined } }
+/** An address without a path names nothing, although UNIX reads the whole disk into it. */
+function localPath(url: string): string | undefined { try { return /^file:\/*$/i.test(url) ? undefined : fileURLToPath(url) } catch { return undefined } }
 
 /** Reads the command line without the executable. Switches and arguments that name nothing are ignored. */
 export function argumentTargets(args: string[], cwd: string, oauthSchemes: ReadonlySet<string>): OpenTarget[] {

@@ -36,6 +36,11 @@ describe.skipIf(!available || !opensshSftpServer || !posixShell)('SFTP operation
       'with zipfile.ZipFile(target, "x") as z:', '  for n in names:', '    add(z, n)', '    for folder, _, files in os.walk(n):', '      for f in files: add(z, os.path.join(folder, f))',
     ].join('\n'))
     writeFileSync(local('.tools/zip'), `#!/bin/sh\nflags=$1; target=$2; shift 2\ncommand -v cygpath >/dev/null && target=$(cygpath -m "$target")\nexec '${posixPath(python!)}' '${local('.tools/zip.py').replaceAll('\\', '/')}' "$flags" "$target" "$@"\n`, { mode: 0o755 })
+    // The Git for Windows on the machines of GitHub lacks `unzip` as well.
+    if (process.platform === 'win32' && !existsSync('C:\\Program Files\\Git\\usr\\bin\\unzip.exe')) {
+      writeFileSync(local('.tools/unzip.py'), ['import re, sys, zipfile', 'flags, archive = sys.argv[1:]', 'assert flags == "-oq"', 'zipfile.ZipFile(re.sub(r"\\[(.)\\]", r"\\1", archive)).extractall(".")'].join('\n'))
+      writeFileSync(local('.tools/unzip'), `#!/bin/sh\nexec '${posixPath(python!)}' '${local('.tools/unzip.py').replaceAll('\\', '/')}' "$@"\n`, { mode: 0o755 })
+    }
     server = await startServer({ root: temporary.path, tools: local('.tools'), sftpServer: opensshSftpServer, shell: posixShell, options: { server_version: 'OpenSSH_10.2' } })
     ;({ session, context } = await connect(server.port))
   })

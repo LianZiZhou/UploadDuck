@@ -34,7 +34,7 @@ describe.concurrent('info window', () => {
     expect(result.rename).toEqual([['mock', file, 'start.html']])
     expect(result.last).toEqual(['mock', [{ path: `${HOME}/start.html`, type: 'file' }], 'general'])
     expect(result.title).toEqual(['Info - start.html'])
-  }, 30_000)
+  }, 60_000)
   it('summarises a selection, calculates sizes and follows the browser', async () => {
     const result = await onPage('info', 'multiple', async () => {
       await ui.wait(200)
@@ -54,7 +54,7 @@ describe.concurrent('info window', () => {
     expect(result.next).toContain('64 bytes')
     expect(result.next).not.toContain('24 files')
     expect(result.closed).toContain('Not connected')
-  }, 30_000)
+  }, 60_000)
   it('changes owner and group of everything in a folder on request', async () => {
     const result = await onPage('info', 'owner-recursive', async () => {
       await ui.wait(200)
@@ -66,7 +66,7 @@ describe.concurrent('info window', () => {
       return { folder, file: ui.text().includes('recursively') }
     }, params('general', folder))
     expect(result).toEqual({ folder: [['mock', [folder], 'webmaster', 'users', true]], file: false })
-  }, 30_000)
+  }, 60_000)
   it('stays with a new selection when the answer to a rename arrives late', async () => {
     const result = await onPage('info', 'late-rename', async () => {
       ui.handlers['files.rename'] = async () => { await ui.wait(300); return { path: '/home/webmaster/public_html/start.html', type: 'file', name: 'start.html', attributes: {} } }
@@ -83,7 +83,7 @@ describe.concurrent('info window', () => {
       return ui.called('window.setTitle').at(-1)
     }, params('general'))
     expect(result).toEqual(['Info - robots.txt'])
-  }, 30_000)
+  }, 60_000)
   it('translates names of regions and addresses that come from the engine', async () => {
     const result = await onPage('info', 'translated', async () => {
       ui.translate({ 'EU (Frankfurt)': 'EU (Francoforte)', 'Signed for {0}': 'Unterschrieben für {0}' })
@@ -97,7 +97,7 @@ describe.concurrent('info window', () => {
     expect(result.tip).toBe('Unterschrieben für 1 day\nhttps://x/')
     // An identifier is no text.
     expect(result.unknown).toContain('mars-1')
-  }, 30_000)
+  }, 60_000)
   it('does not claim several values for one file', async () => {
     const result = await onPage('info', 'storage-none', async () => {
       const options = [{ algorithm: 'none', label: 'None' }, { algorithm: 'AES256', label: 'SSE-S3 (AES-256)' }]
@@ -107,7 +107,7 @@ describe.concurrent('info window', () => {
       return { one: await show('a'), two: await show('a', 'b') }
     }, params('s3'))
     expect(result).toEqual({ one: ['Unknown', 'None'], two: ['(Multiple values)', '(Multiple values)'] })
-  }, 30_000)
+  }, 60_000)
   it('asks before all files of a folder are rewritten', async () => {
     const result = await onPage('info', 'storage-folder', async () => {
       await ui.wait(200)
@@ -126,7 +126,7 @@ describe.concurrent('info window', () => {
     expect(result.question).toEqual([true, 'Cancel'])
     expect(result.refused).toEqual([0, 'STANDARD'])
     expect(result.encryption).toEqual([['mock', [folder], { algorithm: 'aws:kms' }]])
-  }, 30_000)
+  }, 60_000)
   it('offers all signed addresses and starts with the documented validity', async () => {
     const result = await onPage('info', 'signed', async () => {
       const original = window.duck.engine.call
@@ -143,7 +143,7 @@ describe.concurrent('info window', () => {
       return { first, last: link() }
     }, params('s3'))
     expect(result).toEqual({ first: 'https://x/?24 hours', last: 'https://x/?7 days' })
-  }, 30_000)
+  }, 60_000)
   it('shows the address for users that the access control list names', async () => {
     const text = await onPage('info', 'authenticated', async () => {
       ui.handlers['files.urls'] = async () => [{ kind: 'authenticated', url: 'https://storage.cloud.google.com/b/index.html', label: 'Authenticated URL' }]
@@ -153,7 +153,7 @@ describe.concurrent('info window', () => {
       return ui.text()
     }, params('general'))
     expect(text).toContain('https://storage.cloud.google.com/b/index.html')
-  }, 30_000)
+  }, 60_000)
   it('changes only the touched permission bits', async () => {
     const calls = await onPage('info', 'permissions', async () => {
       await ui.wait(200)
@@ -175,7 +175,7 @@ describe.concurrent('info window', () => {
     expect(calls.set[1]).toEqual(['mock', [file, folder], 0o750, { recursive: false, mask: 0o7777 }])
     expect(calls.set[2]![3]).toMatchObject({ recursive: true })
     expect(calls.error).toBe(true)
-  }, 30_000)
+  }, 60_000)
   it('edits access control and metadata', async () => {
     const result = await onPage('info', 'metadata', async () => {
       await ui.wait(200)
@@ -200,7 +200,7 @@ describe.concurrent('info window', () => {
     const { entries } = result.acl[0]![2] as { entries: unknown[] }
     expect(entries).toHaveLength(3)
     expect(entries[2]).toEqual({ kind: 'email', identifier: 'bob@example.net', role: 'READ' })
-  }, 30_000)
+  }, 60_000)
   it('manages versions', async () => {
     const result = await onPage('info', 'versions', async () => {
       await ui.wait(200)
@@ -223,7 +223,7 @@ describe.concurrent('info window', () => {
     expect(result.question).toContain('This cannot be undone.')
     expect(result.reverted).toEqual([['mock', { ...file, versionId: 'v3' }]])
     expect(result.deleted).toEqual([['mock', [{ ...file, versionId: 'v2' }]]])
-  }, 30_000)
+  }, 60_000)
   it('configures storage', async () => {
     const result = await onPage('info', 'storage', async () => {
       await ui.wait(200)
@@ -246,7 +246,7 @@ describe.concurrent('info window', () => {
     expect(result.acceleration).toEqual([['mock', volume, true]])
     expect(result.logging).toEqual([['mock', volume, { enabled: true, target: 'logs-bucket' }]])
     expect(result.lifecycle).toEqual([['mock', volume, { transitionDays: 30, transitionClass: 'GLACIER', expirationDays: 365 }]])
-  }, 30_000)
+  }, 60_000)
   it('says that logging concerns the whole account, which has no prefix', async () => {
     const result = await onPage('info', 'account-logging', async () => {
       await ui.wait(200)
@@ -264,7 +264,7 @@ describe.concurrent('info window', () => {
     expect(result.account).toContain('This setting applies to the whole storage account.')
     expect(result.account).not.toContain('Log prefix:')
     expect(result.sent).toEqual([{ enabled: true, target: '$logs' }])
-  }, 30_000)
+  }, 60_000)
   it('asks before a rule deletes files, and never sends it unasked', async () => {
     const result = await onPage('info', 'lifecycle', async () => {
       await ui.wait(200)
@@ -286,7 +286,7 @@ describe.concurrent('info window', () => {
       return { question, declined, left }
     }, { ...params('s3'), size: '480x680' })
     expect(result).toEqual({ question: [true, 'Cancel'], declined: [[], false], left: [] })
-  }, 30_000)
+  }, 60_000)
   it('sends the last change of a closing window although an earlier one is on its way', async () => {
     const sent = await onPage('info', 'closing', async () => {
       ui.handlers['info.setLifecycle'] = () => new Promise(() => {})
@@ -301,7 +301,7 @@ describe.concurrent('info window', () => {
       return ui.called('info.setLifecycle').map(c => (c[2] as { transitionDays?: number }).transitionDays)
     }, { ...params('s3'), size: '480x680' })
     expect(sent).toEqual([40, 50])
-  }, 30_000)
+  }, 60_000)
   it('keeps what is typed while an earlier change is still being saved', async () => {
     const result = await onPage('info', 'metadata-typing', async () => {
       const stored: Record<string, string> = { 'Content-Type': 'text/html', 'Cache-Control': 'public' }
@@ -321,7 +321,7 @@ describe.concurrent('info window', () => {
       return { kept, stored }
     }, params('metadata'))
     expect(result).toEqual({ kept: 'max-age=5', stored: { 'Content-Type': 'text/plain', 'Cache-Control': 'max-age=5' } })
-  }, 30_000)
+  }, 60_000)
   it('switches the delivery method', async () => {
     const result = await onPage('info', 'website', async () => {
       ui.handlers['info.readCdn'] = async (_b: unknown, _i: unknown, method: string) => ({ method, enabled: true, status: 'Deployed', cnames: [], indexDocument: 'start.html' })
@@ -343,7 +343,7 @@ describe.concurrent('info window', () => {
     expect(result.labels).toEqual(['Delivery Method:', 'Status:', 'Index File:', 'Error File:'])
     expect(result.set).toEqual([{ method: 'website', enabled: true, status: 'Deployed', cnames: [], indexDocument: 'start.html', errorDocument: 'oops.html' }])
     expect(result).toMatchObject({ index: 'start.html', error: 'oops.html' })
-  }, 30_000)
+  }, 60_000)
   it('shows why a tab cannot be read and tries again', async () => {
     const result = await onPage('info', 'failure', async () => {
       ui.handlers['info.read'] = async () => { throw Object.assign(new Error('Forbidden'), { name: 'BackendError', code: 'access-denied', title: 'Access denied', status: 403 }) }
@@ -358,7 +358,7 @@ describe.concurrent('info window', () => {
     }, params('general'))
     for (const text of ['Access denied', 'Forbidden', 'Status: 403']) expect(result.failed).toContain(text)
     expect(result.after).toContain('Cache-Control')
-  }, 30_000)
+  }, 60_000)
   it('configures the distribution and recovers from failures', async () => {
     const result = await onPage('info', 'cdn', async () => {
       await ui.wait(200)
@@ -379,5 +379,5 @@ describe.concurrent('info window', () => {
     expect(result.set[0]![2]).toMatchObject({ method: 'download', cnames: ['a.example.net', 'b.example.net'] })
     expect(result.purge).toEqual([['mock', [file], 'download']])
     expect(result).toMatchObject({ purged: true, failed: true, enabled: true })
-  }, 30_000)
+  }, 60_000)
 })

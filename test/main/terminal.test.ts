@@ -20,7 +20,8 @@ const NASTY = [
   '/plain', '/with space', "/it's", '/a"b', '/a\\', '/a\\"b', '/%PATH%', '/!DUCK_TITLE!', '/^caret^', '/$(touch x)`id`$HOME', '/a;b', '/-n', '/鸭子 é',
   `/x" & echo y> "${marker}" & "`, `/x & echo y> ${marker}`, `/x' ; echo y > '${marker.replaceAll('\\', '/')}' ; '`, `/x| echo y> ${marker}`,
 ]
-const sh = ['C:/Program Files/Git/bin/sh.exe', '/bin/sh'].find(f => existsSync(f))
+/** Not the `sh` of Debian and Ubuntu, which does not let anybody replace `exec`. */
+const sh = ['C:/Program Files/Git/bin/sh.exe', '/bin/bash', '/bin/sh'].find(f => existsSync(f))
 /** What the remote shell makes of its command line; `$SHELL` prints the folder instead of starting. */
 const remoteFolder = (command: string) => execFileSync(sh!, ['-c', `cd() { printf %s "$1"; }; exec() { :; }; ${command}`], { encoding: 'utf8' })
 
@@ -29,8 +30,9 @@ describe.runIf(process.platform === 'win32')('Windows', () => {
   /** Runs the command in a console without a window, with the stand-in in place of ssh.exe. */
   async function run(c: TerminalCommand): Promise<string[]> {
     // Like ssh.exe a program for the console. Electron is none: cmd.exe does not wait for it.
-    const program = [process.versions.electron ? 'node.exe' : process.execPath, echo].map(windowsQuote).join(' ')
-    const env = { ...process.env, ...c.env, DUCK_COMMAND: c.env!.DUCK_COMMAND!.replace(/^\S+/, () => program) }
+    const program = process.versions.electron ? 'node.exe' : process.execPath
+    // Quoted only if the original is, because cmd.exe needs that.
+    const env = { ...process.env, ...c.env, DUCK_COMMAND: c.env!.DUCK_COMMAND!.replace(/^(?:(")[^"]*"|\S+)/, (_, quote = '') => `${quote}${program}${quote} ${windowsQuote(echo)}`) }
     expect(c.verbatim).toBe(true)
     // The console ends early when its input does, so that stays open.
     const child = spawn(c.file, [`--headless ${c.args[0]}`], { env, windowsVerbatimArguments: true, stdio: ['pipe', 'ignore', 'ignore'], timeout: 15_000 })

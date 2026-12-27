@@ -50,8 +50,8 @@ describe.skipIf(!canBuild)('tickets in the memory of MIT Kerberos for Windows', 
     expect(more).toEqual([])
     expect(klist).toEqual(['klist', programs.folder, ''])
     expect(kcpytkt).toEqual(['kcpytkt', programs.folder, expect.any(String), '-c', 'API:Initial default ccache', expect.stringContaining(`FILE:${temporary}`), 'krbtgt/QUACK.TEST@QUACK.TEST'])
-    // Nothing inherited, and full access for one account only.
-    expect(kcpytkt![2]).toMatch(/^D:P(AI)?\(A;OICI;FA;;;S-1-5-21-[\d-]+\)$/)
+    // Nothing inherited, and full access for one account only. `LA` is the first administrator, as whom GitHub runs tests.
+    expect(kcpytkt![2]).toMatch(/^D:P(AI)?\(A;OICI;FA;;;(S-1-5-21-[\d-]+|LA)\)$/)
     expect(readdirSync(temporary)).toEqual([])
   })
   it('asks once for logins at the same time or shortly after each other, but again for a new ticket', async () => {

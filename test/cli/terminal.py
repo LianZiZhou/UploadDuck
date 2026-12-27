@@ -49,6 +49,8 @@ if os.name == "nt":
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
 
+    # Programs inherit whether Ctrl+C is ignored, and GitHub starts everything that way.
+    k.SetConsoleCtrlHandler(None, False)
     in_read, in_write, out_read, out_write, console = (w.HANDLE() for _ in range(5))
     check(k.CreatePipe(ctypes.byref(in_read), ctypes.byref(in_write), None, 0))
     check(k.CreatePipe(ctypes.byref(out_read), ctypes.byref(out_write), None, 0))

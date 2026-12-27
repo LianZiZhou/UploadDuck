@@ -82,7 +82,8 @@ export class B2Client {
     this.#bodies.set(response, body)
     const code = parseError(body)?.code
     if (code !== 'expired_auth_token' && code !== 'bad_auth_token') return false
-    // Parallel requests share one renewal.
+    // Parallel requests share one renewal, also those whose refusal arrives after it.
+    if (response.authorization !== this.authorization.token) return true
     await (this.#renewal ??= this.#renew().finally(() => { this.#renewal = undefined }))
     return true
   }

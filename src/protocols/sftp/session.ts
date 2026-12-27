@@ -331,10 +331,18 @@ export class SftpSession extends BaseSession {
     const same = await this.#isSameFile(sftp, source.path, target.path, o)
     const existing = same ? undefined : await this.#exists(sftp, target.path, o)
     if (existing && !options.overwrite) throw this.#conflict(target.path)
-    if (same && sftp.extensions.has(POSIX_RENAME)) await this.#posixRename(sftp, from, to, o)
+    if (same) await this.#respell(sftp, from, to, target.path, o)
     else if (existing) await this.#replace(sftp, from, to, target.path, existing, o)
     else await sftp.rename(from, to, o)
     return this.#stat(sftp, target.path, signalOf(options))
+  }
+  /** Another spelling of the same name, on a server that ignores case. Some of them take the file itself for an obstacle. */
+  async #respell(sftp: SftpClient, from: Buffer, to: Buffer, path: string, options: RequestOptions): Promise<void> {
+    if (sftp.extensions.has(POSIX_RENAME)) return this.#posixRename(sftp, from, to, options)
+    try { return await sftp.rename(from, to, options) } catch (e) { if (options.signal?.aborted || toBackendError(e).code !== 'conflict') throw e }
+    const { signal: _, ...o } = options, aside = this.#path('RENAME', temporaryName(path))
+    await sftp.rename(from, aside, o)
+    try { await sftp.rename(aside, to, o) } catch (e) { await sftp.rename(aside, from, o); throw e }
   }
   #posixRename(sftp: SftpClient, from: Buffer, to: Buffer, options: RequestOptions): Promise<void> { return sftp.extendedStatus(POSIX_RENAME, [string(from), string(to)], options) }
 

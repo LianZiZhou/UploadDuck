@@ -221,7 +221,8 @@ describe('continuing a transfer', () => {
       const h = start({ size: 1, prompter: { failed: async () => 'cancel' } })
       let broken = true
       for (const n of ['1', '2', '3']) if (kind === 'download') h.server.put(`/data/${n}`, n); else put(h.local('data', n), n)
-      h.server.before = (op, path) => { if (broken && path === '/data/3' && (op === 'read' || op === 'write')) throw new BackendError('access-denied') }
+      // Late enough for the other files to be complete.
+      h.server.before = async (op, path) => { if (broken && path === '/data/3' && (op === 'read' || op === 'write')) { await new Promise(done => setTimeout(done, 300)); throw new BackendError('access-denied') } }
       const t = await h.run({ kind, exists: 'overwrite', roots: [{ remote: { path: '/data', type: 'directory' }, local: h.local('data') }] })
       expect(t).toMatchObject({ state: 'failed', files: { done: 2 } })
       const { rmSync } = await import('node:fs')

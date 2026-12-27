@@ -68,12 +68,15 @@ export function downloadStream(transfer: Transfer, o: DownloadOptions): Readable
   socket.pause()
   socket.once('error', fail)
   socket.once('close', () => fail(new BackendError('connection-lost', 'The data connection was closed')))
-  socket.once('end', () => {
+  const onEnd = () => {
     if (settled) return
     settle()
     transfer.finish().then(() => { o.release(); stream.push(null) }, e => { o.release(); stream.destroy(e) })
-  })
-  if (socket.destroyed) fail(new BackendError('connection-lost', 'The data connection was closed'))
+  }
+  socket.once('end', onEnd)
+  // Without contents the data connection may have ended before the server announced it on the control connection.
+  if (socket.readableEnded) onEnd()
+  else if (socket.destroyed) fail(new BackendError('connection-lost', 'The data connection was closed'))
   o.signal?.addEventListener('abort', onAbort, { once: true })
   return stream
 }

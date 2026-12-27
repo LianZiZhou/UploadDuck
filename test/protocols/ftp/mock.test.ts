@@ -253,6 +253,18 @@ describe('transfers', () => {
     const { session } = await start({ RETR: (_, c) => { c.reply('125 Data connection open.'); return c.send('x') } })
     expect((await readAll(await session.features.read(file('/a')))).toString()).toBe('x')
   })
+  it.each([0, 60])('accepts that the data connection of an empty file or folder is closed before the first reply (%i ms)', async wait => {
+    const early = async (_: string, c: MockClient) => {
+      const data = await c.data(), closed = once(data, 'close')
+      data.resume().end()
+      await closed
+      await new Promise(done => setTimeout(done, wait))
+      return ['150 Here it comes.', '226 Done.']
+    }
+    const { session } = await start({ RETR: early, LIST: early })
+    expect((await readAll(await session.features.read(file('/empty')))).length).toBe(0)
+    expect(await listAll(session, folder('/'))).toEqual([])
+  })
   it('accepts servers that skip the preliminary reply', async () => {
     const { session } = await start({ RETR: async (_, c) => { (await c.data()).end(); return '226 Empty file.' } })
     expect(await readAll(await session.features.read(file('/a')))).toHaveLength(0)

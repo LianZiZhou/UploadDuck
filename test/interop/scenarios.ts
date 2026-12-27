@@ -96,7 +96,8 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
 
     it('keeps unusual names of files and folders', async () => {
       await using(target, async session => {
-        const names = NAMES.filter(n => !limits.names?.includes(n))
+        // For macOS both spellings of an accent are the same name.
+        const names = NAMES.filter(n => !limits.names?.includes(n) && !(target.disk && process.platform === 'darwin' && n !== n.normalize('NFC')))
         const dir = await mkdir(session, at('i names #1 +%25 \u00e9'))
         const problems: Record<string, string> = {}
         await each(names, session.concurrent ? 4 : 1, async n => {
@@ -219,6 +220,7 @@ export function interop(name: string, start: () => Promise<Target>, limits: Limi
           const remote = file(at(`i-restart-${kind}.bin`))
           if (kind === 'upload') await pipeline(data.open(), createWriteStream(local))
           else await using(target, session => session.features.write!(remote, data.open(), { size: data.size }))
+          await target.settled?.()
           const { id } = await queue.add({ kind, roots: [{ remote, local }] })
           await queue.reached(id, data.size / 3)
           await target.kill()

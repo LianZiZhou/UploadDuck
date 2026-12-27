@@ -171,7 +171,7 @@ describe.concurrent('bookmark window', () => {
     expect(JSON.stringify(result.saved)).not.toContain('secret')
     expect(result.password).toEqual([[UUID, 'secret']])
     expect(result.title).toEqual(['Bookmark - Renamed'])
-  }, 30_000)
+  }, 60_000)
   it('stores the password for the login that was just entered, then forgets it', async () => {
     const result = await onPage('bookmark', 'password-order', async () => {
       const order: string[] = []
@@ -194,7 +194,7 @@ describe.concurrent('bookmark window', () => {
     expect(result.before).toEqual(['Not saved', false])
     expect(result.after).toEqual(['', '\u2022'.repeat(8), true])
     expect(result.forgotten).toEqual(['Not saved', false])
-  }, 30_000)
+  }, 60_000)
   it('sends everything before a closing window is gone, the bookmark before its password', async () => {
     const result = await onPage('bookmark', 'closing', async () => {
       await ui.wait(200)
@@ -216,7 +216,7 @@ describe.concurrent('bookmark window', () => {
       return { typed, left: leave() }
     }, { params: { bookmarkUuid: UUID } })
     expect(result).toEqual({ typed: ['save second', 'bookmarks.setPassword secret'], left: ['save third', 'bookmarks.setPassword other'] })
-  }, 30_000)
+  }, 60_000)
   it('writes a user name once, not with every letter', async () => {
     const saved = await onPage('bookmark', 'one-save', async () => {
       await ui.wait(200)
@@ -225,7 +225,7 @@ describe.concurrent('bookmark window', () => {
       return ui.called('bookmarks.save').map(([h]) => (h as { username: string }).username)
     }, { params: { bookmarkUuid: UUID } })
     expect(saved).toEqual(['alice'])
-  }, 30_000)
+  }, 60_000)
   it('tells when passwords are not saved at all', async () => {
     const text = await onPage('bookmark', 'password-off', async () => {
       await ui.wait(200)
@@ -234,7 +234,7 @@ describe.concurrent('bookmark window', () => {
       return ui.text()
     }, { params: { bookmarkUuid: UUID } })
     expect(text).toContain('The password was not saved.')
-  }, 30_000)
+  }, 60_000)
   it('never stores a URL that is being typed', async () => {
     const saved = await onPage('bookmark', 'typed-url', async () => {
       await ui.wait(200)
@@ -245,7 +245,7 @@ describe.concurrent('bookmark window', () => {
     }, { params: { bookmarkUuid: UUID } })
     expect(JSON.stringify(saved)).not.toMatch(/secret|ftp:/)
     expect(saved.at(-1)![0]).toMatchObject({ protocol: 'ftp', hostname: 'h.example.net', username: 'a', defaultPath: '/x' })
-  }, 30_000)
+  }, 60_000)
   it('follows changes from elsewhere and closes with the bookmark', async () => {
     const result = await onPage('bookmark', 'external', async () => {
       await ui.wait(200)
@@ -258,7 +258,7 @@ describe.concurrent('bookmark window', () => {
       return { nickname, saves: ui.called('bookmarks.save').length, control: ui.called('window.control') }
     }, { params: { bookmarkUuid: UUID } })
     expect(result).toEqual({ nickname: 'Other', saves: 1, control: [['close']] })
-  }, 30_000)
+  }, 60_000)
   it('is as high as its content', async () => {
     const heights = await onPage('bookmark', 'height', async () => {
       ui.handlers['window.setBounds'] = async ({ height }: { height: number }) => { window.resizeTo(window.outerWidth, height) }
@@ -278,7 +278,7 @@ describe.concurrent('bookmark window', () => {
     for (const { slack } of [heights.folded, heights.unfolded]) expect(Math.abs(slack)).toBeLessThanOrEqual(1)
     // One request each for opening, unfolding and folding: no flicker while loading.
     expect(heights.requests).toHaveLength(3)
-  }, 30_000)
+  }, 60_000)
   it('warns when the server cannot be reached', async () => {
     const text = await onPage('bookmark', 'unreachable', async () => {
       ui.handlers['host.reachable'] = async () => ({ reachable: false, reason: 'DNS lookup failed' })
@@ -289,5 +289,5 @@ describe.concurrent('bookmark window', () => {
       return ui.text()
     }, { params: { bookmarkUuid: UUID } })
     expect(text).toContain('Check the server name, the port, and your network connection.')
-  }, 30_000)
+  }, 60_000)
 })

@@ -273,8 +273,8 @@ describe('deepbox', () => {
 
     it('does not guess between files with the same name', async () => {
       const [a, b] = [add('a.txt', '1'), add('a.txt', '2')]
-      for (const action of [s.features.delete!.run([file(`${DOCS}/a.txt`)]), put(`${DOCS}/a.txt`, 'x'), s.features.move!.run(file(`${DOCS}/a.txt`), file(`${DOCS}/b.txt`))]) {
-        await expect(action).rejects.toMatchObject({ code: 'conflict' })
+      for (const act of [() => s.features.delete!.run([file(`${DOCS}/a.txt`)]), () => put(`${DOCS}/a.txt`, 'x'), () => s.features.move!.run(file(`${DOCS}/a.txt`), file(`${DOCS}/b.txt`))]) {
+        await expect(act()).rejects.toMatchObject({ code: 'conflict' })
       }
       expect((await s.features.stat(file(`${DOCS}/a.txt`))).fileId).toBe(a.nodeId)
       await s.features.delete!.run([{ ...file(`${DOCS}/a.txt`), fileId: b.nodeId }])
