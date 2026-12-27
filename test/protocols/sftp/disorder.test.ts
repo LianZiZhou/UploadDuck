@@ -151,15 +151,17 @@ describe('SFTP servers that work in parallel', () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const end = Math.floor(random() * data.length)
         onWrite = (client, written) => { if (written >= end) { onWrite = undefined; (client as unknown as { _sock: { destroy(): void } })._sock.destroy() } }
-        const session = await open()
+        const t0 = Date.now(), step = (s: string) => { if (Date.now() - t0 > 400) process.stdout.write(`@@ round ${round} attempt ${attempt} ${s} after ${Date.now() - t0} ms\n`) }
+        const slow = setTimeout(() => { process.stdout.write(`@@ round ${round} attempt ${attempt} still waiting: stored ${files.get(path)?.length} of ${data.length}, end ${end}, onWrite ${!!onWrite}\n`) }, 1000)
+        const session = await open(); step('open')
         const stored = files.get(path)?.length ?? 0, offset = Math.max(0, stored - (session.features.writeWindow ?? 0))
-        await session.features.write!(file(path), source(data, offset), { size: data.length - offset, ...(stored && { append: true, offset }) }).catch(() => {})
+        await session.features.write!(file(path), source(data, offset), { size: data.length - offset, ...(stored && { append: true, offset }) }).then(() => step('complete'), e => step('failed ' + String(e)))
         onWrite = undefined
-        await session.close()
+        await session.close(); step('closed'); clearTimeout(slow)
         const left = files.get(path)!, difference = firstDifference(left, data)
         if (difference >= 0) { gaps++; widest = Math.max(widest, left.length - difference) }
       }
-      await resume(path, data)
+      const t1 = Date.now(); await resume(path, data); if (Date.now() - t1 > 400) process.stdout.write(`@@ round ${round} resume ${Date.now() - t1} ms\n`)
       expect([round, files.get(path)!.length, firstDifference(files.get(path)!, data)]).toEqual([round, data.length, -1])
     }
     // Otherwise the server was too well-behaved to prove anything.

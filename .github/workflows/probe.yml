@@ -1,0 +1,36 @@
+name: Probe
+on: { push: { branches: ['probe/**'] } }
+permissions: { contents: read }
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --ignore-scripts
+      - run: npx vitest run test/protocols/sftp/disorder.test.ts --maxWorkers=1 --disable-console-intercept -t 'connection broke anywhere' || true
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm }
+      - run: npm ci && npx --no install-electron
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: xvfb-run --auto-servernum npx vitest run test/main/shell.test.ts --maxWorkers=1 --disable-console-intercept || true
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm }
+      - run: npm ci --ignore-scripts
+      - shell: bash
+        run: |
+          npx vitest run test/main/terminal.test.ts --maxWorkers=1 || true
+          sed -i "s/stdio: \['pipe', 'ignore', 'ignore'\]/stdio: ['pipe', 'pipe', 'pipe']/" test/main/terminal.test.ts
+          npx vitest run test/main/terminal.test.ts --maxWorkers=1 || true

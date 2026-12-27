@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { buildApp, calls, electronPath, environment, launch, ready, removeApp, startAgain } from './support/app.ts'
@@ -190,6 +191,8 @@ test('a page that crashes is loaded again once; stuck pages can be closed', asyn
   void transfers
   const loaded = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(w => w.getTitle() === 'Übertragungen')?.webContents.executeJavaScript('document.body.dataset.ready ?? ""').catch(() => ''))
   await crash()
+  const since = Date.now(); for (let i = 0; i < 40; i++) { process.stdout.write(`@@ ${Date.now() - since} ${JSON.stringify(await loaded())} ${await isOpen()}\n`); await new Promise(r => setTimeout(r, 300)) }
+  process.stdout.write((await readFile(join(home, 'Logs', 'main.log'), 'utf8').catch(String)).split('\n').slice(-12).join('\n') + '\n')
   await vi.waitFor(async () => expect(await loaded()).toMatch(/^transfers-/), 5000)
   await crash()
   await vi.waitFor(async () => expect(await isOpen()).toBe(false), 5000)
@@ -216,8 +219,8 @@ test('platform services for the engine', async () => {
   await control(page, 'platform', 'setProgress', 0.5, 2)
   await control(page, 'platform', 'setProgress', undefined, 0)
   await control(page, 'platform', 'openExternal', `https://login.example.net/authorize?redirect_uri=${encodeURIComponent('x-uploadduck-action:oauth')}`)
-  await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.pdf').replaceAll('\\', '/')}`)
-  await control(page, 'platform', 'openExternal', `file:///${join(home, 'a.exe').replaceAll('\\', '/')}`)
+  await control(page, 'platform', 'openExternal', pathToFileURL(join(home, 'a.pdf')).href)
+  await control(page, 'platform', 'openExternal', pathToFileURL(join(home, 'a.exe')).href)
   // Only recorded: the trash belongs to the person at the computer.
   await control(page, 'platform', 'trash', join(home, 'report.txt'))
   const refused = async (path: string) => (await attempt(page, 'engine', 'browser.command', 'x', JSON.stringify(['platform', 'trash', path]), {})).error?.code
