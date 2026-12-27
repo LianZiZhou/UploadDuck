@@ -28,12 +28,12 @@ const readJson = file => JSON.parse(readFileSync(file, 'utf8'))
 const unixLines = text => text.replaceAll('\r\n', '\n')
 const nameOf = path => path.slice(path.lastIndexOf('node_modules/') + 13)
 
-/** Evaluates an SPDX expression: one side of OR is enough, AND needs both. */
+/** Evaluates an SPDX expression: one side of OR is enough, AND needs both, and the exception after WITH only permits more. */
 export function isAllowed(expression) {
   const tokens = expression.match(/[()]|[^\s()]+/g) ?? []
   const term = () => {
     const token = tokens.shift()
-    if (token !== '(') return ALLOWED.has(token)
+    if (token !== '(') return (tokens[0] !== 'WITH' || tokens.splice(0, 2).length === 2) && ALLOWED.has(token)
     const value = any()
     return tokens.shift() === ')' && value
   }

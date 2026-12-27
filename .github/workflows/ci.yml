@@ -80,9 +80,10 @@ jobs:
       - name: Check that every option is declared, read and described
         run: node scripts/check-options.mjs
       - name: Test
+        id: test
         run: $DISPLAY_SERVER npx vitest run --reporter=default --reporter=json --outputFile.json=.tmp/test-report.json
       - name: Check that no test server was missing
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
         run: node scripts/check-skipped.mjs .tmp/test-report.json
       - name: Test with Electron's Node.js
         # Its cryptography is BoringSSL instead of OpenSSL, which matters to everything below the user interface.
