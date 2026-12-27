@@ -1,0 +1,28 @@
+name: Probe
+on: { push: { branches: ['probe/**'] } }
+permissions: { contents: read }
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: |
+          sudo tcpdump -i lo0 -n -s 80 -w /tmp/all.pcap tcp > /tmp/tcpdump.txt 2>&1 &
+          sleep 2
+          node .github/mac.mts > /tmp/out.txt 2>&1; cat /tmp/out.txt
+          sleep 1; sudo pkill tcpdump; sleep 1
+          port=$(grep -m1 round /tmp/out.txt | sed 's/.*port \([0-9]*\).*/\1/')
+          if [ -n "$port" ]; then sudo tcpdump -n -tt -r /tmp/all.pcap "port $port" 2>/dev/null > /tmp/one.txt; wc -l /tmp/one.txt; head -4 /tmp/one.txt; echo ...; tail -50 /tmp/one.txt; fi
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24, cache: npm }
+      - run: npm ci && npx --no install-electron
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: xvfb-run --auto-servernum npx electron .github/crash.cjs
